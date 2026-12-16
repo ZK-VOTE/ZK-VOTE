@@ -611,6 +611,19 @@ const ALLOWED_EVENT_TYPES = new Set([
   "proposal_archived",
   "vote_cast",
   "sbt_transfer_attempt",
+  "token_mint",
+  "token_burn",
+  "token_transfer",
+  "token_delegate",
+  "token_checkpoint",
+  "contract_upgraded",
+  "storage_migrated",
+  "contract_rollback",
+  "upgrade_prepared",
+  "upgrade_verified",
+  "migration_window",
+  "circuit_migration_started",
+  "circuit_upgraded",
 ]);
 
 /** Allowlisted column names for dynamic ORDER BY clauses */

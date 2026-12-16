@@ -143,6 +143,7 @@ impl Voting {
         Self::bump_persistent(&env, &key);
 
         CommitRevealConfiguredEvent {
+            schema_version: crate::EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             commit_deadline,
@@ -339,6 +340,7 @@ impl Voting {
         Self::clear_reentrancy_lock(&env);
 
         VoteCommittedEvent {
+            schema_version: crate::EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             nullifier,
@@ -486,6 +488,7 @@ impl Voting {
         Self::clear_reentrancy_lock(&env);
 
         VoteRevealedEvent {
+            schema_version: crate::EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             nullifier,
