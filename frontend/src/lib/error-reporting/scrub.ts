@@ -14,14 +14,24 @@
 const SENSITIVE_KEY =
   /proof|nullifier|secret|blinding|vote|choice|signature|xdr|seed|mnemonic|private|witness|commitment/i;
 const STELLAR_ADDRESS = /\b([GMSC])[A-Z2-7]{51,64}([A-Z2-7]{4})\b/g;
-const ENCODED_BLOB = /[A-Za-z0-9+/_-]{65,}={0,2}/g;
+// 64 covers hex-encoded 32-byte values (nullifiers, commitments, hashes).
+const ENCODED_BLOB = /[A-Za-z0-9+/_-]{64,}={0,2}/g;
+// Field elements written in decimal can be shorter than the blob threshold.
+const LONG_NUMBER = /\d{30,}/g;
+const VOTE_ASSIGNMENT =
+  /\b((?:vote|choice)[A-Za-z_]{0,16}["']?\s{0,4}[:=]\s{0,4}["']?)[A-Za-z0-9]+/gi;
 const MAX_DEPTH = 8;
 const REDACTED = "[redacted]";
 
 export function scrubString(value: string): string {
   return value
-    .replace(STELLAR_ADDRESS, (_m, first: string, last: string) => `${first}…${last}`)
-    .replace(ENCODED_BLOB, "[blob]");
+    .replace(
+      STELLAR_ADDRESS,
+      (_m, first: string, last: string) => `${first}…${last}`,
+    )
+    .replace(ENCODED_BLOB, "[blob]")
+    .replace(LONG_NUMBER, "[number]")
+    .replace(VOTE_ASSIGNMENT, `$1${REDACTED}`);
 }
 
 export function scrubValue(value: unknown, depth = 0): unknown {

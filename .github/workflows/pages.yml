@@ -45,7 +45,27 @@ jobs:
           VITE_RELAYER_URL: ${{ vars.VITE_RELAYER_URL }}
           # Fail the deploy if vote.wasm / zkey were not produced (#645)
           STRICT_CIRCUITS: "1"
+          # Error reporting (#1091). Unset endpoint disables reporting.
+          VITE_ERROR_REPORTING_ENDPOINT: ${{ vars.VITE_ERROR_REPORTING_ENDPOINT }}
+          VITE_ERROR_SAMPLE_RATE: ${{ vars.VITE_ERROR_SAMPLE_RATE || '1' }}
+          BUILD_SOURCEMAPS: ${{ vars.SOURCEMAP_R2_BUCKET != '' }}
         run: npm run build
+      # Source maps go to a private R2 bucket keyed by commit, so only account
+      # members can read them. They are removed before anything is published.
+      - name: Upload source maps (restricted)
+        if: vars.SOURCEMAP_R2_BUCKET != ''
+        working-directory: frontend/dist
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          BUCKET: ${{ vars.SOURCEMAP_R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          find . -name '*.map' -print0 | while IFS= read -r -d '' map; do
+            npx --yes wrangler@4 r2 object put "$BUCKET/$GITHUB_SHA/${map#./}" --file "$map" --remote
+          done
+      - name: Remove source maps from the published site
+        run: find frontend/dist -name '*.map' -delete
       - uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}

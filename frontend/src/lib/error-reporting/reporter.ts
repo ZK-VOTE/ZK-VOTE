@@ -31,7 +31,12 @@ export interface ReporterConfig {
 }
 
 export interface CaptureContext {
-  mechanism: "react-boundary" | "window-error" | "unhandled-rejection" | "manual";
+  mechanism:
+    | "react-boundary"
+    | "window-error"
+    | "unhandled-rejection"
+    | "api"
+    | "manual";
   componentStack?: string;
 }
 
@@ -55,21 +60,61 @@ function requestIdOf(error: unknown): string | undefined {
   return typeof id === "string" && id.length <= 128 ? id : undefined;
 }
 
-/** Route with numeric segments (DAO and proposal ids) generalised. Query and hash are dropped. */
-export function routeTemplate(pathname: string): string {
-  return pathname.replace(/\/\d+(?=\/|$)/g, "/:id");
+/**
+ * Route or API path with identifiers generalised: DAO and proposal slugs carry
+ * user-chosen names, so they never leave the browser. Query and hash are dropped.
+ */
+export function routeTemplate(path: string): string {
+  return scrubString(path.split(/[?#]/)[0]!)
+    .replace(/\/daos\/[^/]+/, "/daos/:daoSlug")
+    .replace(/\/proposals\/[^/]+/, "/proposals/:proposalSlug")
+    .replace(/\/\d+(?=\/|$)/g, "/:id");
 }
 
-function toOtlp(cfg: ReporterConfig, error: unknown, context: CaptureContext, route: string, now: number) {
+/** DAO id (public, numeric) from a `/daos/<id>-<name>` route. */
+export function daoIdOf(pathname: string): string | undefined {
+  return /^\/daos\/(\d+)/.exec(pathname)?.[1];
+}
+
+const MAX_BREADCRUMBS = 20;
+const breadcrumbs: string[] = [];
+
+/** Keep the last {@link MAX_BREADCRUMBS} navigation and API steps. O(1) space. */
+export function addBreadcrumb(
+  category: "navigation" | "api",
+  message: string,
+  at = Date.now(),
+): void {
+  breadcrumbs.push(
+    `${new Date(at).toISOString()} ${category} ${scrubString(message)}`,
+  );
+  if (breadcrumbs.length > MAX_BREADCRUMBS) breadcrumbs.shift();
+}
+
+export function clearBreadcrumbs(): void {
+  breadcrumbs.length = 0;
+}
+
+function toOtlp(
+  cfg: ReporterConfig,
+  error: unknown,
+  context: CaptureContext,
+  pathname: string,
+  now: number,
+) {
   const err = error instanceof Error ? error : new Error(String(error));
   const attr = (key: string, value: string | undefined) =>
-    value === undefined ? null : { key, value: { stringValue: scrubString(value) } };
+    value === undefined
+      ? null
+      : { key, value: { stringValue: scrubString(value) } };
   const attributes = [
     attr("exception.type", err.name),
     attr("exception.stacktrace", err.stack?.slice(0, 4000)),
     attr("exception.component_stack", context.componentStack?.slice(0, 2000)),
     attr("request.id", requestIdOf(error)),
-    attr("http.route", route),
+    attr("http.route", routeTemplate(pathname)),
+    attr("dao.id", daoIdOf(pathname)),
+    attr("breadcrumbs", breadcrumbs.join("\n") || undefined),
     attr("error.mechanism", context.mechanism),
     attr("service.version", cfg.release),
     attr("deployment.environment", cfg.environment),
@@ -117,8 +162,9 @@ export function createErrorReporter(cfg: ReporterConfig): ErrorReporter {
     captureException(error, context) {
       const t = now();
       if (random() >= cfg.sampleRate || !withinRateLimit(t)) return;
-      const route = typeof window !== "undefined" ? routeTemplate(window.location.pathname) : "";
-      const body = JSON.stringify(toOtlp(cfg, error, context, route, t));
+      const pathname =
+        typeof window !== "undefined" ? window.location.pathname : "";
+      const body = JSON.stringify(toOtlp(cfg, error, context, pathname, t));
       // Reporting must never throw into the app or re-enter the error path.
       Promise.resolve()
         .then(() => transport(url, body))
@@ -141,7 +187,9 @@ export function reportError(error: unknown, context: CaptureContext): void {
 /** Route window errors and unhandled rejections to the reporter. */
 export function installGlobalErrorHooks(target: Window = window): () => void {
   const onError = (event: ErrorEvent) =>
-    reportError(event.error ?? new Error(event.message), { mechanism: "window-error" });
+    reportError(event.error ?? new Error(event.message), {
+      mechanism: "window-error",
+    });
   const onRejection = (event: PromiseRejectionEvent) =>
     reportError(event.reason, { mechanism: "unhandled-rejection" });
   target.addEventListener("error", onError);
@@ -156,7 +204,9 @@ export function installGlobalErrorHooks(target: Window = window): () => void {
  * Build the reporter configuration from Vite env values. Invalid numbers fall
  * back to defaults; the sample rate is clamped to [0, 1].
  */
-export function reporterConfigFromEnv(env: Record<string, string | undefined>): ReporterConfig {
+export function reporterConfigFromEnv(
+  env: Record<string, string | undefined>,
+): ReporterConfig {
   const rate = Number(env.VITE_ERROR_SAMPLE_RATE ?? "1");
   const perMinute = Number.parseInt(env.VITE_ERROR_MAX_PER_MINUTE ?? "30", 10);
   return {

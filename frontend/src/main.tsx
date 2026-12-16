@@ -11,6 +11,7 @@ import {
   installGlobalErrorHooks,
   reporterConfigFromEnv,
 } from "./lib/error-reporting/reporter";
+import { RouteBreadcrumbs } from "./lib/error-reporting/RouteBreadcrumbs";
 
 initErrorReporting(reporterConfigFromEnv(import.meta.env));
 installGlobalErrorHooks();
@@ -21,6 +22,7 @@ checkAndClearStaleCache();
 createRoot(document.getElementById("root")!).render(
   <QueryClientProvider client={queryClient}>
     <BrowserRouter>
+      <RouteBreadcrumbs />
       <App />
     </BrowserRouter>
   </QueryClientProvider>,
