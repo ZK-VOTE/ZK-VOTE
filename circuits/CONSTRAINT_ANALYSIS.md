@@ -122,8 +122,8 @@ choiceChecker.out === 1;
 
 ### Systematic Soundness Audit Findings Across 30+ Circuits
 
-1. **`vote_template.circom`**: Missing algebraic boolean check on `voteChoice` when operating in binary mode; relies solely on `LessThan(32)`.
-2. **`exclusion_proof.circom` (line 100)**: Unconstrained conditional branch `if (pathIndices[i] == 0)` in proof verification admits path confusion where distinct Merkle branches collapse to one root.
+1. **`vote_template.circom`**: Missing algebraic boolean check on `voteChoice` when operating in binary mode; relies solely on `LessThan(32)`. **Resolved (#1102):** `voteChoice` and `numCandidates` are range-checked with `Num2Bits(32)`.
+2. **`exclusion_proof.circom` (line 100)**: Unconstrained conditional branch `if (pathIndices[i] == 0)` in proof verification admits path confusion where distinct Merkle branches collapse to one root. **Resolved (#1102):** uses `MerkleTreeInclusionProof` and binds `leafIndex` with `Bits2Num`.
 3. **`did_attribute_binding.circom` (line 12)**: Contains unconstrained witness signals that lack cryptographic signature binding constraints.
 4. **`merkle_tree.circom` (line 143)**: `Sha3Hasher` placeholder component (`out <== in[0] + in[1]`) must not be used in production circuits as linear combination is non-cryptographic.
 
