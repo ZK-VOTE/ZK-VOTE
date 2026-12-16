@@ -1437,6 +1437,17 @@ export function initDb(dbPath?: string): DatabaseType {
     CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action);
     CREATE INDEX IF NOT EXISTS idx_audit_log_archived ON audit_log(archived_at);
 
+    -- Outcome of each scheduled audit-chain verification (#1098).
+    CREATE TABLE IF NOT EXISTS audit_verifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      checked_at TEXT NOT NULL,
+      valid INTEGER NOT NULL,
+      checked_count INTEGER NOT NULL,
+      broken_at_id INTEGER,
+      reason TEXT,
+      anchor_count INTEGER
+    );
+
     -- Persistent Webhook Delivery Subsystem (ZV-036)
     CREATE TABLE IF NOT EXISTS webhook_subscriptions (
       id TEXT PRIMARY KEY,
@@ -2938,6 +2949,32 @@ export function getAllAuditLogsOrdered(): AuditLogRow[] {
   return database
     .prepare("SELECT * FROM audit_log ORDER BY id ASC")
     .all() as AuditLogRow[];
+}
+
+/** Record one verification run. `anchorCount` is null if anchors were not read. */
+export function insertAuditVerification(
+  result: {
+    valid: boolean;
+    checkedCount: number;
+    brokenAtId?: number;
+    reason?: string;
+  },
+  anchorCount: number | null,
+): void {
+  getWriteDb()
+    .prepare(
+      `INSERT INTO audit_verifications
+        (checked_at, valid, checked_count, broken_at_id, reason, anchor_count)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      new Date().toISOString(),
+      result.valid ? 1 : 0,
+      result.checkedCount,
+      result.brokenAtId ?? null,
+      result.reason ?? null,
+      anchorCount,
+    );
 }
 
 /**

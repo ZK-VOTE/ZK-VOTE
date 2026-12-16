@@ -444,6 +444,9 @@ const envSchema = z.object({
     .positive()
     .default(86400000),
   AUDIT_LOG_ARCHIVE_DIR: z.string().default("./data/audit-archive"),
+  // Dedicated Stellar account that publishes audit chain heads (#1098).
+  AUDIT_ANCHOR_SECRET_KEY: z.string().optional(),
+  AUDIT_ANCHOR_INTERVAL_MS: z.coerce.number().int().positive().default(3600000),
 
   MAX_PROOF_AGE_SECONDS: z.coerce.number().int().positive().default(300),
   REQUIRE_CLIENT_CERT: z
@@ -969,6 +972,8 @@ export const config = {
   auditLogRetentionDays: validatedEnv.AUDIT_LOG_RETENTION_DAYS,
   auditLogRotationIntervalMs: validatedEnv.AUDIT_LOG_ROTATION_INTERVAL_MS,
   auditLogArchiveDir: validatedEnv.AUDIT_LOG_ARCHIVE_DIR,
+  auditAnchorSecretKey: validatedEnv.AUDIT_ANCHOR_SECRET_KEY,
+  auditAnchorIntervalMs: validatedEnv.AUDIT_ANCHOR_INTERVAL_MS,
 
   // Proof Security & Mitigations
   maxProofAgeSeconds: validatedEnv.MAX_PROOF_AGE_SECONDS,
