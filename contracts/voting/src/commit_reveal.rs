@@ -326,6 +326,7 @@ impl Voting {
             panic_with_error!(&env, VotingError::InvalidProof);
         }
 
+        Self::record_storage(&env, dao_id, 1, crate::NULLIFIER_BYTES);
         env.storage().persistent().set(&commit_key, &commitment);
         Self::bump_persistent(&env, &commit_key);
 

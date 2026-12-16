@@ -335,6 +335,7 @@ impl Voting {
             allocations_hash,
             total_credits_spent,
         };
+        Self::record_storage(&env, dao_id, 1, crate::BALLOT_BYTES);
         env.storage().persistent().set(&ballot_key, &ballot);
         Self::bump_persistent(&env, &ballot_key);
 

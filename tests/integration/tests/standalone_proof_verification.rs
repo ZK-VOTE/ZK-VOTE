@@ -146,7 +146,10 @@ fn test_real_groth16_proof_verification() {
     println!("==============================\n");
 
     // Deploy contracts using direct crate registration
-    let registry_address = env.register(dao_registry::DaoRegistry, ());
+    let registry_address = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let registry_client = DaoRegistryClient::new(&env, &registry_address);
     println!("✅ Registry deployed");
 
@@ -160,6 +163,8 @@ fn test_real_groth16_proof_verification() {
         membership_tree::MembershipTree,
         (sbt_address.clone(), registry_address.clone()),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_address)
+        .set_storage_writer(&2, &tree_address);
     let tree_client = MembershipTreeClient::new(&env, &tree_address);
     println!("✅ Tree deployed");
 
@@ -172,6 +177,8 @@ fn test_real_groth16_proof_verification() {
             admin.clone(),
         ),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_address)
+        .set_storage_writer(&1, &voting_address);
 
     // Attestation source for `set_vk` (see test_support module docs).
     attach_transcript_registry(env.clone(), &voting_address);

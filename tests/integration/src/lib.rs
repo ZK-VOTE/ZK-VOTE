@@ -135,15 +135,20 @@ mod tests {
             env.mock_all_auths();
 
             // Register all contracts with CAP-0058 constructors
-            let registry = env.register(dao_registry::DaoRegistry, ());
+            let registry = env.register(
+                dao_registry::DaoRegistry,
+                (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+            );
             let sbt = env.register(membership_sbt::MembershipSbt, (registry.clone(),));
             let tree = env.register(
                 membership_tree::MembershipTree,
                 (sbt.clone(), registry.clone()),
             );
+            dao_registry::DaoRegistryClient::new(&env, &registry).set_storage_writer(&2, &tree);
             // Pass both tree and registry to voting constructor (registry cached to reduce cross-contract calls)
             let guardian = Address::generate(&env);
             let voting = env.register(voting::Voting, (tree.clone(), registry.clone(), guardian));
+            dao_registry::DaoRegistryClient::new(&env, &registry).set_storage_writer(&1, &voting);
 
             // `set_vk` requires an attestation source; without this every
             // `set_vk` below panics. See `test_support`.

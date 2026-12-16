@@ -62,6 +62,10 @@ mod commit_reveal;
 
 const TREE_CONTRACT: Symbol = symbol_short!("tree");
 const REGISTRY: Symbol = symbol_short!("registry");
+const STORAGE_CATEGORY_VOTING: u32 = 1;
+pub(crate) const PROPOSAL_BYTES: u64 = 512;
+pub(crate) const NULLIFIER_BYTES: u64 = 32;
+pub(crate) const BALLOT_BYTES: u64 = 256;
 // #592 per-DAO registry pin: voting must pin the expected dao-registry contract
 // hash (REG_PIN) + allowlisted registry id, and verify get_admin responses come
 // from the pinned registry. A fake registry returning admin=self is rejected.
@@ -2088,9 +2092,33 @@ impl Voting {
     /// election. Call only after `nullifier_is_used` has returned false, and
     /// before any proof verification that could re-enter.
     fn consume_nullifier(env: &Env, dao_id: u64, proposal_id: u64, nullifier: U256) {
+        Self::record_storage(env, dao_id, 1, NULLIFIER_BYTES);
+        Self::store_nullifier(env, dao_id, proposal_id, nullifier);
+    }
+
+    /// Write a nullifier whose storage the caller has already charged.
+    fn store_nullifier(env: &Env, dao_id: u64, proposal_id: u64, nullifier: U256) {
         let key = storage::nullifier_used_key(dao_id, proposal_id, nullifier);
         env.storage().persistent().set(&key, &true);
         Self::bump_nullifier_ttl(env, &key, dao_id, proposal_id);
+    }
+
+    /// Charge new persistent state to the DAO's quota in the registry (#1103).
+    /// One cross-contract call; reverts the transaction if the quota is full.
+    pub(crate) fn record_storage(env: &Env, dao_id: u64, entries: u32, bytes: u64) {
+        let registry: Address = env.storage().instance().get(&REGISTRY).unwrap();
+        env.invoke_contract::<()>(
+            &registry,
+            &Symbol::new(env, "record_storage_footprint"),
+            soroban_sdk::vec![
+                env,
+                dao_id.into_val(env),
+                STORAGE_CATEGORY_VOTING.into_val(env),
+                entries.into_val(env),
+                bytes.into_val(env),
+                env.current_contract_address().into_val(env),
+            ],
+        );
     }
 
     /// Constructor: Initialize contract with MembershipTree address
@@ -4171,6 +4199,7 @@ impl Voting {
             panic_coarse(&env, ctx, VotingError::EncryptedTallyAlreadyFinalized);
         }
 
+        Self::record_storage(&env, dao_id, 1, NULLIFIER_BYTES);
         env.storage().temporary().set(&null_key, &true);
         Self::bump_nullifier_ttl(&env, &null_key, dao_id, proposal_id);
 
@@ -4267,6 +4296,7 @@ impl Voting {
             epoch,
         };
         let ballot_key = DataKey::EncryptedBallot(dao_id, proposal_id, nullifier.clone());
+        Self::record_storage(&env, dao_id, 1, BALLOT_BYTES);
         env.storage().persistent().set(&ballot_key, &ballot);
         Self::bump_persistent(&env, &ballot_key);
 
@@ -4851,6 +4881,7 @@ impl Voting {
             panic_coarse(&env, ctx, VotingError::VotingClosed);
         }
 
+        Self::record_storage(&env, dao_id, 1, NULLIFIER_BYTES);
         env.storage().temporary().set(&null_key, &true);
         Self::bump_nullifier_ttl(&env, &null_key, dao_id, proposal_id);
 
@@ -5092,6 +5123,7 @@ impl Voting {
             .unwrap_or_else(|| panic_with_error!(&env, VotingError::VkNotSet));
 
         // Checks-effects-interactions: burn the nullifier before the pairing check.
+        Self::record_storage(&env, dao_id, 1, NULLIFIER_BYTES);
         env.storage().persistent().set(&null_key, &true);
         Self::bump_persistent(&env, &null_key);
 
@@ -5750,9 +5782,11 @@ impl Voting {
         // Only once the whole batch has verified do any nullifiers get burned:
         // a failed batch must not consume the nullifiers of the honest votes
         // that were grouped with a bad one.
+        let count = votes.len();
+        Self::record_storage(&env, dao_id, count, count as u64 * NULLIFIER_BYTES);
         for i in 0..count {
             let entry = votes.get(i).expect("vote missing");
-            Self::consume_nullifier(&env, dao_id, proposal_id, entry.nullifier.clone());
+            Self::store_nullifier(&env, dao_id, proposal_id, entry.nullifier.clone());
         }
 
         let pinned: BytesN<32> = env
@@ -6154,6 +6188,7 @@ impl Voting {
         let count: u64 = env.storage().instance().get(&count_key).unwrap_or(0);
         let new_id = count + 1;
         env.storage().instance().set(&count_key, &new_id);
+        Self::record_storage(env, dao_id, 1, PROPOSAL_BYTES);
         new_id
     }
 

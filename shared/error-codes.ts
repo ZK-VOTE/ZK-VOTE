@@ -277,6 +277,7 @@ export enum RewardsError {
   InvalidRewardAmount = 21,
   FundingCapExceeded = 22,
   InvalidTreasury = 23,
+  TreasuryHalted = 24,
   // Coarse error codes (100-106)
   InvalidInput = 100,
   EligibilityFailed = 101,
@@ -311,6 +312,7 @@ export const RewardsErrorMessages: Record<RewardsError, string> = {
   [RewardsError.InvalidRewardAmount]: "Invalid reward amount",
   [RewardsError.FundingCapExceeded]: "Funding cap exceeded",
   [RewardsError.InvalidTreasury]: "Invalid treasury",
+  [RewardsError.TreasuryHalted]: "Treasury payouts are halted",
   [RewardsError.InvalidInput]: "Invalid input provided",
   [RewardsError.EligibilityFailed]: "Eligibility check failed",
   [RewardsError.ProofInvalid]: "Proof verification failed",
