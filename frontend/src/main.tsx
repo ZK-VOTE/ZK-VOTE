@@ -6,6 +6,14 @@ import "./index.css";
 import "./lib/trustedTypes";
 import App from "./App.tsx";
 import { checkAndClearStaleCache } from "./lib/cache";
+import {
+  initErrorReporting,
+  installGlobalErrorHooks,
+  reporterConfigFromEnv,
+} from "./lib/error-reporting/reporter";
+
+initErrorReporting(reporterConfigFromEnv(import.meta.env));
+installGlobalErrorHooks();
 
 // Clear stale caches on app startup if deployment version changed
 checkAndClearStaleCache();

@@ -68,6 +68,9 @@ export default defineConfig(({ mode }) => {
       },
     },
     build: {
+      // Maps are emitted without a sourceMappingURL, so they are not served
+      // publicly. CI uploads them to the error reporter, then removes them.
+      sourcemap: "hidden",
       rollupOptions: {
         output: {
           manualChunks: {
