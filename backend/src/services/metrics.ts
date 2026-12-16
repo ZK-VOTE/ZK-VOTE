@@ -969,6 +969,13 @@ export const archivalDuration = new Histogram({
   registers: [register],
 });
 
+export const archiveRestoreDrillTotal = new Counter({
+  name: "zkvote_archive_restore_drill_total",
+  help: "Archive restore drill sample outcomes",
+  labelNames: ["result"] as const,
+  registers: [register],
+});
+
 // ============================================
 // SECURITY, MULTI-TENANT & RECONCILIATION METRICS (#307 / Toxic Waste Audit)
 // ============================================

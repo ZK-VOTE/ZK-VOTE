@@ -693,7 +693,7 @@ export function startArchivalTask(
       try {
         const result = await runArchivalJob({ signal });
         archivalRunsTotal.inc({
-          result: result.success
+          status: result.success
             ? "success"
             : signal.aborted
               ? "cancelled"
@@ -707,7 +707,7 @@ export function startArchivalTask(
       log("warn", "archival_run_skipped", { skippedRuns, reason });
     },
     onError: (error) => {
-      archivalRunsTotal.inc({ result: "failed" });
+      archivalRunsTotal.inc({ status: "failed" });
       log("error", "periodic_archival_failed", { error: error.message });
     },
   });

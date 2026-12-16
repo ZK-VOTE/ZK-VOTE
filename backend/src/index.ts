@@ -7,6 +7,8 @@
  * Supports backend process clustering for multi-core utilization.
  */
 
+import { startArchivalTask, stopArchivalTask } from "./services/archival.js";
+import { startRestoreDrillTask, stopRestoreDrillTask } from "./services/archive-restore-drill.js";
 import cluster from "node:cluster";
 import express, {
   type Express,
@@ -609,6 +611,10 @@ async function gracefulShutdown(reason: string): Promise<void> {
     pid: process.pid,
   });
 
+  // Stop archival before the database closes so no archive write is in flight.
+  await stopRestoreDrillTask();
+  await stopArchivalTask();
+
   // Close the SQLite connection cleanly (checkpoints WAL, avoids corruption
   // on restart).
   try {
@@ -658,6 +664,12 @@ async function startBackgroundServices(): Promise<void> {
   ensureLegacyTokenMigrated();
   startAuthScheduler();
   services.scheduler.start();
+  // Event archival and its restore drill (#1090). Skipped in test mode so
+  // tests never write archive files.
+  if (!config.testMode) {
+    startArchivalTask(config.archivalIntervalMs);
+    startRestoreDrillTask();
+  }
   // Drains the notification outbox (#886); independent of SSE connections.
   stopNotificationWorker = startNotificationWorker();
   // EVM → Soroban vote relay (#887); a no-op unless Bridge.sol is configured.
