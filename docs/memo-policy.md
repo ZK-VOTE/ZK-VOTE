@@ -15,7 +15,7 @@ Stellar memos are written to the public ledger and cannot be changed or deleted.
 
 Text memos are rejected if they contain:
 
-- a Stellar account, contract or muxed address;
+- a fragment of a Stellar account, secret, contract or muxed address (20 or more base32 characters; a full address is already over the byte limit);
 - an email address;
 - a phone-like number (10 or more consecutive digits, or a leading `+` followed by digits);
 - a control character (always rejected, even with an override).

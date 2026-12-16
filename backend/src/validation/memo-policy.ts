@@ -22,8 +22,12 @@ export const MEMO_OVERRIDE_MIN_REASON_LENGTH = 10;
 
 const HASH_HEX = /^[0-9a-fA-F]{64}$/;
 
-/** Stellar account (G/S/C) or muxed (M) address, as base32 runs. */
-const ADDRESS_PATTERN = /[GSC][A-Z2-7]{55}|M[A-Z2-7]{68}/;
+/**
+ * A fragment of a Stellar account, secret, contract or muxed address. A full
+ * address (56+ chars) never fits in 28 bytes, so the risk is a truncated one:
+ * 20+ base32 characters starting G/S/C/M and containing a digit.
+ */
+const ADDRESS_PATTERN = /\b(?=[A-Z]{0,27}[2-7])[GSCM][A-Z2-7]{19,}/;
 const EMAIL_PATTERN = /[^\s@]+@[^\s@]+\.[^\s@]+/;
 /** A run of 10+ digits, or a leading "+" followed by 7+ digits or separators. */
 const PHONE_PATTERN = /\d{10,}|\+\d[\d\s().-]{6,}/;

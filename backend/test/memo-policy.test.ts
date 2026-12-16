@@ -36,7 +36,7 @@ test("memo policy: counts UTF-8 bytes, not characters", () => {
 
 test("memo policy: rejects Stellar addresses, emails and phone numbers", () => {
   for (const unsafe of [
-    DEST,
+    DEST.slice(0, 24),
     "send to alice@example.com",
     "call +1 555 123 4567",
     "0123456789012",
