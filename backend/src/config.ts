@@ -436,6 +436,7 @@ const envSchema = z.object({
   BACKUP_RETENTION_COUNT: z.coerce.number().int().positive().default(10),
   ARCHIVAL_AGE_DAYS: z.coerce.number().int().positive().default(90),
   ARCHIVAL_INTERVAL_MS: z.coerce.number().int().positive().default(86400000),
+  ARCHIVE_RETENTION_DAYS: z.coerce.number().int().positive().default(365),
 
   AUDIT_LOG_RETENTION_DAYS: z.coerce.number().int().positive().default(90),
   AUDIT_LOG_ROTATION_INTERVAL_MS: z.coerce
@@ -964,6 +965,7 @@ export const config = {
   backupRetentionCount: validatedEnv.BACKUP_RETENTION_COUNT,
   archivalAgeDays: validatedEnv.ARCHIVAL_AGE_DAYS,
   archivalIntervalMs: validatedEnv.ARCHIVAL_INTERVAL_MS,
+  archivalRetentionDays: validatedEnv.ARCHIVE_RETENTION_DAYS,
 
   // Audit log rotation and archival
   auditLogRetentionDays: validatedEnv.AUDIT_LOG_RETENTION_DAYS,

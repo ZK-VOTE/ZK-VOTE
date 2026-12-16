@@ -1,20 +1,27 @@
 /**
  * Scheduled restore drill for event archives (#1090).
  *
- * Each run samples a few archive records and re-reads their files. A sample
- * passes only if the file's checksum and state commitment verify and the
- * decoded event count matches the record. Failures increment a counter that
- * the Prometheus alert in monitoring/prometheus/archival-alerts.yml watches.
+ * Each run samples a few archives and restores each into a throwaway in-memory
+ * database. The live database is only read. Failures increment a counter that
+ * monitoring/prometheus/archival-alerts.yml watches.
  *
- * The drill never writes to the live database: verification reads the archive
- * file and the archive registry only.
- *
- * Complexity: sampling is O(k) expected time and O(k) space for k <= n
- * (random index draws into a set), with k fixed at DRILL_SAMPLE_SIZE. Each
- * sample costs one archive read, O(size of archive).
+ * Complexity: sampling is O(k) expected time and space, with k fixed at
+ * DRILL_SAMPLE_SIZE. Each sample is O(e log e) time and O(e) space for e
+ * events in the archive (the commitment sorts them).
  */
 
-import { getArchiveIndex, verifyArchivedState, type ArchiveRecord } from "./archival.js";
+import fs from "fs";
+import Database from "better-sqlite3";
+import {
+  computeStateCommitment,
+  getArchiveIndex,
+  insertArchivedRows,
+  manifestPathFor,
+  verifyArchivedState,
+  type ArchiveManifest,
+  type ArchiveRecord,
+} from "./archival.js";
+import { getDb } from "./db.js";
 import { WatermarkScheduler } from "./indexer-scheduler.js";
 import { log } from "./logger.js";
 import { archiveRestoreDrillTotal } from "./metrics.js";
@@ -49,22 +56,61 @@ export function sampleRecords<T>(items: readonly T[], k: number, random: () => n
   return [...picked].map((i) => items[i]!);
 }
 
-/** Verify one archive from its file, checksum, commitment and event count. */
+/**
+ * Restore one archive into an in-memory scratch database that has the live
+ * partition's exact schema, then compare what comes back out with the registry
+ * record and manifest (both captured from the indexer at archival time), and
+ * with any of those rows the indexer still holds.
+ */
 function drillOne(record: ArchiveRecord): DrillSampleResult {
   const base = { archiveId: record.archive_id, daoId: record.dao_id };
-  const verification = verifyArchivedState(record.archive_id);
-  if (!verification.valid) {
-    return { ...base, passed: false, reason: verification.reason ?? "verification failed" };
+  const fail = (reason: string): DrillSampleResult => ({ ...base, passed: false, reason });
+
+  const { valid, reason, events } = verifyArchivedState(record.archive_id);
+  if (!valid || !events) return fail(reason ?? "verification failed");
+
+  let manifest: ArchiveManifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPathFor(record.file_path), "utf8"));
+  } catch {
+    return fail("manifest is missing or unreadable");
   }
-  const decoded = verification.events?.length ?? -1;
-  if (decoded !== record.event_count) {
-    return {
-      ...base,
-      passed: false,
-      reason: `event count mismatch: record ${record.event_count}, decoded ${decoded}`,
-    };
+  if (manifest.checksum !== record.checksum || manifest.commitment !== record.commitment) {
+    return fail("manifest does not match the registry record");
   }
-  return { ...base, passed: true };
+
+  const live = getDb();
+  const tableName = `events_${Number(record.dao_id)}`;
+  const schema = live
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")
+    .get(tableName) as { sql: string } | undefined;
+  if (!schema) return fail(`indexer table ${tableName} does not exist`);
+
+  const scratch = new Database(":memory:");
+  try {
+    scratch.exec(schema.sql);
+    insertArchivedRows(scratch, tableName, events);
+    const restored = scratch.prepare(`SELECT * FROM ${tableName}`).all() as Array<{ id: number }>;
+    if (restored.length !== manifest.eventCount) {
+      return fail(`restored ${restored.length} rows, manifest has ${manifest.eventCount}`);
+    }
+    if (computeStateCommitment(restored) !== manifest.commitment) {
+      return fail("restored rows do not reproduce the state commitment");
+    }
+
+    const findLive = live.prepare(`SELECT * FROM ${tableName} WHERE id = ?`);
+    for (const row of restored) {
+      const current = findLive.get(row.id);
+      if (current && computeStateCommitment([current]) !== computeStateCommitment([row])) {
+        return fail(`row ${row.id} differs from the indexer`);
+      }
+    }
+    return { ...base, passed: true };
+  } catch (err) {
+    return fail(`scratch restore failed: ${(err as Error).message}`);
+  } finally {
+    scratch.close();
+  }
 }
 
 /** Run one drill cycle over a random sample of archives. */

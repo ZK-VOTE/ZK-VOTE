@@ -11,8 +11,8 @@ groups:
           summary: "Event archival runs are failing"
           runbook: "docs/ops/runbooks/archival.md#archival-failing"
 
-      - alert: ZkvoteArchivalStalled
-        expr: increase(zkvote_archival_runs_total{status="success"}[2d]) == 0
+      - alert: ZkvoteArchivalLag
+        expr: time() - zkvote_archival_last_success_timestamp_seconds > 2 * 86400
         for: 1h
         labels:
           severity: ticket
