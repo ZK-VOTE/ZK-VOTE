@@ -2,7 +2,11 @@
 /**
  * Standalone verifier for ZKVote election audit bundles (#1092).
  *
- * Usage: node scripts/audit/verify-bundle.mjs <bundle-dir>
+ * Usage: node scripts/audit/verify-bundle.mjs <bundle-dir> [--vk-sha256 <hex>]
+ *
+ * --vk-sha256 pins the verification key to a value the observer obtained
+ * independently of the bundle. Without it the pin is the one in manifest.json,
+ * which only proves the bundle is self-consistent.
  *
  * Runs offline and trusts only the bytes in the bundle plus the verification
  * key hash pinned in manifest.json. It never contacts the relayer. Checks run
@@ -34,6 +38,17 @@ export const COMPONENTS = [
   "tally.json",
 ];
 const GENESIS = "0".repeat(64);
+const AUDIT_FIELDS = [
+  "timestamp",
+  "action",
+  "endpoint",
+  "authTokenId",
+  "ipHash",
+  "requestId",
+  "params",
+  "statusCode",
+  "prevHash",
+];
 
 export class BundleCheckError extends Error {
   constructor(check, reason) {
@@ -138,10 +153,11 @@ export async function groth16Verify(vk, proof, publicSignals) {
 /**
  * Verify a bundle directory. Throws BundleCheckError on the first failing check.
  * @param dir Bundle directory.
- * @param verifyProof Groth16 verifier; injectable for tests.
+ * @param options.verifyProof Groth16 verifier; injectable for tests.
+ * @param options.vkSha256 Independently obtained verification-key hash.
  * @returns The list of checks that passed, in order.
  */
-export async function verifyBundle(dir, verifyProof = groth16Verify) {
+export async function verifyBundle(dir, { verifyProof = groth16Verify, vkSha256 } = {}) {
   const passed = [];
   const pass = (check) => passed.push(check);
 
@@ -186,7 +202,7 @@ export async function verifyBundle(dir, verifyProof = groth16Verify) {
   pass("proposal");
 
   // 5. The verification key is the one pinned in the manifest.
-  if (sha256Hex(canonicalJson(tally.vk)) !== manifest.vkSha256) {
+  if (sha256Hex(canonicalJson(tally.vk)) !== (vkSha256 ?? manifest.vkSha256).toLowerCase()) {
     throw new BundleCheckError("vk-pin", "verification key does not match the pinned hash");
   }
   pass("vk-pin");
@@ -242,7 +258,37 @@ export async function verifyBundle(dir, verifyProof = groth16Verify) {
   }
   pass("events");
 
-  // 10. Groth16 tally proof against the public signals the contract recomputes.
+  // 10. The nullifiers and membership roots are exactly those in the events.
+  const voted = events.events.filter((e) => e.type === "vote_cast").map((e) => String(e.payload.nullifier));
+  if (canonicalJson(voted) !== canonicalJson(nullifiers.nullifiers)) {
+    throw new BundleCheckError("events-nullifiers", "nullifier list differs from the vote events");
+  }
+  pass("events-nullifiers");
+  const roots = events.events
+    .filter((e) => e.payload.new_root !== undefined || e.payload.empty_root !== undefined)
+    .map((e) => ({ ledger: e.ledger, root: String(e.payload.new_root ?? e.payload.empty_root) }));
+  if (canonicalJson(roots) !== canonicalJson(docs["membership-roots.json"].roots)) {
+    throw new BundleCheckError("membership-roots", "root history differs from the membership events");
+  }
+  pass("membership-roots");
+
+  // 11. Audit-log chain: recompute every row hash exactly as the relayer does.
+  const audit = docs["audit-head.json"];
+  let auditPrev = "genesis";
+  for (let i = 0; i < audit.rows.length; i++) {
+    const row = audit.rows[i];
+    const material = JSON.stringify(Object.fromEntries(AUDIT_FIELDS.map((f) => [f, row[f]])));
+    if (row.prevHash !== auditPrev || sha256Hex(material) !== row.hash) {
+      throw new BundleCheckError("audit-chain", `audit chain is broken at row ${i}`);
+    }
+    auditPrev = row.hash;
+  }
+  if (audit.headHash !== auditPrev) {
+    throw new BundleCheckError("audit-chain", "audit chain head does not match the last row");
+  }
+  pass("audit-chain");
+
+  // 12. Groth16 tally proof against the public signals the contract recomputes.
   const signals = [proposal.daoId, proposal.proposalId, tally.numVotes, tally.yes, tally.no, tally.finalNullifierAccumulator].map(
     String,
   );
@@ -256,14 +302,14 @@ export async function verifyBundle(dir, verifyProof = groth16Verify) {
 }
 
 async function main(argv) {
-  const dir = argv[2];
-  if (!dir) {
-    process.stderr.write("usage: verify-bundle.mjs <bundle-dir>\n");
+  const [dir, flag, vkSha256] = argv.slice(2);
+  if (!dir || (flag !== undefined && (flag !== "--vk-sha256" || !/^[0-9a-fA-F]{64}$/.test(vkSha256 ?? "")))) {
+    process.stderr.write("usage: verify-bundle.mjs <bundle-dir> [--vk-sha256 <hex>]\n");
     return 2;
   }
   let checks;
   try {
-    checks = await verifyBundle(dir);
+    checks = await verifyBundle(dir, { vkSha256 });
   } catch (err) {
     if (err instanceof BundleCheckError) {
       process.stdout.write(`${JSON.stringify({ ok: false, check: err.check, reason: err.reason })}\n`);
@@ -275,7 +321,8 @@ async function main(argv) {
     }
     throw err;
   }
-  process.stdout.write(`${JSON.stringify({ ok: true, checks })}\n`);
+  const vkPin = vkSha256 ? "observer" : "manifest";
+  process.stdout.write(`${JSON.stringify({ ok: true, vkPin, checks })}\n`);
   return 0;
 }
 

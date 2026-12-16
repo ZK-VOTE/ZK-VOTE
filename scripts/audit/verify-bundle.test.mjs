@@ -18,11 +18,26 @@ const sha = (s) => createHash("sha256").update(s).digest("hex");
 const GENESIS = "0".repeat(64);
 const accepts = async () => true;
 
+/** A two-row audit chain hashed the way the relayer hashes it. */
+function auditSection() {
+  let prevHash = "genesis";
+  const rows = ["r1", "r2"].map((requestId) => {
+    const row = { timestamp: "t", action: "a", endpoint: "/x", authTokenId: null, ipHash: null, requestId, params: null, statusCode: 200, prevHash };
+    const hash = sha(JSON.stringify(row));
+    prevHash = hash;
+    return { ...row, hash };
+  });
+  return { rows, headHash: prevHash };
+}
+
 /** Build a self-consistent bundle as plain objects; tests mutate these, then re-seal. */
 function makeDocs() {
   const nullifiers = ["11", "22", "33"];
   const acc = nullifierAccumulator(nullifiers.map(BigInt));
-  const events = [{ ledger: 110, txHash: "aa", type: "vote", payload: { n: 1 } }];
+  const events = [
+    { ledger: 100, txHash: "a0", type: "tree_init", payload: { empty_root: "ab" } },
+    ...nullifiers.map((nullifier, i) => ({ ledger: 110 + i, txHash: `a${i}`, type: "vote_cast", payload: { nullifier } })),
+  ];
   let prev = GENESIS;
   const chained = events.map((e) => {
     const hash = sha(prev + canonicalJson(e));
@@ -44,7 +59,7 @@ function makeDocs() {
     "commitments.json": { entries: nullifiers.map((n, i) => ({ nullifier: n, commitment: `c${i}` })) },
     "events.json": { fromLedger: 100, toLedger: 200, events: chained, headHash: prev },
     "membership-roots.json": { roots: [{ ledger: 100, root: "ab" }] },
-    "audit-head.json": { rowCount: 5, headHash: "cd" },
+    "audit-head.json": auditSection(),
   };
 }
 
@@ -83,7 +98,7 @@ function bundle(mutate = () => {}) {
 
 async function expectFailure(dir, check, verifier = accepts) {
   try {
-    await verifyBundle(dir, verifier);
+    await verifyBundle(dir, { verifyProof: verifier });
     assert.fail(`expected failure at ${check}`);
   } catch (err) {
     assert.ok(err instanceof BundleCheckError, `unexpected error: ${err.message}`);
@@ -96,7 +111,7 @@ async function expectFailure(dir, check, verifier = accepts) {
 test("valid bundle passes every check in order", async () => {
   const dir = bundle();
   try {
-    const checks = await verifyBundle(dir, accepts);
+    const checks = await verifyBundle(dir, { verifyProof: accepts });
     assert.equal(checks.at(-1), "tally-proof");
     assert.ok(checks.includes("nullifier-set") && checks.includes("events"));
   } finally {
@@ -127,6 +142,24 @@ test("a reordered nullifier list fails the accumulator", async () => {
   );
 });
 
+test("an edited audit row breaks the audit chain", async () => {
+  await expectFailure(
+    bundle((d) => {
+      d["audit-head.json"].rows[0].action = "b";
+    }),
+    "audit-chain",
+  );
+});
+
+test("a root history that differs from the events is rejected", async () => {
+  await expectFailure(
+    bundle((d) => {
+      d["membership-roots.json"].roots[0].root = "ff";
+    }),
+    "membership-roots",
+  );
+});
+
 test("a dropped event breaks event continuity", async () => {
   await expectFailure(
     bundle((d) => {
@@ -139,7 +172,7 @@ test("a dropped event breaks event continuity", async () => {
 test("an edited event payload breaks its hash", async () => {
   await expectFailure(
     bundle((d) => {
-      d["events.json"].events[0].payload = { n: 2 };
+      d["events.json"].events[0].payload = { empty_root: "cd" };
     }),
     "events",
   );
@@ -171,9 +204,11 @@ test("the verifier receives the public signals in contract order", async () => {
   const dir = bundle();
   let seen;
   try {
-    await verifyBundle(dir, async (_vk, _proof, signals) => {
-      seen = signals;
-      return true;
+    await verifyBundle(dir, {
+      verifyProof: async (_vk, _proof, signals) => {
+        seen = signals;
+        return true;
+      },
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

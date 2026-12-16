@@ -1,6 +1,22 @@
 # Election audit bundle format (`zkvote-audit-bundle` v1)
 
-An audit bundle is a directory an observer can verify offline with `node scripts/audit/verify-bundle.mjs <bundle-dir>`. The verifier trusts only the bundle bytes and the verification-key hash pinned in `manifest.json`. It does not trust the relayer.
+An audit bundle is a directory an observer can verify offline with `node scripts/audit/verify-bundle.mjs <bundle-dir>`. It does not trust the relayer.
+
+## Export (administrators only)
+
+```bash
+ZKVOTE_MASTER_KEY=... node scripts/audit/export-bundle.mjs <daoId> <proposalId> <out-dir>
+```
+
+This calls `GET /audit/bundles/:daoId/:proposalId`, which requires the `x-master-key` header. `ZKVOTE_RELAYER_URL` defaults to `http://localhost:3001`. The relayer answers `404` for an unknown proposal and `409` when the tally is not on-chain yet or the indexed votes do not match the tally.
+
+## Verify
+
+```bash
+node scripts/audit/verify-bundle.mjs <out-dir> --vk-sha256 <hex>
+```
+
+`--vk-sha256` should be a value obtained independently of the bundle. Without it the verifier uses the pin in `manifest.json`, which only shows the bundle is self-consistent; the report says which was used (`vkPin`).
 
 ## Encoding
 
@@ -13,13 +29,13 @@ An audit bundle is a directory an observer can verify offline with `node scripts
 | File | Contents |
 |---|---|
 | `manifest.json` | `format`, `version`, `daoId`, `proposalId`, `components` (file name to SHA-256), `bundleSha256`, `vkSha256` |
-| `proposal.json` | Proposal configuration as stored on-chain |
+| `proposal.json` | `daoId`, `proposalId`, `contractId`, `networkPassphrase`, `onChain` (the proposal as stored on-chain) |
 | `membership-roots.json` | `{ roots: [{ ledger, root }] }`, membership-tree root history |
-| `nullifiers.json` | `{ nullifiers: [decimal] }`, in acceptance order |
-| `commitments.json` | `{ entries: [{ nullifier, commitment }] }`, same order as the nullifier list. Never contains a vote choice |
+| `nullifiers.json` | `{ nullifiers: [decimal] }`, in chain order |
+| `commitments.json` | `{ entries: [{ nullifier, ledger, txHash }] }`, one per accepted vote, same order. Never contains a vote choice |
 | `tally.json` | `yes`, `no`, `numVotes`, `finalNullifierAccumulator`, `vk` (contract encoding), `proof` (`a`, `b`, `c` hex) |
-| `events.json` | `fromLedger`, `toLedger`, `events: [{ ledger, txHash, type, payload, prevHash, hash }]`, `headHash` |
-| `audit-head.json` | `{ rowCount, headHash }` of the audit-log chain at export time |
+| `events.json` | `fromLedger`, `toLedger`, `events: [{ ledger, txHash, type, payload, prevHash, hash }]`, `headHash`. Includes archived events; `choice` is removed from vote payloads |
+| `audit-head.json` | `{ headHash, rows }`, the audit-log chain at export time |
 
 `bundleSha256` is the SHA-256 of the component hashes concatenated in the file order above (alphabetical).
 
@@ -58,11 +74,16 @@ The verifier runs these in order and stops at the first failure. Each failure re
 7. `commitments`: one commitment per nullifier, in the same order.
 8. `tally-counts`: `yes + no = numVotes = nullifier count`.
 9. `events`: ledgers are non-decreasing and inside the range; each hash chains; `headHash` matches.
-10. `tally-proof`: Groth16 verification with snarkjs.
+10. `events-nullifiers`: the nullifier list equals the `vote_cast` events.
+11. `membership-roots`: the root history equals the membership events.
+12. `audit-chain`: every audit row hash is recomputed and chains from `genesis` to `headHash`.
+13. `tally-proof`: Groth16 verification with snarkjs.
 
-Exit codes: `0` all checks passed; `1` a check failed (JSON report on stdout); `2` the bundle could not be read.
+Exit codes: `0` all checks passed; `1` a check failed (JSON report on stdout); `2` usage error or the bundle could not be read.
 
 ## Limitations of v1
 
-- `audit-head.json` is pinned by the manifest hash only. Recomputing the audit-log chain needs the audit rows, which v1 does not include.
-- The verifier proves internal consistency and the proof. It does not prove that the chain agrees with the bundle unless the observer compares `headHash`, `vk`, and `proof` against an independent node.
+- The verifier proves internal consistency and the tally proof. To show the bundle matches the chain, compare `events`, `vk` and `proof` against an independent node.
+- `audit-head.json` carries the whole audit log, including request parameters and hashed token and IP identifiers. Review it before sharing a bundle outside the organisation.
+- The voting contract requires the accumulator to be below the BN254 scalar field, so elections whose SHA-256 accumulator exceeds it cannot publish a tally, and therefore cannot be exported.
+- Events that the relayer never indexed cannot be exported; the vote count check refuses the bundle.

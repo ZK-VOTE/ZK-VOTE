@@ -174,9 +174,28 @@ const log = (level: LogLevel, event: string, meta: LogMeta = {}): void => {
 // ============================================
 
 /**
+ * Soroban emits `#[contractevent]` names in snake_case (`vote_event`) while
+ * EVENT_TYPES is keyed by the Rust struct name, so match ignoring case and "_".
+ */
+const normaliseEventName = (name: string): string => name.replace(/_/g, "").toLowerCase();
+const EVENT_TYPES_BY_NAME = new Map(
+  Object.entries(EVENT_TYPES).map(([name, type]) => [normaliseEventName(name), type]),
+);
+
+/** U256/u64 values decode to BigInt, which JSON cannot serialise: use decimal strings. */
+function toJsonSafe(value: unknown): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (Array.isArray(value)) return value.map(toJsonSafe);
+  if (value !== null && typeof value === "object" && !(value instanceof Uint8Array)) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, toJsonSafe(v)]));
+  }
+  return value;
+}
+
+/**
  * Parse contract event data from Soroban RPC
  */
-function parseEventData(event: {
+export function parseEventData(event: {
   topic?: StellarSdk.xdr.ScVal[];
   value?: StellarSdk.xdr.ScVal;
   ledger?: number;
@@ -193,7 +212,7 @@ function parseEventData(event: {
 
     if (topics.length > 0) {
       const eventName = StellarSdk.scValToNative(topics[0]) as string;
-      eventType = EVENT_TYPES[eventName] ?? eventName;
+      eventType = EVENT_TYPES_BY_NAME.get(normaliseEventName(eventName)) ?? eventName;
 
       if (topics.length > 1) {
         try {
@@ -221,7 +240,7 @@ function parseEventData(event: {
 
     if (data) {
       try {
-        parsed = StellarSdk.scValToNative(data) as Record<string, unknown>;
+        parsed = toJsonSafe(StellarSdk.scValToNative(data)) as Record<string, unknown>;
       } catch {
         // Keep raw
       }
