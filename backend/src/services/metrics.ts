@@ -142,6 +142,20 @@ export const membershipRegistrationLimited = new Counter({
   registers: [register],
 });
 
+export const rateLimitDecisions = new Counter({
+  name: "zkvote_rate_limit_decisions_total",
+  help: "Shared (cross-instance) rate-limit decisions per limiter",
+  labelNames: ["limiter", "decision"] as const,
+  registers: [register],
+});
+
+export const rateLimitStoreErrors = new Counter({
+  name: "zkvote_rate_limit_store_errors_total",
+  help: "Shared rate-limit store failures per limiter (each one is handled by that limiter's outage policy)",
+  labelNames: ["limiter"] as const,
+  registers: [register],
+});
+
 // ============================================
 // SOROBAN RPC METRICS
 // ============================================

@@ -461,6 +461,7 @@ const envSchema = z.object({
   // keyed by HMAC of this secret; without it, IP is only a weak fallback.
   RATE_LIMIT_TOKEN_HMAC_SECRET: z.string().min(16).optional(),
   RATE_LIMIT_OVERRIDES_JSON: z.string().optional(),
+  RATE_LIMIT_STORE: z.enum(["memory", "database"]).default("memory"),
 
   // DAO factory saga: real transaction-status polling (no simulated sleeps).
   FACTORY_CONTRACT_ID: z.string().optional(),
@@ -977,6 +978,7 @@ export const config = {
   walletRateLimitWindowMs: validatedEnv.WALLET_RATE_LIMIT_WINDOW_MS,
   rateLimitTokenHmacSecret: validatedEnv.RATE_LIMIT_TOKEN_HMAC_SECRET,
   rateLimitOverridesJson: validatedEnv.RATE_LIMIT_OVERRIDES_JSON,
+  rateLimitStore: validatedEnv.RATE_LIMIT_STORE,
   factoryContractId: validatedEnv.FACTORY_CONTRACT_ID,
   factoryTxPollTimeoutMs: validatedEnv.FACTORY_TX_POLL_TIMEOUT_MS,
   factoryTxPollIntervalMs: validatedEnv.FACTORY_TX_POLL_INTERVAL_MS,
