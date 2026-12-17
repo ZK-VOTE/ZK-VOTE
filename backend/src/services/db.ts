@@ -4024,13 +4024,20 @@ export function getProofCommitment(
  */
 export function getProofCommitmentByCanonicalHash(
   canonicalHash: string,
+  scope?: { daoId: number; proposalId: number; nullifierHash?: string },
 ): ProofCommitmentRecord | null {
-  const database = initDb();
-  const row = database
-    .prepare(
-      "SELECT * FROM proof_commitments WHERE canonical_proof_hash = ? LIMIT 1",
-    )
-    .get(canonicalHash) as Record<string, unknown> | undefined;
+  const database = getReadDb();
+  const row = scope
+    ? database
+        .prepare(
+          "SELECT * FROM proof_commitments WHERE canonical_proof_hash = ? AND dao_id = ? AND proposal_id = ? LIMIT 1",
+        )
+        .get(canonicalHash, scope.daoId, scope.proposalId) as Record<string, unknown> | undefined
+    : (database
+        .prepare(
+          "SELECT * FROM proof_commitments WHERE canonical_proof_hash = ? LIMIT 1",
+        )
+        .get(canonicalHash) as Record<string, unknown> | undefined);
 
   if (!row) return null;
 

@@ -32,10 +32,17 @@ pairs.  A drift guard (`checkSchemaDrift()`) runs at startup and in CI.
 | 14      | 014_double_entry_ledger                          | Double-entry ledger                                    |
 | 15      | 015_relayer_key_lifecycle                        | Relayer key lifecycle tracking                         |
 | 16      | 016_spike_anchor_sep24_issuer_relayer            | SEP-24 anchor + issuer relayer tables                  |
-| 17a     | 017_onboarding_funnel_metrics                    | Onboarding funnel metrics tables                       |
-| 17b     | 017_relayer_approval_records                     | Relayer approval records + secret rotation             |
-| 18      | 018_pow_challenges                               | Shared PoW challenge store (ZV-074 #918)               |
-| 19      | 019_submission_state_machine                     | Durable vote submission state machine (ZV-078 #921)    |
+| 17      | 017_abuse_enforcement_dispute_cases              | Abuse enforcement + dispute cases (ZV-111)             |
+| 18      | 018_onboarding_funnel_metrics                    | Onboarding funnel metrics tables                       |
+| 19      | 019_relayer_approval_records                     | Relayer approval records + secret rotation             |
+| 20      | 020_pow_challenges                               | Shared PoW challenge store (ZV-074 #918)               |
+| 21      | 021_token_events                                 | SEP-41 token event projection tables                   |
+| 22      | 022_durable_jobs                                 | Durable job queue with leases (ZV-069)                 |
+| 23      | 023_submission_state_machine                     | Durable vote submission state machine (ZV-078 #921)    |
+| 24      | 024_notification_subscriptions                   | Notification subscriptions                             |
+| 25      | 025_bridge_relay                                 | Bridge relay state                                     |
+| 26      | 026_treasury_signing_sessions                    | Treasury signing sessions                              |
+| 27      | 027_durable_state_machine                        | Durable state machine                                  |
 
 ## Migration Rules
 
