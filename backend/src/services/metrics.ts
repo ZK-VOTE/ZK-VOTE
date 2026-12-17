@@ -983,6 +983,19 @@ export const archivalDuration = new Histogram({
   registers: [register],
 });
 
+export const archivalLastSuccessTimestamp = new Gauge({
+  name: "zkvote_archival_last_success_timestamp_seconds",
+  help: "Unix time of the last successful archival run; alerts on lag",
+  registers: [register],
+});
+
+export const archiveRestoreDrillTotal = new Counter({
+  name: "zkvote_archive_restore_drill_total",
+  help: "Archive restore drill sample outcomes",
+  labelNames: ["result"] as const,
+  registers: [register],
+});
+
 // ============================================
 // SECURITY, MULTI-TENANT & RECONCILIATION METRICS (#307 / Toxic Waste Audit)
 // ============================================

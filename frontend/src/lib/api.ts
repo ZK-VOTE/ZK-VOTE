@@ -1,5 +1,10 @@
 // API utilities with exponential backoff and relayer status tracking
 
+import {
+  addBreadcrumb,
+  reportError,
+  routeTemplate,
+} from "./error-reporting/reporter";
 import type {
   ContentEnvelope,
   ContentType,
@@ -288,6 +293,7 @@ export class RelayerError extends Error {
   status?: number;
   code?: string;
   retryAfterMs?: number;
+  requestId?: string;
   isRateLimited: boolean;
   isBackoff: boolean;
   isNetworkError: boolean;
@@ -383,6 +389,20 @@ function mapBackendError(status: number, data?: any, rawText?: string): string {
   if (data && data.error) return data.error;
   if (rawText) return `Request failed (${status}): ${rawText.slice(0, 120)}`;
   return "An unexpected error occurred.";
+}
+
+/** Breadcrumb for a failed API call: method, route template, status, request id. */
+function traceApiFailure(
+  method: string | undefined,
+  url: string,
+  status: number,
+  error: unknown,
+): void {
+  const { requestId } = error as RelayerError;
+  addBreadcrumb(
+    "api",
+    `${method ?? "GET"} ${routeTemplate(new URL(url, window.location.origin).pathname)} ${status}${requestId ? ` request=${requestId}` : ""}`,
+  );
 }
 
 /**
@@ -490,6 +510,9 @@ export async function relayerFetch(
           response.status,
           errorData?.code ?? errorData?.error?.code,
         );
+        (lastError as RelayerError).requestId =
+          errorData?.error?.requestId ?? errorData?.requestId;
+        traceApiFailure(options.method, url, response.status, lastError);
 
         // Don't retry client errors (except 429 which is handled above)
         if (response.status >= 400 && response.status < 500) {
@@ -543,6 +566,11 @@ export async function relayerFetch(
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
     }
+  }
+
+  // Server errors are usually caught by the UI, so report them here (#1091).
+  if (lastError instanceof RelayerError && (lastError.status ?? 0) >= 500) {
+    reportError(lastError, { mechanism: "api" });
   }
 
   throw (
