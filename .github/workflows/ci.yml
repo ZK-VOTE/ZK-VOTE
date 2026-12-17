@@ -320,15 +320,13 @@ jobs:
         run: npm test
       - name: Run Soroban BE conversion parity tests (#369)
         run: npm run test:parity
-      - name: Compile v2 circuits (if available)
+      - name: Compile v2 circuits (required)
         run: |
-          if command -v circom &> /dev/null; then
-            mkdir -p build_v2
-            circom vote_v2.circom --r1cs --wasm --sym -o build_v2 -l node_modules 2>/dev/null || echo "v2 compile skipped"
-            circom comment_v2.circom --r1cs --wasm --sym -o build_v2 -l node_modules 2>/dev/null || echo "comment_v2 compile skipped"
-          else
-            echo "circom not installed - v2 circuit compilation skipped"
-          fi
+          set -euo pipefail
+          command -v circom
+          mkdir -p build_v2
+          circom vote_v2.circom --r1cs --wasm --sym -o build_v2 -l node_modules
+          circom comment_v2.circom --r1cs --wasm --sym -o build_v2 -l node_modules
 
   circuit-kat:
     name: Circuit KAT Test

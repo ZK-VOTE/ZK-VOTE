@@ -27,6 +27,10 @@ import {
   adminShutdownSchema,
   adminAuditLogQuerySchema,
   adminSbtTransferAttemptsQuerySchema,
+  adminDsrCreateSchema,
+  adminDsrListQuerySchema,
+  adminDsrIdParamSchema,
+  adminDsrExecuteSchema,
   adminRelayerRotateSchema,
   adminRelayerRegisterKeySchema,
   adminRelayerGenerateKeySchema,
@@ -38,6 +42,16 @@ import {
   adminAbuseHoldsQuerySchema,
   adminAbuseHoldReviewSchema,
 } from "../validation/schemas.js";
+import {
+  createDsrRequest,
+  listDsrRequests,
+  getDsrRequest,
+  executeDsrRequest,
+  getDsrReport,
+  retryFailedDsrRequests,
+} from "../services/dataErasure.js";
+import { recordAuditLog, hashAuthToken, hashClientIp } from "../services/audit.js";
+import { validateParams } from "../middleware/index.js";
 import { relayerKeyManager } from "../services/relayerKeyManager.js";
 import { server, relayerRotation } from "../services/stellar.js";
 import { listHolds, getHold, reviewHold } from "../services/abuseDetection.js";
@@ -1295,6 +1309,124 @@ router.post(
     } catch (err) {
       treasuryError(res, err);
     }
+  }) as AsyncHandler,
+);
+
+
+// ============================================
+// DATA SUBJECT REQUESTS (DSR) / ERASURE
+// ============================================
+
+function authTokenId(req: Request): string | null {
+  const token = typeof req.headers.authorization === "string"
+    ? req.headers.authorization.startsWith("Bearer ") ? req.headers.authorization.slice(7) : req.headers.authorization
+    : undefined;
+  return hashAuthToken(token);
+}
+
+router.post(
+  "/admin/dsr",
+  bodyLimit("100kb"),
+  authGuard,
+  queryLimiter,
+  validateBody(adminDsrCreateSchema),
+  (async (req: Request, res: Response) => {
+    try {
+      const { nonPiiRef, requestId } = req.body as { nonPiiRef: string; requestId?: string };
+      const record = createDsrRequest({ nonPiiRef, requestId, requestedBy: authTokenId(req) ?? "admin" });
+      recordAuditLog({ action: "dsr_request_created", endpoint: req.originalUrl, authTokenId: authTokenId(req), ipHash: hashClientIp(req.ip), requestId: (req as any).requestId ?? null, params: { dsrRequestId: record.requestId, nonPiiRef }, statusCode: 201 });
+      res.status(201).json(record);
+    } catch (err) {
+      log("error", "dsr_create_failed", { error: (err as Error).message });
+      res.status(500).json({ error: "Failed to create DSR request" });
+    }
+  }) as AsyncHandler,
+);
+
+router.get(
+  "/admin/dsr",
+  authGuard,
+  queryLimiter,
+  validateQuery(adminDsrListQuerySchema),
+  (async (req: Request, res: Response) => {
+    const { limit } = (req as any).validatedQuery as { limit: number };
+    res.json({ requests: listDsrRequests(limit) });
+  }) as AsyncHandler,
+);
+
+router.get(
+  "/admin/dsr/:requestId",
+  authGuard,
+  queryLimiter,
+  validateParams(adminDsrIdParamSchema),
+  (async (req: Request, res: Response) => {
+    const { requestId } = (req as any).validatedParams as { requestId: string };
+    const record = getDsrRequest(requestId);
+    if (!record) { res.status(404).json({ error: "DSR request not found" }); return; }
+    res.json(record);
+  }) as AsyncHandler,
+);
+
+router.post(
+  "/admin/dsr/:requestId/execute",
+  bodyLimit("100kb"),
+  authGuard,
+  queryLimiter,
+  validateParams(adminDsrIdParamSchema),
+  validateBody(adminDsrExecuteSchema),
+  (async (req: Request, res: Response) => {
+    const { requestId } = (req as any).validatedParams as { requestId: string };
+    const existing = getDsrRequest(requestId);
+    if (!existing) { res.status(404).json({ error: "DSR request not found" }); return; }
+    try {
+      const report = await executeDsrRequest(requestId);
+      recordAuditLog({ action: "dsr_request_executed", endpoint: req.originalUrl, authTokenId: authTokenId(req), ipHash: hashClientIp(req.ip), requestId: (req as any).requestId ?? null, params: { dsrRequestId: requestId, mutableStoresComplete: report.mutableStoresComplete, verificationHash: report.verificationHash }, statusCode: 200 });
+      res.json({ request: getDsrRequest(requestId), report });
+    } catch (err) {
+      recordAuditLog({ action: "dsr_request_execute_failed", endpoint: req.originalUrl, authTokenId: authTokenId(req), ipHash: hashClientIp(req.ip), requestId: (req as any).requestId ?? null, params: { dsrRequestId: requestId, error: (err as Error).message }, statusCode: 500 });
+      res.status(500).json({ error: "DSR execution failed" });
+    }
+  }) as AsyncHandler,
+);
+
+router.post(
+  "/admin/dsr/retry-failed",
+  bodyLimit("10kb"),
+  authGuard,
+  queryLimiter,
+  (async (req: Request, res: Response) => {
+    const { retried } = retryFailedDsrRequests(50);
+    const results: Array<{ requestId: string; status: string; error?: string }> = [];
+    for (const requestId of retried) {
+      try {
+        await executeDsrRequest(requestId);
+        results.push({ requestId, status: "completed" });
+      } catch (err) {
+        results.push({ requestId, status: "failed", error: (err as Error).message });
+      }
+    }
+    recordAuditLog({ action: "dsr_retry_failed", endpoint: req.originalUrl, authTokenId: authTokenId(req), ipHash: hashClientIp(req.ip), requestId: (req as any).requestId ?? null, params: { attempted: retried.length }, statusCode: 200 });
+    res.json({ attempted: retried.length, results });
+  }) as AsyncHandler,
+);
+
+router.get(
+  "/admin/dsr/:requestId/report",
+  authGuard,
+  queryLimiter,
+  validateParams(adminDsrIdParamSchema),
+  (async (req: Request, res: Response) => {
+    const { requestId } = (req as any).validatedParams as { requestId: string };
+    const report = getDsrReport(requestId);
+    if (!report) { res.status(404).json({ error: "DSR report not found" }); return; }
+    const format = String(req.query.format || "json");
+    if (format === "download") {
+      res.setHeader("Content-Type", "application/json");
+      res.setHeader("Content-Disposition", `attachment; filename="dsr-report-${requestId}.json"`);
+      res.send(JSON.stringify(report, null, 2));
+      return;
+    }
+    res.json(report);
   }) as AsyncHandler,
 );
 
