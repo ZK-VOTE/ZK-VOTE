@@ -356,41 +356,16 @@ router.post("/circuits/vk/propose", authGuard, queryLimiter, (async (
   req: Request,
   res: Response,
 ) => {
-  const {
-    circuitId,
-    circuitType,
-    newVk,
-    newWasmHash,
-    timelockDuration,
-    requiredApprovals,
-    daoId,
-  } = req.body ?? {};
-  if (
-    typeof circuitId !== "string" ||
-    typeof circuitType !== "string" ||
-    !newVk ||
-    typeof newWasmHash !== "string" ||
-    typeof timelockDuration !== "number" ||
-    typeof requiredApprovals !== "number"
-  ) {
+  const { circuitId, circuitType, newVk, newWasmHash, timelockDuration, requiredApprovals, daoId, callerAddress } = req.body ?? {};
+  if (typeof circuitId !== "string" || typeof circuitType !== "string" || !newVk || typeof newWasmHash !== "string" || typeof timelockDuration !== "number" || typeof requiredApprovals !== "number" || typeof callerAddress !== "string" || !callerAddress) {
     return res.status(400).json({ error: "Missing required fields" });
   }
-
   try {
-    const proposalId = await proposeVkUpgrade({
-      circuitId,
-      circuitType: circuitType === "Comment" ? "Comment" : "Vote",
-      newVk,
-      newWasmHash,
-      timelockDuration,
-      requiredApprovals,
-      daoId: typeof daoId === "number" ? daoId : undefined,
-      proposer: req.user?.address ?? "",
-    });
-    return res.json({ proposalId });
+    const result = await proposeVkUpgrade({ circuitId, circuitType: circuitType === "Comment" ? "Comment" : "Vote", newVk, newWasmHash, timelockDuration, requiredApprovals, daoId: typeof daoId === "number" ? daoId : undefined, proposer: callerAddress });
+    return res.json({ success: true, prepared: true, ...result });
   } catch (error) {
     log("error", "vk_propose_error", { error: (error as Error).message });
-    return res.status(500).json({ error: "Failed to propose VK upgrade" });
+    return res.status(400).json({ error: "Failed to propose VK upgrade", details: (error as Error).message });
   }
 }) as AsyncHandler);
 
@@ -400,12 +375,14 @@ router.post("/circuits/vk/:proposalId/approve", authGuard, queryLimiter, (async 
   res: Response,
 ) => {
   const { proposalId } = req.params;
+  const callerAddress = (req.body ?? {}).callerAddress;
+  if (typeof callerAddress !== 'string' || !callerAddress) return res.status(400).json({ error: 'callerAddress is required' });
   try {
-    await approveVkUpgrade(Number(proposalId), req.user?.address ?? "");
-    return res.json({ success: true });
+    const result = await approveVkUpgrade(Number(proposalId), callerAddress);
+    return res.json({ success: true, prepared: true, ...result });
   } catch (error) {
     log("error", "vk_approve_error", { proposalId, error: (error as Error).message });
-    return res.status(500).json({ error: "Failed to approve VK proposal" });
+    return res.status(400).json({ error: "Failed to approve VK proposal", details: (error as Error).message });
   }
 }) as AsyncHandler);
 
@@ -415,21 +392,14 @@ router.post("/circuits/vk/:proposalId/execute", authGuard, queryLimiter, (async 
   res: Response,
 ) => {
   const { proposalId } = req.params;
+  const callerAddress = (req.body ?? {}).callerAddress;
+  if (typeof callerAddress !== 'string' || !callerAddress) return res.status(400).json({ error: 'callerAddress is required' });
   try {
-    const proposal = await getVkProposal(Number(proposalId)).catch(() => null);
-    await executeVkUpgrade(Number(proposalId), req.user?.address ?? "");
-    if (proposal) {
-      invalidateVkCache({
-        daoId: proposal.daoId,
-        circuitId: proposal.circuitId,
-        circuitType: proposal.circuitType,
-      });
-      invalidateVersionCache(proposal.circuitId);
-    }
-    return res.json({ success: true });
+    const result = await executeVkUpgrade(Number(proposalId), callerAddress);
+    return res.json({ success: true, prepared: true, ...result });
   } catch (error) {
     log("error", "vk_execute_error", { proposalId, error: (error as Error).message });
-    return res.status(500).json({ error: "Failed to execute VK proposal" });
+    return res.status(400).json({ error: "Failed to execute VK proposal", details: (error as Error).message });
   }
 }) as AsyncHandler);
 
@@ -439,12 +409,14 @@ router.post("/circuits/vk/:proposalId/cancel", authGuard, queryLimiter, (async (
   res: Response,
 ) => {
   const { proposalId } = req.params;
+  const callerAddress = (req.body ?? {}).callerAddress;
+  if (typeof callerAddress !== 'string' || !callerAddress) return res.status(400).json({ error: 'callerAddress is required' });
   try {
-    await cancelVkUpgrade(Number(proposalId), req.user?.address ?? "");
-    return res.json({ success: true });
+    const result = await cancelVkUpgrade(Number(proposalId), callerAddress);
+    return res.json({ success: true, prepared: true, ...result });
   } catch (error) {
     log("error", "vk_cancel_error", { proposalId, error: (error as Error).message });
-    return res.status(500).json({ error: "Failed to cancel VK proposal" });
+    return res.status(400).json({ error: "Failed to cancel VK proposal", details: (error as Error).message });
   }
 }) as AsyncHandler);
 

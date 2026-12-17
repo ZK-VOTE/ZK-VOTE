@@ -13,11 +13,18 @@ interface PendingPayment {
   timestamp: number;
 }
 
+/** SHA-256 of the text as lowercase hex: the 32-byte hash memo the relayer accepts. */
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export default function PayPanel() {
   const [asset, setAsset] = useState<Asset>("XLM");
   const [dest, setDest] = useState("");
   const [amount, setAmount] = useState("5");
   const [memo, setMemo] = useState("");
+  const [memoAsHash, setMemoAsHash] = useState(false);
   const [loading, setLoading] = useState(false);
   const [trustlineMessage, setTrustlineMessage] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingPayment | null>(null);
@@ -116,10 +123,12 @@ export default function PayPanel() {
     pendingPaymentRef.current = pendingPayment;
     
     try {
+      // Hash mode sends only a commitment to the memo; the plain text never leaves the browser.
+      const memoFields = !memo ? {} : memoAsHash ? { memoHash: await sha256Hex(memo) } : { memo };
       const res = await relayerFetch("/pay", { 
         method: "POST", 
         headers: { "Content-Type": "application/json" }, 
-        body: JSON.stringify({ asset, destination: dest, amount: canonicalAmount, memo }),
+        body: JSON.stringify({ asset, destination: dest, amount: canonicalAmount, ...memoFields }),
         idempotencyKey,
       });
       const text = await res.text();
@@ -204,7 +213,14 @@ export default function PayPanel() {
         <input aria-label="Amount" inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} placeholder="Amount (7 decimals)" className="border rounded px-3 py-2 bg-background" />
       </div>
       <input aria-label="Destination address" value={dest} onChange={e => { setDest(e.target.value); setTrustlineMessage(null); }} placeholder="Destination G... or M... (muxed for inflow)" className="w-full border rounded px-3 py-2 bg-background font-mono text-sm" />
-      <input aria-label="Memo (optional)" value={memo} onChange={e => setMemo(e.target.value)} placeholder="Memo (optional)" className="w-full border rounded px-3 py-2 bg-background" />
+      <input aria-label="Memo (optional)" value={memo} onChange={e => setMemo(e.target.value)} placeholder={memoAsHash ? "Reference (stored as a hash)" : "Memo (optional, max 28 bytes)"} className="w-full border rounded px-3 py-2 bg-background" />
+      <p role="note" className="text-xs text-muted-foreground">
+        Memos are public and permanent on the Stellar ledger. Do not enter names, emails, invoice details or vote references.
+      </p>
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={memoAsHash} onChange={e => setMemoAsHash(e.target.checked)} />
+        Publish only a hash of this reference
+      </label>
       {asset !== "XLM" && (
         <div className="rounded border p-3 text-sm space-y-2">
           <Button

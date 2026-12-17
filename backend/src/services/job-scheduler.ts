@@ -11,6 +11,8 @@
 import { createLogger } from "./logger.js";
 import { runMaintenanceTasks } from "./authTokens.js";
 import { getDb } from "./db.js";
+import { configuredAnchorStore, runAuditAnchorCycle } from "./audit-anchor.js";
+import { config } from "../config.js";
 import { factoryOrchestrator } from "./factory-orchestrator.js";
 import { reloadQuotaOverridesFromConfig } from "../middleware/rateLimiter.js";
 import { reclaimExpiredLeases, getQueueHealth } from "./durable-jobs.js";
@@ -35,6 +37,7 @@ export class JobScheduler {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private intervalMs: number;
+  private nextAuditAnchorAt = 0;
 
   constructor(options: JobSchedulerOptions = {}) {
     this.intervalMs = options.intervalMs ?? 60_000;
@@ -132,6 +135,11 @@ export class JobScheduler {
       // 6. Resume factory sagas stranded by a process restart.
       const recoveredSagas = await this.recoverStalledSagas();
 
+      // 7. Audit chain verification and anchoring. Due on the first tick, so
+      //    it also runs at startup. Not awaited: a slow Horizon must not stall
+      //    the other maintenance tasks.
+      void this.runAuditAnchorIfDue();
+
       return {
         cleanedSessions,
         tokenMaintenance,
@@ -140,6 +148,19 @@ export class JobScheduler {
       };
     } finally {
       this.running = false;
+    }
+  }
+
+  /** Run the audit anchor cycle once per configured interval. */
+  async runAuditAnchorIfDue(now = Date.now()): Promise<void> {
+    if (now < this.nextAuditAnchorAt) return;
+    this.nextAuditAnchorAt = now + config.auditAnchorIntervalMs;
+    try {
+      await runAuditAnchorCycle(configuredAnchorStore());
+    } catch (err) {
+      logger.error("audit_anchor_cycle_failed", {
+        error: (err as Error).message,
+      });
     }
   }
 

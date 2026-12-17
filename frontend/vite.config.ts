@@ -46,6 +46,10 @@ export default defineConfig(({ mode }) => {
     define: {
       // Add Node.js global polyfill for browser
       global: "globalThis",
+      // Commit SHA attached to error reports (#1091).
+      "import.meta.env.VITE_RELEASE": JSON.stringify(
+        env.VITE_RELEASE || env.GITHUB_SHA || "",
+      ),
       // Explicitly inject env vars for import.meta.env
       "import.meta.env.VITE_RELAYER_URL": JSON.stringify(
         env.VITE_RELAYER_URL || "http://localhost:3001",
@@ -68,6 +72,9 @@ export default defineConfig(({ mode }) => {
       },
     },
     build: {
+      // Off by default: any .map left in dist/ is publicly downloadable. The
+      // deploy job turns it on, uploads the maps privately, then deletes them.
+      sourcemap: env.BUILD_SOURCEMAPS === "true" ? "hidden" : false,
       rollupOptions: {
         output: {
           manualChunks: {

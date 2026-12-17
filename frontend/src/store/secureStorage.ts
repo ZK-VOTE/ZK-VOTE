@@ -2,7 +2,7 @@
  * Secure Storage & Closure Isolation Helpers
  * Hardens state management against XSS exfiltration:
  * - Keeps sensitive data (auth tokens, private keys) in isolated module-level closures.
- * - Encrypts persisted state in localStorage.
+ * - Encrypts persisted state in localStorage using Web Crypto AES-GCM.
  * - Sanitizes state objects before logging or error reporting.
  */
 
@@ -21,46 +21,63 @@ export function clearAuthToken(): void {
   isolatedAuthToken = null;
 }
 
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+async function deriveAesKey(secretKey: string): Promise<CryptoKey> {
+  const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(secretKey));
+  return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+function fromBase64(value: string): Uint8Array {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
 /**
- * Encrypt data before storing in localStorage using Web Crypto / Base64 obfuscation fallback
+ * Encrypt data before storing in localStorage using Web Crypto AES-GCM.
  */
-export function encryptData(
+export async function encryptData(
   data: unknown,
   secretKey: string = "zkvote_store_key",
-): string {
+): Promise<string> {
   try {
-    const jsonStr = JSON.stringify(data);
-    const encoded = new TextEncoder().encode(jsonStr);
-    const keyBytes = new TextEncoder().encode(secretKey);
-    const encrypted = encoded.map(
-      (byte, idx) => byte ^ keyBytes[idx % keyBytes.length],
-    );
-    return btoa(String.fromCharCode(...encrypted));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveAesKey(secretKey);
+    const plaintext = textEncoder.encode(JSON.stringify(data));
+    const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext));
+    return JSON.stringify({ v: 1, iv: toBase64(iv), ct: toBase64(ciphertext) });
   } catch {
     return "";
   }
 }
 
 /**
- * Decrypt data retrieved from localStorage
+ * Decrypt data retrieved from localStorage.
  */
-export function decryptData<T>(
+export async function decryptData<T>(
   encryptedStr: string,
   secretKey: string = "zkvote_store_key",
-): T | null {
+): Promise<T | null> {
   try {
     if (!encryptedStr) return null;
-    const binaryStr = atob(encryptedStr);
-    const bytes = new Uint8Array(binaryStr.length);
-    for (let i = 0; i < binaryStr.length; i++) {
-      bytes[i] = binaryStr.charCodeAt(i);
-    }
-    const keyBytes = new TextEncoder().encode(secretKey);
-    const decrypted = bytes.map(
-      (byte, idx) => byte ^ keyBytes[idx % keyBytes.length],
+    const parsed = JSON.parse(encryptedStr) as { v?: number; iv?: string; ct?: string };
+    if (parsed?.v !== 1 || !parsed.iv || !parsed.ct) return null;
+    const key = await deriveAesKey(secretKey);
+    const plaintext = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: fromBase64(parsed.iv) },
+      key,
+      fromBase64(parsed.ct),
     );
-    const jsonStr = new TextDecoder().decode(decrypted);
-    return JSON.parse(jsonStr) as T;
+    return JSON.parse(textDecoder.decode(plaintext)) as T;
   } catch {
     return null;
   }
@@ -90,14 +107,10 @@ export function sanitizeState<T extends Record<string, unknown>>(
   for (const [key, value] of Object.entries(state)) {
     const lowerKey = key.toLowerCase();
     if (
-      lowerKey === "__proto__" ||
-      lowerKey === "constructor" ||
-      lowerKey === "prototype" ||
-      lowerKey.startsWith("__")
+      SENSITIVE_KEYS.some(
+        (sk) => lowerKey.includes(sk) || lowerKey === sk.replace("_", ""),
+      )
     ) {
-      continue;
-    }
-    if (SENSITIVE_KEYS.some((s) => lowerKey.includes(s))) {
       sanitized[key] = "[REDACTED]";
     } else if (value && typeof value === "object" && !Array.isArray(value)) {
       sanitized[key] = sanitizeState(value as Record<string, unknown>);
@@ -107,19 +120,4 @@ export function sanitizeState<T extends Record<string, unknown>>(
   }
 
   return sanitized as Partial<T>;
-}
-
-/**
- * Disable Zustand / Global devtools in production builds
- */
-export function configureDevtools(): boolean {
-  const isProd = import.meta.env
-    ? import.meta.env.PROD
-    : process.env.NODE_ENV === "production";
-  if (isProd && typeof window !== "undefined") {
-    // Disable Zustand DevTools on window if present
-    delete (window as unknown as Record<string, unknown>).__ZUSTAND_DEVTOOLS__;
-    return false;
-  }
-  return !isProd;
 }

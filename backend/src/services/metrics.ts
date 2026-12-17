@@ -142,6 +142,20 @@ export const membershipRegistrationLimited = new Counter({
   registers: [register],
 });
 
+export const rateLimitDecisions = new Counter({
+  name: "zkvote_rate_limit_decisions_total",
+  help: "Shared (cross-instance) rate-limit decisions per limiter",
+  labelNames: ["limiter", "decision"] as const,
+  registers: [register],
+});
+
+export const rateLimitStoreErrors = new Counter({
+  name: "zkvote_rate_limit_store_errors_total",
+  help: "Shared rate-limit store failures per limiter (each one is handled by that limiter's outage policy)",
+  labelNames: ["limiter"] as const,
+  registers: [register],
+});
+
 // ============================================
 // SOROBAN RPC METRICS
 // ============================================
@@ -969,6 +983,19 @@ export const archivalDuration = new Histogram({
   registers: [register],
 });
 
+export const archivalLastSuccessTimestamp = new Gauge({
+  name: "zkvote_archival_last_success_timestamp_seconds",
+  help: "Unix time of the last successful archival run; alerts on lag",
+  registers: [register],
+});
+
+export const archiveRestoreDrillTotal = new Counter({
+  name: "zkvote_archive_restore_drill_total",
+  help: "Archive restore drill sample outcomes",
+  labelNames: ["result"] as const,
+  registers: [register],
+});
+
 // ============================================
 // SECURITY, MULTI-TENANT & RECONCILIATION METRICS (#307 / Toxic Waste Audit)
 // ============================================
@@ -1130,6 +1157,18 @@ export const backupKeyRotationsTotal = new Counter({
 export const backupAgeSeconds = new Gauge({
   name: "zkvote_backup_age_seconds",
   help: "Age of the most recent successful backup in seconds (staleness signal for litestream/S3 DR)",
+  registers: [register],
+});
+
+export const auditChainValid = new Gauge({
+  name: "zkvote_audit_chain_valid",
+  help: "1 if the last audit-log chain verification passed, 0 if it found a break",
+  registers: [register],
+});
+
+export const auditAnchorLastSuccess = new Gauge({
+  name: "zkvote_audit_anchor_last_success_timestamp_seconds",
+  help: "When the audit chain was last verified and confirmed against its external anchor",
   registers: [register],
 });
 

@@ -36,14 +36,16 @@ RUN cd src/contracts/comments && npm install --silent && npm run build || true
 # is missing (npx vite build previously skipped the hook).
 RUN npm run build
 
-# Production stage - serve with nginx
-FROM nginx:alpine AS production
+# Production stage - serve with nginx as a non-root user on port 8080
+FROM nginxinc/nginx-unprivileged:alpine AS production
 
 # Copy built assets
 COPY --from=builder /app/dist /usr/share/nginx/html
 
 # Copy nginx configuration
 COPY frontend/nginx.conf /etc/nginx/nginx.conf
+
+USER nginx
 
 # Expose port
 EXPOSE 8080

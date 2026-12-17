@@ -74,6 +74,538 @@ function parseOptionalBoolean(
   return value === undefined ? undefined : value === "true";
 }
 
+// ============================================
+// ENVIRONMENT SCHEMA (ZOD VALIDATION)
+// ============================================
+
+function urlListSchema(name: string) {
+  return z
+    .string()
+    .optional()
+    .refine(
+      (value) =>
+        !value ||
+        value
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .every((s) => z.string().url().safeParse(s).success),
+      `${name} must be a comma-separated list of URLs`,
+    );
+}
+
+/** Merge singular + plural URL env vars into a de-duplicated pool. */
+function urlPool(
+  fallback: string,
+  ...values: Array<string | undefined>
+): string[] {
+  const urls = values
+    .flatMap((v) => (v ? v.split(",") : []))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return urls.length > 0 ? Array.from(new Set(urls)) : [fallback];
+}
+
+const envSchema = z.object({
+  STARTUP_PROFILE: z.enum(STARTUP_PROFILES).default("all"),
+  ENABLE_RELAYER: z.enum(["true", "false"]).optional(),
+  ENABLE_INDEXER: z.enum(["true", "false"]).optional(),
+  ENABLE_API: z.enum(["true", "false"]).optional(),
+  NODE_ENV: z
+    .enum(["development", "production", "test"])
+    .default("development"),
+  PORT: z.coerce.number().int().positive().default(3001),
+  CLUSTER_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  CLUSTER_WORKERS: z.coerce.number().int().positive().optional(),
+  WORKER_COUNT: z.coerce.number().int().positive().optional(),
+  WEB_CONCURRENCY: z.coerce.number().int().positive().optional(),
+
+  SOROBAN_RPC_URL: z.string().url().optional(),
+  SOROBAN_RPC_URLS: z.string().optional(),
+  NETWORK_PASSPHRASE: z.string().optional(),
+  RPC_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+  SHUTDOWN_DRAIN_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+
+  RELAYER_AUTH_TOKEN: z.string().optional(),
+  RELAYER_SECRET_KEY: z.string().optional(),
+  RELAYER_SECONDARY_SECRET_KEY: z.string().optional(),
+  RELAYER_SECONDARY_PUBLIC_KEY: z.string().optional(),
+  RELAYER_MIN_BALANCE_XLM: z.coerce.number().positive().default(5),
+  RELAYER_AUTO_ROTATE_LOW_BALANCE: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+  // Relayer key lifecycle (#746)
+  // Notification delivery (ZV-037 / #886). Every provider is optional: an
+  // unconfigured channel is simply not offered, and nothing is sent.
+  NOTIFY_EMAIL_RELAY_URL: z.string().url().optional(),
+  NOTIFY_EMAIL_RELAY_TOKEN: z.string().min(1).optional(),
+  NOTIFY_EMAIL_FROM: z.string().min(3).default("ZK-VOTE <no-reply@zkvote.local>"),
+  NOTIFY_VAPID_PUBLIC_KEY: z.string().min(1).optional(),
+  NOTIFY_VAPID_PRIVATE_KEY: z.string().min(1).optional(),
+  NOTIFY_VAPID_SUBJECT: z.string().min(1).default("mailto:ops@zkvote.local"),
+  NOTIFY_PUBLIC_URL: z.string().url().default("http://localhost:3000"),
+  NOTIFY_SUBSCRIPTION_TTL_DAYS: z.coerce.number().int().positive().default(180),
+  NOTIFY_BATCH_SIZE: z.coerce.number().int().positive().max(500).default(50),
+  NOTIFY_MAX_ATTEMPTS: z.coerce.number().int().positive().max(20).default(5),
+  RELAYER_ROTATION_DRAIN_WINDOW_MS: z.coerce.number().int().min(0).default(300000),
+  RELAYER_ROTATION_MIN_FUNDING_XLM: z.coerce.number().min(0).default(10),
+  RELAYER_KEY_MAX_AGE_DAYS: z.coerce.number().positive().default(90),
+  RELAYER_COMPROMISE_SLO_SECONDS: z.coerce.number().positive().default(300),
+  RELAYER_COMPROMISE_COOLDOWN_MS: z.coerce.number().int().min(0).default(600000),
+  RELAYER_SWEEP_SAFE_ACCOUNT: z
+    .string()
+    .regex(/^G[A-Z2-7]{55}$/, "RELAYER_SWEEP_SAFE_ACCOUNT must be a Stellar G... account")
+    .optional(),
+  RELAYER_SIGNING_TIERS_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+  RELAYER_TIER_LIMITS: z.string().optional(),
+  RELAYER_COSIGNER_KEYS: z.string().optional(),
+  RELAYER_BREAK_GLASS_SECRET: z.string().min(32).optional(),
+  FRIENDBOT_URL: z.string().url().optional(),
+  RELAYER_SIGNER_TYPE: z
+    .enum(["local", "aws_kms", "gcp_kms", "pkcs11"])
+    .default("local"),
+  RELAYER_PUBLIC_KEY: z.string().optional(),
+  KMS_KEY_ID: z.string().optional(),
+  KMS_REGION: z.string().optional(),
+  KMS_PROVIDER: z.string().optional(),
+  AUTH_MASTER_KEY: z.string().optional(),
+
+  TOKEN_ROTATION_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+  TOKEN_ROTATION_INTERVAL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(2592000000),
+  TOKEN_ROTATION_TRANSITION_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(172800000),
+  DEFAULT_TOKEN_LIFETIME_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(5184000000),
+  TOKEN_AUDIT_LOG_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+
+  VOTING_CONTRACT_ID: z.string().min(1).optional(),
+  TREE_CONTRACT_ID: z.string().min(1).optional(),
+  COMMENTS_CONTRACT_ID: z.string().min(1).optional(),
+  DAO_REGISTRY_CONTRACT_ID: z.string().min(1).optional(),
+  MEMBERSHIP_SBT_CONTRACT_ID: z.string().min(1).optional(),
+  BRIDGE_CONTRACT_ID: z.string().min(1).optional(),
+  /** Path to bridge circuit verification_key.json used by POST /bridge/vote */
+  BRIDGE_VKEY_PATH: z.string().min(1).optional(),
+  // EVM side of the bridge relayer (ZV-038 / #887). The relay loop runs only
+  // when both the RPC URL and the Bridge.sol address are set.
+  BRIDGE_EVM_RPC_URL: z.string().url().optional(),
+  BRIDGE_EVM_CONTRACT_ADDRESS: z
+    .string()
+    .regex(/^0x[0-9a-fA-F]{40}$/, "must be a 0x-prefixed 20-byte address")
+    .optional(),
+  BRIDGE_EVM_CONFIRMATIONS: z.coerce.number().int().min(0).default(12),
+  BRIDGE_EVM_START_BLOCK: z.coerce.number().int().min(0).default(0),
+  BRIDGE_EVM_MAX_BLOCK_RANGE: z.coerce.number().int().positive().default(2000),
+  BRIDGE_RELAY_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
+  /** Salt mixed into IP hashes so truncated SHA-256 is not rainbow-tableable */
+  IP_HASH_SALT: z.string().default(""),
+  CIRCUIT_REGISTRY_CONTRACT_ID: z.string().min(1).optional(),
+  REWARDS_CONTRACT_ID: z.string().min(1).optional(),
+  TREASURY_CONTRACT_ID: z.string().min(1).optional(),
+  USDC_ISSUER: z.string().optional(),
+  EURC_ISSUER: z.string().optional(),
+  HORIZON_URL: z.string().url().optional(),
+  ANCHOR_USDC_URL: z.string().url().optional(),
+  ANCHOR_EURC_URL: z.string().url().optional(),
+  // Endpoint pools (#745): comma-separated, tried in health-weighted order.
+  // The singular *_URL stays the first member for backward compatibility.
+  HORIZON_URLS: urlListSchema("HORIZON_URLS"),
+  ANCHOR_USDC_URLS: urlListSchema("ANCHOR_USDC_URLS"),
+  ANCHOR_EURC_URLS: urlListSchema("ANCHOR_EURC_URLS"),
+  ENDPOINT_MAX_FINALITY_LAG_LEDGERS: z.coerce.number().int().min(0).default(5),
+  ENDPOINT_HEALTH_INTERVAL_MS: z.coerce.number().int().positive().default(15000),
+  ENDPOINT_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
+  ENDPOINT_RETRY_MAX_ATTEMPTS: z.coerce.number().int().min(1).default(3),
+  ENDPOINT_RETRY_BASE_MS: z.coerce.number().int().positive().default(200),
+  ENDPOINT_RETRY_MAX_MS: z.coerce.number().int().positive().default(5000),
+  ENDPOINT_RETRY_BUDGET_RATIO: z.coerce.number().min(0).max(1).default(0.2),
+  ENDPOINT_ARBITRATION_QUORUM: z.coerce.number().int().min(1).default(2),
+  SOROSWAP_API: z.string().url().optional(),
+  SOROSWAP_CONTRACT_ID: z
+    .string()
+    .regex(/^C[A-Z2-7]{55}$/, "SOROSWAP_CONTRACT_ID must be a Stellar C... contract id")
+    .optional(),
+  VOTING_VK_VERSION: z.coerce.number().int().optional(),
+
+  CORS_ORIGIN: z.string().optional(),
+  CORS_ORIGINS: z.string().optional(),
+  OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url().optional(),
+  OTEL_SERVICE_NAME: z.string().min(1).default("zkvote-relayer"),
+  OTEL_SDK_DISABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  OTEL_EXPORT_TIMEOUT_MS: z.coerce.number().int().positive().default(2000),
+
+  LOG_CLIENT_IP: z.enum(["plain", "hash"]).optional(),
+  LOG_REQUEST_BODY: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+  STRIP_REQUEST_BODIES: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  // Reject /vote without a wallet-session binding (#750). Off by default so
+  // the backend can ship before the frontend that sends it.
+  VOTE_SESSION_REQUIRED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  LOG_SAMPLE_RATE: z.coerce.number().min(0).max(1).optional(),
+  RELAYER_GENERIC_ERRORS: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  HEALTH_EXPOSE_DETAILS: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+  HEALTHCHECK_PING: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+
+  // Logging Sampling
+  LOG_SAMPLING_RATE: z.coerce.number().min(0).max(1).default(0.1),
+  LOG_SAMPLING_ERROR_RATE: z.coerce.number().min(0).max(1).default(1.0),
+  LOG_SAMPLING_SLOW_RATE: z.coerce.number().min(0).max(1).default(1.0),
+  LOG_SLOW_THRESHOLD_MS: z.coerce.number().int().positive().default(1000),
+  LOG_BODY_MAX_CHARS: z.coerce.number().int().positive().default(2000),
+
+  // Hot-Reload
+  HOT_RELOAD_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+
+  INDEXER_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+  INDEXER_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(5000),
+
+  DAO_SYNC_INTERVAL_MS: z.coerce.number().int().positive().default(30000),
+  MEMBERSHIP_SYNC_INTERVAL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(600000),
+
+  PINATA_JWT: z.string().optional(),
+  PINATA_GATEWAY: z.string().optional(),
+  IPFS_SUBDOMAIN: z.string().optional(),
+  IPFS_BACKUP_DIR: z.string().default("./data/ipfs-backup"),
+  WEB3_STORAGE_TOKEN: z.string().optional(),
+  PIN_VERIFY_INTERVAL_MS: z.coerce.number().int().positive().default(3600000),
+  PIN_ALERT_THRESHOLD: z.coerce.number().int().positive().default(3),
+  PIN_AUTO_REPIN: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+
+  POW_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+  POW_DIFFICULTY: z.coerce.number().int().positive().default(20),
+  POW_CHALLENGE_TTL_MS: z.coerce.number().int().positive().default(300000),
+
+  COMMITMENT_RATE_LIMIT: z.coerce.number().int().positive().default(5),
+  COMMITMENT_RATE_WINDOW_MS: z.coerce.number().int().positive().default(60000),
+
+  // #371: per-member commitment registration rate limit (relayer route).
+  // Mirrors the on-chain per-member cooldown in the membership-tree contract.
+  COMMITMENT_REGISTRATION_RATE_LIMIT: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(5),
+  COMMITMENT_REGISTRATION_RATE_WINDOW_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(60000),
+
+  FLAG_THRESHOLD: z.coerce.number().int().positive().default(3),
+  FLAG_POW_DIFFICULTY: z.coerce.number().int().positive().default(10),
+
+  TTL_RENEWAL_INTERVAL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(604800000),
+  TTL_RENEWAL_THRESHOLD_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(1209600000),
+  TTL_GRACE_PERIOD_MS: z.coerce.number().int().positive().default(259200000),
+  TTL_BATCH_SIZE: z.coerce.number().int().positive().default(5),
+  TTL_CHECK_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+  TTL_COST_TRACKING_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+  TTL_MAX_FEE: z.string().default("1000000"),
+  TTL_SLIPPAGE_LEDGERS: z.coerce.number().int().positive().default(8640),
+
+  // Membership SBT transfer-attempt monitoring (#357)
+  SBT_TRANSFER_WATCH_INTERVAL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(300000), // 5 minutes
+  ADMIN_ALERT_WEBHOOK_URL: z.string().url().optional(),
+
+  BACKUP_INTERVAL_MS: z.coerce.number().int().positive().default(86400000),
+  BACKUP_S3_BUCKET: z.string().optional(),
+  S3_BUCKET: z.string().optional(),
+  // Encrypted relay DB snapshots (#359)
+  BACKUP_ENCRYPTION_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  BACKUP_ENCRYPTION_AUTO_INIT: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  BACKUP_ENCRYPTION_KEY: z.string().optional(),
+  BACKUP_ENCRYPTION_KEY_FILE: z.string().optional(),
+  BACKUP_KEY_RING_DIR: z.string().optional(),
+  BACKUP_RETENTION_COUNT: z.coerce.number().int().positive().default(10),
+  ARCHIVAL_AGE_DAYS: z.coerce.number().int().positive().default(90),
+  ARCHIVAL_INTERVAL_MS: z.coerce.number().int().positive().default(86400000),
+  ARCHIVE_RETENTION_DAYS: z.coerce.number().int().positive().default(365),
+
+  AUDIT_LOG_RETENTION_DAYS: z.coerce.number().int().positive().default(90),
+  AUDIT_LOG_ROTATION_INTERVAL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(86400000),
+  AUDIT_LOG_ARCHIVE_DIR: z.string().default("./data/audit-archive"),
+  // Dedicated Stellar account that publishes audit chain heads (#1098).
+  AUDIT_ANCHOR_SECRET_KEY: z.string().optional(),
+  AUDIT_ANCHOR_INTERVAL_MS: z.coerce.number().int().positive().default(3600000),
+
+  MAX_PROOF_AGE_SECONDS: z.coerce.number().int().positive().default(300),
+  REQUIRE_CLIENT_CERT: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  WALLET_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(5),
+  WALLET_RATE_LIMIT_WINDOW_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(60000),
+
+  // Shared (cross-replica) token-bucket limiter. A signed membership token is
+  // keyed by HMAC of this secret; without it, IP is only a weak fallback.
+  RATE_LIMIT_TOKEN_HMAC_SECRET: z.string().min(16).optional(),
+  RATE_LIMIT_OVERRIDES_JSON: z.string().optional(),
+  RATE_LIMIT_STORE: z.enum(["memory", "database"]).default("memory"),
+
+  // DAO factory saga: real transaction-status polling (no simulated sleeps).
+  FACTORY_CONTRACT_ID: z.string().optional(),
+  FACTORY_TX_POLL_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
+  FACTORY_TX_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(1_000),
+
+  // Fail closed: mock VK fallbacks are rejected unless explicitly enabled.
+  CIRCUIT_REGISTRY_ALLOW_MOCK: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  RELAYER_PUBLIC_KEY: z.string().default(""),
+  MAX_SPONSORED_FEE_STROOPS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(1_000_000)
+    .default(100000),
+
+  CIRCUIT_BREAKER_RPC_FAILURE_THRESHOLD: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(5),
+  CIRCUIT_BREAKER_RPC_RESET_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(30000),
+  CIRCUIT_BREAKER_PINATA_FAILURE_THRESHOLD: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(5),
+  CIRCUIT_BREAKER_PINATA_RESET_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(30000),
+  CIRCUIT_BREAKER_GATEWAY_FAILURE_THRESHOLD: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(5),
+  CIRCUIT_BREAKER_GATEWAY_RESET_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(30000),
+
+  MEMORY_MONITOR_INTERVAL_MS: z.coerce.number().int().positive().default(60000),
+  MEMORY_LIMIT_MB: z.coerce.number().int().positive().default(512),
+  MEMORY_WARN_RATIO: z.coerce.number().min(0).max(1).default(0.8),
+  MEMORY_CRITICAL_RATIO: z.coerce.number().min(0).max(1).default(0.95),
+  MEMORY_AUTO_RESTART: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+
+  MAX_CACHED_DAOS: z.coerce.number().int().positive().default(5000),
+  DB_QUERY_CACHE_MAX_ENTRIES: z.coerce.number().int().positive().default(500),
+
+  DB_BACKEND: z.enum(["sqlite", "postgres", "spanner"]).default("sqlite"),
+  DATABASE_URL: z.string().optional(),
+  DB_DUAL_WRITE: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  DB_DUAL_WRITE_URL: z.string().optional(),
+  DB_DUAL_WRITE_STRICT: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  // `repository` routes hot-path writes through the Kysely repository layer;
+  // `legacy` keeps the historical raw prepares until parity is proven.
+  DB_WRITE_CUTOVER: z.enum(["legacy", "repository"]).default("legacy"),
+
+  DB_BUSY_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
+  DB_CHECKPOINT_INTERVAL_MS: z.coerce.number().int().positive().default(60000),
+  DB_CHECKPOINT_TRANSACTION_COUNT: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(1000),
+  DB_WAL_WARNING_THRESHOLD_BYTES: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(104857600),
+  DB_BACKUP_INTERVAL_MS: z.coerce.number().int().positive().default(3600000),
+  DB_RETRY_COUNT: z.coerce.number().int().positive().default(5),
+  DB_RETRY_BASE_DELAY_MS: z.coerce.number().int().positive().default(50),
+  DB_RETRY_MAX_DELAY_MS: z.coerce.number().int().positive().default(2000),
+
+  // Submit Queue (for bounded concurrency and backpressure)
+  SUBMIT_QUEUE_MAX_DEPTH: z.coerce.number().int().positive().default(100),
+  SUBMIT_QUEUE_ITEM_TIMEOUT_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(120000), // 2 minutes
+
+  // RPC Concurrency Limits
+  RPC_MAX_CONCURRENT_REQUESTS: z.coerce.number().int().positive().default(10),
+
+  // Cache TTLs (for memory bounding)
+  NULLIFIER_CACHE_TTL_MS: z.coerce.number().int().positive().default(600000), // 10 minutes
+  PROOF_CACHE_TTL_MS: z.coerce.number().int().positive().default(600000), // 10 minutes
+  MEMBERSHIP_CACHE_TTL_MS: z.coerce.number().int().positive().default(300000), // 5 minutes
+  NULLIFIER_CACHE_MAX_ENTRIES: z.coerce.number().int().positive().default(10000),
+  PROOF_CACHE_MAX_ENTRIES: z.coerce.number().int().positive().default(5000),
+
+  MAX_SEQUENCE_RETRY_ATTEMPTS: z.coerce.number().int().positive().default(1),
+  VOTE_SUBMISSION_PENDING_TTL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(300000),
+  VOTE_QUEUE_MAX_DEPTH: z.coerce.number().int().positive().default(100),
+
+  RELAYER_TEST_MODE: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+
+  // Transaction confirmation queue (#172): confirmation polling is delegated
+  // to a single background worker that polls with exponential backoff + jitter.
+  CONFIRMATION_QUEUE_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v === "true"),
+  CONFIRMATION_INITIAL_DELAY_MS: z.coerce.number().int().positive().default(2000),
+  CONFIRMATION_MAX_DELAY_MS: z.coerce.number().int().positive().default(30000),
+  CONFIRMATION_MAX_WAIT_MS: z.coerce.number().int().positive().default(60000),
+  CONFIRMATION_BACKOFF_FACTOR: z.coerce.number().min(1).default(2),
+  CONFIRMATION_JITTER_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+  CONFIRMATION_RESULT_CACHE_TTL_MS: z.coerce.number().int().positive().default(300000),
+
+  // WebSocket confirmation notifications (#172)
+  CONFIRMATION_WS_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+  CONFIRMATION_WS_PATH: z.string().default("/ws/confirmations"),
+
+  // Multi-tenant resource isolation & quota enforcement (#307)
+  QUOTA_ENABLED: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((v) => v !== "false"),
+  QUOTA_DEFAULT_RATE_LIMIT: z.coerce.number().int().positive().default(100),
+  QUOTA_DEFAULT_RATE_WINDOW_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(60000),
+  QUOTA_DEFAULT_LEDGER_LIMIT: z.coerce.number().int().positive().default(1000),
+  QUOTA_DEFAULT_STORAGE_LIMIT_BYTES: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(104857600), // 100MB
+  QUOTA_DEFAULT_QUEUE_DEPTH: z.coerce.number().int().positive().default(20),
+  QUOTA_ABUSE_ALERT_THRESHOLD: z.coerce.number().int().positive().default(3),
+  QUOTA_ABUSE_ALERT_WINDOW_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(60000),
+  QUOTA_OVERAGE_JSON: z.string().optional(),
+});
+
+type EnvConfig = z.infer<typeof envSchema>;
+
 function validateBootEnv(): EnvConfig {
   const parseResult = envSchema.safeParse(process.env);
 
@@ -412,11 +944,14 @@ export const config = {
   backupRetentionCount: validatedEnv.BACKUP_RETENTION_COUNT,
   archivalAgeDays: validatedEnv.ARCHIVAL_AGE_DAYS,
   archivalIntervalMs: validatedEnv.ARCHIVAL_INTERVAL_MS,
+  archivalRetentionDays: validatedEnv.ARCHIVE_RETENTION_DAYS,
 
   // Audit log rotation and archival
   auditLogRetentionDays: validatedEnv.AUDIT_LOG_RETENTION_DAYS,
   auditLogRotationIntervalMs: validatedEnv.AUDIT_LOG_ROTATION_INTERVAL_MS,
   auditLogArchiveDir: validatedEnv.AUDIT_LOG_ARCHIVE_DIR,
+  auditAnchorSecretKey: validatedEnv.AUDIT_ANCHOR_SECRET_KEY,
+  auditAnchorIntervalMs: validatedEnv.AUDIT_ANCHOR_INTERVAL_MS,
 
   // Proof Security & Mitigations
   maxProofAgeSeconds: validatedEnv.MAX_PROOF_AGE_SECONDS,
@@ -425,8 +960,7 @@ export const config = {
   walletRateLimitWindowMs: validatedEnv.WALLET_RATE_LIMIT_WINDOW_MS,
   rateLimitTokenHmacSecret: validatedEnv.RATE_LIMIT_TOKEN_HMAC_SECRET,
   rateLimitOverridesJson: validatedEnv.RATE_LIMIT_OVERRIDES_JSON,
-  rateLimitMaxKeys: validatedEnv.RATE_LIMIT_MAX_KEYS,
-  allowPrivateWebhooks: validatedEnv.ALLOW_PRIVATE_WEBHOOKS,
+  rateLimitStore: validatedEnv.RATE_LIMIT_STORE,
   factoryContractId: validatedEnv.FACTORY_CONTRACT_ID,
   factoryTxPollTimeoutMs: validatedEnv.FACTORY_TX_POLL_TIMEOUT_MS,
   factoryTxPollIntervalMs: validatedEnv.FACTORY_TX_POLL_INTERVAL_MS,
