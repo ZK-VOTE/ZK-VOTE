@@ -44,6 +44,16 @@ jobs:
         run: cargo test -p nova-aggregator proptest -- --nocapture
         env:
           PROPTEST_CASES: "1000"
+      - name: Property-based tests — voting/membership/token invariants (ZV-047 / #1087)
+        # Bounded contract-invariant budget (double-vote, tally conservation,
+        # pause/halt, invalid transitions). Until the per-crate proptest
+        # suites land (docs/PROPERTY_TESTING.md), these invocations match zero
+        # tests and stay green; the fixed seed keeps runs reproducible.
+        run: |
+          cargo test -p voting -p membership-sbt -p token property --locked
+        env:
+          PROPTEST_CASES: "256"
+          PROPTEST_SEED: "0x5a4b3c2d"
       - name: Run integration tests (explicit, #575)
         # zkvote-integration-tests is a workspace member but excluded from
         # default-members, so it must be invoked explicitly — otherwise
@@ -235,6 +245,12 @@ jobs:
           tail -20 test-output.log || echo "No test output"
       - name: Lint (includes JSDoc validation + type check)
         run: npm run lint
+      - name: Required typecheck gate (#1071)
+        # Standalone tsc --noEmit step: entry-point/DI regressions must fail
+        # the backend job even when lint configuration changes.
+        run: npm run typecheck
+      - name: Import-cycle gate — backend/src stays acyclic (#1072)
+        run: npm run cycles:check
       - name: Format check
         run: npx prettier --check "src/**/*.ts"
       - name: Validate environment profiles
@@ -259,6 +275,11 @@ jobs:
       - name: Check config schema and .env.example are in sync
         run: |
           npm run config:generate && git diff --exit-code .env.example || (echo '::error::.env.example is out of sync! Run: npm run config:generate' && exit 1)
+      - name: Env reads declared in schema and examples (#1078)
+        # Static coverage gate: every validatedEnv/process.env read exists in
+        # envSchema, every schema key is documented in .env.example, and every
+        # frontend import.meta.env.VITE_* read is in frontend/.env.example.
+        run: npm run env:coverage
       - name: Check configuration security
         run: npm run config:security
       - name: Check migration parity with db-types

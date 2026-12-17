@@ -88,15 +88,31 @@ export interface StellarContext {
 // ===========================================================================
 
 /**
- * The database access surface the backend services consume. This is a subset
- * of `db.ts`'s exported functions; extend it as more services are migrated.
+ * The database access surface the backend services consume. Services should
+ * depend on this port — never on the `db.ts` module singleton — so they stay
+ * unit-testable with an injected fake. `db.ts` exports a structural
+ * implementation (`dbPort`); the composition root hands that object to any
+ * consumer that needs persistence (#1072).
  */
 export interface DbPort {
+  /** Open (if needed) and return the shared write connection. */
+  getDb(): unknown;
+  /** Return the write connection, initializing the database if needed. */
+  getWriteDb(): unknown;
+  /** Return the readonly connection (falls back to the write handle). */
+  getReadDb(): unknown;
+  /** Initialize both connections and run migrations. */
+  initDb(dbPath?: string): unknown;
+  /** Whether the write connection is already initialized (no bootstrap). */
+  isDbInitialized(): boolean;
+  /** Close write and read connections (WAL checkpoint on close). */
+  closeDb(): void;
   /** Read a string from the key/value metadata store (or null). */
-  getMetadata(key: string): Promise<string | null>;
-  /** Write a string to the key/value metadata store. */
-  setMetadata(key: string, value: string): Promise<void>;
+  getMetadata(key: string): unknown;
+  /** Write a value to the key/value metadata store. */
+  setMetadata(key: string, value: unknown): void;
 }
+
 
 // ===========================================================================
 // Logger / metrics surface

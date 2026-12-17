@@ -39,6 +39,18 @@ jobs:
           RUST_BACKTRACE: 1
           RUST_LOG: info
 
+      - name: Property/invariant tests — nightly budget (#1087)
+        # Larger randomized budget for the contract state-machine invariants
+        # documented in docs/PROPERTY_TESTING.md (double-vote, tally
+        # conservation, pause/halt, invalid transitions). Seed is logged with
+        # failures; proptest shrinking produces the minimal counterexample.
+        run: |
+          cargo test -p voting -p membership-sbt -p token property --locked
+        env:
+          PROPTEST_CASES: "10000"
+          PROPTEST_SEED: "0x1a2b3c4d"
+          RUST_BACKTRACE: 1
+
       - name: Upload stress test results
         if: always()
         uses: actions/upload-artifact@v4
