@@ -15,6 +15,9 @@ import {
   validateBody,
   validateQuery,
 } from "../middleware/index.js";
+import * as StellarSdk from "@stellar/stellar-sdk";
+import { config } from "../config.js";
+import { server, relayerKeypair, callWithTimeout, simulateWithBackoff } from "../services/stellar.js";
 import {
   getAuditLogs,
   verifyAuditChain,
@@ -209,45 +212,25 @@ router.post(
   (async (req: Request, res: Response) => {
     try {
       const daoId = Number(req.params.daoId);
-      const { member, role } = req.body || {};
+      const { member, role, admin } = req.body || {};
+      if (!Number.isInteger(daoId) || daoId < 1) return res.status(400).json({ error: "Invalid daoId" });
+      if (!member || typeof member !== "string") return res.status(400).json({ error: "member address is required" });
+      if (typeof role !== "number" || ![0, 1, 2].includes(role)) return res.status(400).json({ error: "role must be 0 (Admin), 1 (Member), or 2 (Auditor)" });
+      if (!admin || typeof admin !== "string") return res.status(400).json({ error: "admin address is required" });
+      if (!config.daoRegistryContractId) return res.status(503).json({ error: "DAO registry not configured" });
 
-      if (!Number.isInteger(daoId) || daoId < 1) {
-        res.status(400).json({ error: "Invalid daoId" });
-        return;
-      }
-
-      if (!member || typeof member !== "string") {
-        res.status(400).json({ error: "member address is required" });
-        return;
-      }
-
-      if (typeof role !== "number" || ![0, 1, 2].includes(role)) {
-        res
-          .status(400)
-          .json({
-            error: "role must be 0 (Admin), 1 (Member), or 2 (Auditor)",
-          });
-        return;
-      }
-
+      const contract = new StellarSdk.Contract(config.daoRegistryContractId);
+      const account = await (server as StellarSdk.rpc.Server).getAccount(relayerKeypair.publicKey());
+      const tx = new StellarSdk.TransactionBuilder(account, { fee: "100000", networkPassphrase: config.networkPassphrase })
+        .addOperation(contract.call("assign_role", StellarSdk.nativeToScVal(daoId,{type:"u64"}), new StellarSdk.Address(member).toScVal(), StellarSdk.nativeToScVal(role,{type:"u32"}), new StellarSdk.Address(admin).toScVal()))
+        .setTimeout(30).build();
+      const sim = await callWithTimeout(() => simulateWithBackoff(() => (server as StellarSdk.rpc.Server).simulateTransaction(tx)), "simulate_assign_role");
+      if (!StellarSdk.rpc.Api.isSimulationSuccess(sim)) return res.status(400).json({ error: "assign_role simulation failed", details: JSON.stringify(sim.error ?? sim).slice(0,500) });
+      const prepared = StellarSdk.rpc.assembleTransaction(tx, sim).build();
       const roleNames = ["Admin", "Member", "Auditor"];
-      log("info", "admin_role_assignment_requested", {
-        daoId,
-        member: `${member.slice(0, 8)}...`,
-        role: roleNames[role],
-      });
-
-      res.json({
-        status: "success",
-        message: `Role assignment recorded for processing`,
-        daoId,
-        member,
-        role: roleNames[role],
-      });
+      return res.json({ success: true, prepared: true, xdr: prepared.toXDR(), daoId, member, role, roleName: roleNames[role] });
     } catch (err) {
-      log("error", "admin_role_assignment_failed", {
-        error: (err as Error).message,
-      });
+      log("error", "admin_role_assignment_failed", { error: (err as Error).message });
       res.status(500).json({ error: "Failed to assign role" });
     }
   }) as AsyncHandler,
