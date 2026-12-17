@@ -265,7 +265,7 @@ const EVENTS_PAGE_LIMIT = 100;
  * events permanently. Follow the response cursor until a short page, and
  * drop anything past `endLedger` (cursor pages aren't bounded by it).
  */
-async function fetchContractEvents(
+export async function fetchContractEvents(
   server: StellarSdk.rpc.Server,
   contractId: string,
   startLedger: number,
