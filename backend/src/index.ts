@@ -30,6 +30,7 @@ import {
 // Startup phases and declarative routes (#358 follow-up).
 import { createStartupPhases } from "./startup-phases.js";
 import { mountRoutes } from "./routes/index.js";
+import { recoverQueuedVoteJobs } from "./routes/voting.js";
 import { initializeTelemetry } from "./services/tracing.js";
 import swaggerUi from "swagger-ui-express";
 import { ServiceSupervisor } from "./services/supervisor.js";
@@ -682,6 +683,12 @@ async function startBackgroundServices(): Promise<void> {
   // Dedicated confirmation worker (#172): single poller for all outstanding
   // transaction-confirmation waits, with exponential backoff + jitter.
   startConfirmationWorker();
+  try {
+    const recoveredVotes = recoverQueuedVoteJobs();
+    if (recoveredVotes > 0) log('info', 'Recovered queued vote jobs', { recoveredVotes });
+  } catch (err) {
+    log('warn', 'Vote queue recovery skipped', { error: (err as Error).message });
+  }
 
   // Probe Horizon, Soroban RPC and anchor pools on one cadence so routing,
   // finality-lag bounds and /health reflect live endpoint state (#745).

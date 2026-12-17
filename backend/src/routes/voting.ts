@@ -78,6 +78,7 @@ import {
   getVoteJobById,
   updateVoteJobStatus,
   getVoteQueueDepth,
+  listPendingVoteJobs,
 } from "../services/db.js";
 import {
   calculateProofHash,
@@ -1988,5 +1989,28 @@ router.post(
     }
   }) as AsyncHandler,
 );
+
+
+export function recoverQueuedVoteJobs(): number {
+  const pending = listPendingVoteJobs(500);
+  let recovered = 0;
+  for (const row of pending) {
+    if (voteQueue.some((j) => j.id === row.id)) continue;
+    try {
+      const payload = JSON.parse(row.payload) as VoteQueuedPayload;
+      voteQueue.push({ id: row.id, payload, attempts: row.attempts || 0 });
+      recovered++;
+    } catch {
+      updateVoteJobStatus(row.id, "FAILED", { errorMessage: "Invalid queued payload on recovery" });
+    }
+  }
+  if (recovered > 0 && !voteQueueWorkerRunning) {
+    voteQueueWorkerRunning = true;
+    void processVoteQueue();
+  }
+  recordAsyncQueueDepth(voteQueue.length);
+  voteQueueDepthGauge.set(voteQueue.length);
+  return recovered;
+}
 
 export default router;
