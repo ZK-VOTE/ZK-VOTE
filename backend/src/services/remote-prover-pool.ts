@@ -97,6 +97,11 @@ export class InvalidCircuitArtifactError extends Error {
   }
 }
 
+// TTL for completed/failed/cancelled jobs before eviction from the registry.
+const JOB_REGISTRY_TTL_MS = 30 * 60 * 1000; // 30 minutes
+// Maximum total entries kept in the job registry (bounds memory growth).
+const JOB_REGISTRY_MAX_SIZE = 10_000;
+
 export class RemoteProverPool extends EventEmitter {
   private readonly maxConcurrency: number;
   private readonly maxQueueDepth: number;
@@ -107,6 +112,7 @@ export class RemoteProverPool extends EventEmitter {
   private pendingQueue: ProverJob[] = [];
   private jobRegistry = new Map<string, ProverJob>();
   private pinnedArtifacts = new Map<string, PinnedCircuitArtifact>();
+  private evictionTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: RemoteProverPoolOptions = {}) {
     super();
@@ -116,6 +122,49 @@ export class RemoteProverPool extends EventEmitter {
     this.jobTimeoutMs = options.jobTimeoutMs ?? 60000;
 
     this.registerDefaultArtifacts();
+
+    // Periodically evict expired completed/failed/cancelled jobs so the
+    // registry stays bounded in memory.
+    this.evictionTimer = setInterval(() => this.evictExpiredJobs(), 60_000);
+    if (this.evictionTimer.unref) this.evictionTimer.unref();
+  }
+
+  public shutdown(): void {
+    if (this.evictionTimer) {
+      clearInterval(this.evictionTimer);
+      this.evictionTimer = null;
+    }
+  }
+
+  /**
+   * Remove terminal jobs (completed / failed / cancelled) that are older than
+   * JOB_REGISTRY_TTL_MS, then enforce the hard registry size cap.
+   */
+  private evictExpiredJobs(): void {
+    const cutoff = Date.now() - JOB_REGISTRY_TTL_MS;
+    const terminal = new Set<ProverJobStatus>(["completed", "failed", "cancelled"]);
+
+    for (const [id, job] of this.jobRegistry) {
+      if (terminal.has(job.status) && (job.completedAt ?? 0) < cutoff) {
+        this.jobRegistry.delete(id);
+      }
+    }
+
+    // If still over cap, evict the oldest terminal entries first.
+    if (this.jobRegistry.size > JOB_REGISTRY_MAX_SIZE) {
+      const sorted = [...this.jobRegistry.entries()]
+        .filter(([, j]) => terminal.has(j.status))
+        .sort(([, a], [, b]) => (a.completedAt ?? 0) - (b.completedAt ?? 0));
+      let excess = this.jobRegistry.size - JOB_REGISTRY_MAX_SIZE;
+      for (const [id] of sorted) {
+        if (excess-- <= 0) break;
+        this.jobRegistry.delete(id);
+      }
+    }
+
+    log("debug", "prover_registry_eviction", {
+      registrySize: this.jobRegistry.size,
+    });
   }
 
   private registerDefaultArtifacts() {
@@ -327,15 +376,32 @@ export class RemoteProverPool extends EventEmitter {
     }
   }
 
-  // Canonical Groth16 proving matching local proving byte-for-byte
+  // Canonical Groth16 proving matching local proving byte-for-byte.
+  //
+  // PRODUCTION SAFETY: This method throws in production when no real prover
+  // backend is wired in. The placeholder proof below is used exclusively in
+  // the test environment (NODE_ENV=test or RELAYER_TEST_MODE=true). Callers
+  // must never receive a hardcoded proof in production — the route layer will
+  // surface the error as a 500 so it cannot be silently mistaken for a valid proof.
   private async proveWitnessCanonical(request: ZKV1WitnessRequest): Promise<{ proof: Groth16ProofOutput; publicSignals: string[] }> {
-    // Verify inputs contain valid signals
+    const isTestEnv =
+      process.env.NODE_ENV === "test" || process.env.RELAYER_TEST_MODE === "true";
+
+    if (!isTestEnv) {
+      // In production, a real prover worker/sidecar must be integrated here.
+      // Refusing to return a hardcoded proof prevents silent proof spoofing.
+      throw new Error(
+        "No remote prover backend configured. Integrate a real Groth16 prover worker before deploying.",
+      );
+    }
+
+    // --- TEST-ONLY PLACEHOLDER ---
+    // These values are intentionally static and must NOT be used as real proofs.
     const w = request.witness;
     const pollId = String(w.pollId || w.proposalId || "1");
     const choice = String(w.choice ?? "1");
     const root = String((w.merkleProof as any)?.root || w.root || "0x00");
 
-    // Standard canonical BN254 Groth16 proof format
     return {
       proof: {
         pi_a: [
@@ -373,6 +439,8 @@ export class RemoteProverPool extends EventEmitter {
       queueDepth: this.pendingQueue.length,
       maxQueueDepth: this.maxQueueDepth,
       totalRegisteredJobs: this.jobRegistry.size,
+      jobRegistryTtlMs: JOB_REGISTRY_TTL_MS,
+      jobRegistryMaxSize: JOB_REGISTRY_MAX_SIZE,
     };
   }
 }
