@@ -127,6 +127,13 @@ template Vote(levels) {
     // 4. Verify candidate index is within bounds: voteChoice < numCandidates
     // Uses 32-bit LessThan comparator from circomlib.
     // This prevents a voter from proving a vote for a non-existent candidate.
+    // LessThan(32) is only sound for inputs < 2^32: without these range checks
+    // a value such as p - 1 wraps in the field and compares as "smaller".
+    component choiceBits = Num2Bits(32);
+    choiceBits.in <== voteChoice;
+    component candidateBits = Num2Bits(32);
+    candidateBits.in <== numCandidates;
+
     component validChoice = LessThan(32);
     validChoice.in[0] <== voteChoice;
     validChoice.in[1] <== numCandidates;

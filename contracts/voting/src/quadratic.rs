@@ -335,6 +335,7 @@ impl Voting {
             allocations_hash,
             total_credits_spent,
         };
+        Self::record_storage(&env, dao_id, 1, crate::BALLOT_BYTES);
         env.storage().persistent().set(&ballot_key, &ballot);
         Self::bump_persistent(&env, &ballot_key);
 
@@ -352,6 +353,7 @@ impl Voting {
         Self::bump_persistent(&env, &credits_key);
 
         QvVoteEvent {
+            schema_version: crate::EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             nullifier,
@@ -433,6 +435,7 @@ impl Voting {
         Self::bump_persistent(&env, &fin_key);
 
         QvTallyEvent {
+            schema_version: crate::EVENT_SCHEMA_VERSION,
             dao_id,
             round_id,
             ballots: Self::qv_ballot_count(env.clone(), dao_id, round_id),

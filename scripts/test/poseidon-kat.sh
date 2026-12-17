@@ -73,7 +73,8 @@ echo "Step 4: Deploying contracts..."
 
 REGISTRY_ID=$(stellar contract deploy \
   --wasm target/wasm32v1-none/release/dao_registry.wasm \
-  --source "$KEY_NAME" --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" 2>&1 | tail -1)
+  --source "$KEY_NAME" --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
+  -- --admin "$(stellar keys address "$KEY_NAME")" 2>&1 | tail -1)
 echo "  DAORegistry: $REGISTRY_ID"
 
 SBT_ID=$(stellar contract deploy \
@@ -87,6 +88,11 @@ TREE_ID=$(stellar contract deploy \
   --source "$KEY_NAME" --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
   -- --sbt_contract "$SBT_ID" --registry "$REGISTRY_ID" 2>&1 | tail -1)
 echo "  MembershipTree: $TREE_ID"
+
+# The tree is the only writer this test needs (category 2 = membership).
+stellar contract invoke --id "$REGISTRY_ID" \
+  --source "$KEY_NAME" --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
+  -- set_storage_writer --category 2 --writer "$TREE_ID"
 echo ""
 
 # Step 5: Contracts initialized via CAP-0058 constructors at deploy time

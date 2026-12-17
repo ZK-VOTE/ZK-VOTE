@@ -83,17 +83,22 @@ fn test_vote_with_wrong_root_fails() {
     env.mock_all_auths();
 
     // Deploy contracts using direct crate registration
-    let registry_id = env.register(dao_registry::DaoRegistry, ());
+    let registry_id = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let sbt_id = env.register(membership_sbt::MembershipSbt, (registry_id.clone(),));
     let tree_id = env.register(
         membership_tree::MembershipTree,
         (sbt_id.clone(), registry_id.clone()),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&2, &tree_id);
     let guardian = Address::generate(&env);
     let voting_id = env.register(
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
     // `set_vk` is fail-closed without a transcript registry (#662).
     zkvote_integration_tests::testkit::install_permissive_transcript_registry(&env, &voting_id);
 
@@ -243,17 +248,22 @@ fn test_vote_with_correct_root_succeeds() {
     env.mock_all_auths();
 
     // Deploy contracts using direct crate registration
-    let registry_id = env.register(dao_registry::DaoRegistry, ());
+    let registry_id = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let sbt_id = env.register(membership_sbt::MembershipSbt, (registry_id.clone(),));
     let tree_id = env.register(
         membership_tree::MembershipTree,
         (sbt_id.clone(), registry_id.clone()),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&2, &tree_id);
     let guardian = Address::generate(&env);
     let voting_id = env.register(
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
     // `set_vk` is fail-closed without a transcript registry (#662).
     zkvote_integration_tests::testkit::install_permissive_transcript_registry(&env, &voting_id);
 

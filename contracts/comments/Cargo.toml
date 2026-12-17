@@ -11,6 +11,7 @@ soroban-sdk = { workspace = true }
 zkvote-groth16 = { path = "../zkvote-groth16" }
 
 [dev-dependencies]
+dao-registry = { path = "../dao-registry" }
 soroban-sdk = { workspace = true, features = ["testutils"] }
 
 [features]

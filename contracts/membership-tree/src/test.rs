@@ -17,6 +17,25 @@ mod mock_registry {
 
     #[contractimpl]
     impl MockRegistry {
+        pub fn record_storage_footprint(
+            _env: Env,
+            _dao_id: u64,
+            _category: u32,
+            _entries: u32,
+            _bytes: u64,
+            _writer: Address,
+        ) {
+        }
+
+        pub fn release_storage_footprint(
+            _env: Env,
+            _dao_id: u64,
+            _category: u32,
+            _bytes: u64,
+            _writer: Address,
+        ) {
+        }
+
         pub fn set_admin(env: Env, dao_id: u64, admin: Address) {
             env.storage()
                 .persistent()
@@ -58,6 +77,10 @@ mod mock_sbt {
         pub fn set_member(env: Env, dao_id: u64, member: Address, has: bool) {
             let key = DataKey::Member(dao_id, member);
             env.storage().persistent().set(&key, &has);
+        }
+
+        pub fn revoke(env: Env, dao_id: u64, member: Address, _admin: Address) {
+            Self::set_member(env, dao_id, member, false);
         }
 
         pub fn has(env: Env, dao_id: u64, of: Address) -> bool {
@@ -962,4 +985,62 @@ fn test_root_reproducible_under_interleaved_removals_and_inserts() {
         leaves[restored as usize] = U256::from_u32(&env, 0x3000 + restored);
         assert_root_reproducible(&env, &tree_id, dao_id, &leaves);
     }
+}
+
+// ── Quota enforcement against the real registry (#1103) ─────────────────────
+
+#[test]
+fn test_leaves_count_against_dao_quota_and_are_released() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.cost_estimate().budget().reset_unlimited();
+
+    let admin = Address::generate(&env);
+    let registry_id = env.register(dao_registry::DaoRegistry, (admin.clone(),));
+    let sbt_id = env.register(mock_sbt::MockSbt, ());
+    let tree_id = env.register(MembershipTree, (sbt_id.clone(), registry_id.clone()));
+    let registry = dao_registry::DaoRegistryClient::new(&env, &registry_id);
+    let sbt = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree = MembershipTreeClient::new(&env, &tree_id);
+    sbt.set_registry(&registry_id);
+    registry.set_storage_writer(&2, &tree_id);
+
+    let dao_id = registry.create_dao(
+        &soroban_sdk::String::from_str(&env, "Quota"),
+        &admin,
+        &false,
+        &true,
+        &None,
+    );
+    tree.init_tree(&dao_id, &4, &Symbol::new(&env, "BN254"), &admin);
+
+    let base = registry.get_storage_footprint(&dao_id);
+    registry.set_dao_quota(
+        &dao_id,
+        &(base.total_entries + 1),
+        &base.total_bytes.saturating_add(64),
+        &admin,
+    );
+
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    sbt.set_member(&dao_id, &first, &true);
+    sbt.set_member(&dao_id, &second, &true);
+    tree.register_with_caller(&dao_id, &U256::from_u32(&env, 1), &first);
+    assert_eq!(
+        registry.get_storage_footprint(&dao_id).membership_entries,
+        1
+    );
+
+    // Full: the second leaf reverts and leaves the tree untouched.
+    let commitment = U256::from_u32(&env, 2);
+    assert!(tree
+        .try_register_with_caller(&dao_id, &commitment, &second)
+        .is_err());
+    assert_eq!(tree.get_tree_info(&dao_id).1, 1);
+
+    tree.remove_member(&dao_id, &first, &admin);
+    tree.reinstate_member(&dao_id, &first, &admin);
+    assert_eq!(registry.get_storage_footprint(&dao_id), base);
+    tree.register_with_caller(&dao_id, &commitment, &second);
 }

@@ -121,6 +121,7 @@ impl Voting {
         Self::bump_persistent(&env, &key);
 
         SybilWeightCapSetEvent {
+            schema_version: crate::EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             cap,
@@ -379,6 +380,7 @@ impl Voting {
         Self::clear_reentrancy_lock(&env);
 
         WeightedVoteEvent {
+            schema_version: crate::EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             choice: vote_choice,

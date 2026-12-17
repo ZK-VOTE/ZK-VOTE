@@ -15,6 +15,7 @@ import {
 import { ConfirmModal } from "./ui/ConfirmModal";
 import DAOProfileEditor from "./DAOProfileEditor";
 import NotificationSettings from "./NotificationSettings";
+import HaltControlPanel from "./HaltControlPanel";
 import { Settings, Users, FileText, Loader2, ShieldAlert } from "lucide-react";
 
 /** Mirrors backend/src/services/haltStatus.ts's HALT_TIERS (ZV-114 / #954). */
@@ -60,10 +61,8 @@ export default function DAOSettings({
   const [haltTiers, setHaltTiers] = useState<HaltTierStatus[] | null>(null);
   const [haltStatusError, setHaltStatusError] = useState(false);
 
-  // Tiered emergency halt status (ZV-114 / #954): read-only, public
-  // endpoint - this is display only, there is no in-app action to
-  // activate/ratify/resume a halt (those are guardian/quorum contract
-  // calls, see backend/src/services/haltStatus.ts).
+  // Tiered emergency halt status (ZV-114 / #954), public and read-only.
+  // Guardian actions live in HaltControlPanel (#1100).
   useEffect(() => {
     let cancelled = false;
     relayerFetch("/voting/halt/status")
@@ -242,8 +241,7 @@ export default function DAOSettings({
         </CardContent>
       </Card>
 
-      {/* Emergency Halt Status (ZV-114 / #954) - read-only; activation is a
-          guardian/quorum contract call, not an in-app action here. */}
+      {/* Emergency Halt Status (ZV-114 / #954) */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -253,8 +251,7 @@ export default function DAOSettings({
           <CardDescription>
             Live status of the protocol's tiered emergency halt. A halted
             tier blocks only its own operations; it is activated and
-            resumed by the guardian/quorum directly against the contract,
-            not from this page.
+            resumed by the guardian and halt quorum.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -297,6 +294,8 @@ export default function DAOSettings({
           )}
         </CardContent>
       </Card>
+
+      <HaltControlPanel publicKey={publicKey} kit={kit} />
 
       {/* Profile Editor */}
       <DAOProfileEditor

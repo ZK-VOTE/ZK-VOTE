@@ -16,17 +16,23 @@ use voting::{VerificationKey, VoteMode, VotingClient};
 // the test asserts anything. See zkvote_integration_tests::test_support.
 use zkvote_integration_tests::test_support::attach_transcript_registry;
 fn setup_contracts(env: &Env) -> (Address, Address, Address, Address, Address) {
-    let registry_id = env.register(dao_registry::DaoRegistry, ());
+    let registry_id = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let sbt_id = env.register(membership_sbt::MembershipSbt, (registry_id.clone(),));
     let tree_id = env.register(
         membership_tree::MembershipTree,
         (sbt_id.clone(), registry_id.clone()),
     );
+    env.mock_all_auths();
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&2, &tree_id);
     let guardian = Address::generate(env);
     let voting_id = env.register(
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
     // `set_vk` is fail-closed without a transcript registry (#662).
     zkvote_integration_tests::testkit::install_permissive_transcript_registry(env, &voting_id);
 

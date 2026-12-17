@@ -9,6 +9,84 @@ jobs:
   stress:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        run: npm ci
+      - name: Exercise standby ranking, hot swap, compromise and sweep
+        run: |
+          mkdir -p reports
+          set +e
+          npx tsx --test --test-reporter=tap --test-reporter-destination=reports/relayer-key-lifecycle.tap tests/relayer-key-lifecycle.test.ts
+          test_status=$?
+          node ../scripts/ci/build-relayer-drill-report.mjs reports/relayer-key-lifecycle.tap reports/relayer-key-lifecycle.json
+          report_status=$?
+          if [ "$test_status" -ne 0 ] || [ "$report_status" -ne 0 ]; then exit 1; fi
+      - name: Archive relayer drill report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relayer-key-lifecycle-report
+          path: |
+            backend/reports/relayer-key-lifecycle.tap
+            backend/reports/relayer-key-lifecycle.json
+            backend/reports/relayer-key-lifecycle.md
+          retention-days: 90
+
+  fault-injection-drill:
+    name: Dependency fault-injection and recovery drill
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Fake dependencies only: this job is deliberately given no secrets.
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        run: npm ci
+      - name: Inject RPC, Horizon, database and clock faults
+        env:
+          RELAYER_TEST_MODE: "true"
+        run: |
+          mkdir -p reports
+          set +e
+          npx tsx --test --test-force-exit --test-reporter=tap --test-reporter-destination=reports/fault-drill.tap tests/drills/fault-drills.test.ts
+          test_status=$?
+          node ../scripts/ci/build-fault-drill-report.mjs reports/fault-drill.tap reports/fault-drill.json
+          report_status=$?
+          cat reports/fault-drill.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$test_status" -ne 0 ] || [ "$report_status" -ne 0 ]; then exit 1; fi
+      - name: Archive fault drill report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fault-injection-drill-report
+          path: backend/reports/fault-drill.*
+          retention-days: 90
+
+  publish-nightly-report:
+    name: Publish machine-readable and human-readable SLO report
+    if: always()
+    needs: [stress-tests, load-test-backend, relayer-key-lifecycle-drill]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      issues: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
