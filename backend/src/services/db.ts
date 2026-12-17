@@ -1338,6 +1338,22 @@ export function initDb(dbPath?: string): DatabaseType {
     CREATE INDEX IF NOT EXISTS idx_vote_jobs_status ON vote_jobs(status);
     CREATE INDEX IF NOT EXISTS idx_vote_jobs_nullifier ON vote_jobs(nullifier_hash);
 
+    CREATE TABLE IF NOT EXISTS remediation_actions (
+      id TEXT PRIMARY KEY,
+      timestamp TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      actor_ip_hash TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      metadata_json TEXT,
+      tx_hash TEXT,
+      immutable INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE INDEX IF NOT EXISTS idx_remediation_actions_action ON remediation_actions(action);
+    CREATE INDEX IF NOT EXISTS idx_remediation_actions_target ON remediation_actions(target);
+
     -- Auth tokens table: stores hashed authentication tokens with expiration and metadata
     CREATE TABLE IF NOT EXISTS auth_tokens (
       id TEXT PRIMARY KEY,
@@ -4252,4 +4268,28 @@ export function getVoteReceiptsByDao(
     )
     .all(daoId, limit, offset);
   return rows ? (rows as Record<string, unknown>[]) : [];
+}
+
+export function insertRemediationAction(row: { id:string; timestamp:string; action:string; target:string; reason:string; actor:string; actorIpHash:string; idempotencyKey:string; metadataJson?:string|null; txHash?:string|null; }): void {
+  const db = getDb();
+  db.prepare(`INSERT INTO remediation_actions (id,timestamp,action,target,reason,actor,actor_ip_hash,idempotency_key,metadata_json,tx_hash,immutable) VALUES (?,?,?,?,?,?,?,?,?,?,1)`).run(
+    row.id,row.timestamp,row.action,row.target,row.reason,row.actor,row.actorIpHash,row.idempotencyKey,row.metadataJson ?? null,row.txHash ?? null);
+}
+export function getRemediationActionByIdempotencyKey(key:string): {id:string}|null {
+  const db = getDb();
+  return (db.prepare(`SELECT id FROM remediation_actions WHERE idempotency_key = ?`).get(key) as {id:string}|undefined) ?? null;
+}
+export function listRemediationActions(filters:{action?:string;target?:string;limit?:number;offset?:number}): {rows:any[];total:number} {
+  const db = getDb();
+  const where:string[]=[]; const params:any[]=[];
+  if (filters.action){ where.push('action = ?'); params.push(filters.action); }
+  if (filters.target){ where.push('target = ?'); params.push(filters.target); }
+  const whereSql = where.length?`WHERE ${where.join(' AND ')}`:'';
+  const total = (db.prepare(`SELECT COUNT(*) as c FROM remediation_actions ${whereSql}`).get(...params) as any).c as number;
+  const rows = db.prepare(`SELECT * FROM remediation_actions ${whereSql} ORDER BY timestamp DESC LIMIT ? OFFSET ?`).all(...params, filters.limit ?? 100, filters.offset ?? 0) as any[];
+  return {rows,total};
+}
+export function listPendingVoteJobs(limit=100): any[] {
+  const db = getDb();
+  return db.prepare(`SELECT * FROM vote_jobs WHERE status IN ('QUEUED','FAILED','PROCESSING') AND attempts < max_attempts ORDER BY created_at ASC LIMIT ?`).all(limit) as any[];
 }
