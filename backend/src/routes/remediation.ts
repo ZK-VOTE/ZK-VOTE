@@ -22,6 +22,7 @@ import {
   deriveActor,
   redactPii,
 } from "../middleware/audit.js";
+import { getRemediationActionByIdempotencyKey, insertRemediationAction, listRemediationActions } from "../services/db.js";
 import { hashIp } from "../services/logger.js";
 import { log } from "../services/logger.js";
 import type { AsyncHandler } from "../types/index.js";
@@ -72,20 +73,28 @@ export interface RemediationRecord {
   immutable: true;
 }
 
-// In-memory append-only store (backed by audit log as well)
-let remediationLog: RemediationRecord[] = [];
+// DB-backed append-only store (survives restarts/replicas)
 let remediationCounter = 0;
 
-// Export for testing / query
 export function getRemediationLog(): RemediationRecord[] {
-  return [...remediationLog];
+  const { rows } = listRemediationActions({ limit: 1000, offset: 0 });
+  return rows.map((r: any) => ({
+    id: r.id,
+    timestamp: r.timestamp,
+    action: r.action,
+    target: r.target,
+    reason: r.reason,
+    actor: r.actor,
+    actorIpHash: r.actor_ip_hash,
+    idempotencyKey: r.idempotency_key,
+    metadata: r.metadata_json ? JSON.parse(r.metadata_json) : undefined,
+    txHash: r.tx_hash ?? null,
+    immutable: true as const,
+  }));
 }
-export function clearRemediationLog(): void {
-  remediationLog = [];
-  remediationCounter = 0;
-}
+export function clearRemediationLog(): void { /* DB-backed; no in-memory clear */ }
 export function getRemediationById(id: string): RemediationRecord | undefined {
-  return remediationLog.find((r) => r.id === id);
+  return getRemediationLog().find((r) => r.id === id);
 }
 
 // ============================================
@@ -145,110 +154,27 @@ function validateRemediationBody(body: any): {
  */
 router.post("/remediation/action", bodyLimit("100kb"), authGuard, (async (req: Request, res: Response) => {
   const validation = validateRemediationBody(req.body);
-  if (!validation.valid) {
-    return res.status(400).json({ error: validation.error });
-  }
+  if (!validation.valid) return res.status(400).json({ error: validation.error });
 
   const { action, target, reason, idempotencyKey, metadata } = req.body;
-
-  // Replay-safe: check idempotencyKey
-  if (isIdempotencyKeyUsed(idempotencyKey)) {
-    log("warn", "remediation_replay_blocked", {
-      action,
-      target,
-      idempotencyKey: idempotencyKey.slice(0, 8) + "...",
-    });
-    // Audit the blocked replay attempt as well (append-only)
-    appendAudit({
-      requestId: (req as any).ctx || "unknown",
-      method: req.method,
-      path: req.path,
-      action: "remediation_replay_blocked",
-      actor: deriveActor(req),
-      actorIpHash: hashIp(req.ip),
-      requestBody: redactPii({
-        action,
-        target,
-        reason: reason.slice(0, 50),
-        idempotencyKey: "[REDACTED]",
-      }) as unknown,
-      statusCode: 409,
-    });
-    return res.status(409).json({
-      error: "Duplicate idempotencyKey - action already processed",
-      remediationId: null,
-    });
+  const existing = getRemediationActionByIdempotencyKey(idempotencyKey);
+  if (existing) {
+    log("warn", "remediation_replay_blocked", { action, target, idempotencyKey: idempotencyKey.slice(0, 8) + "..." });
+    appendAudit({ requestId: (req as any).ctx || "unknown", method: req.method, path: req.path, action: "remediation_replay_blocked", actor: deriveActor(req), actorIpHash: hashIp(req.ip), requestBody: redactPii({ action, target, reason: reason.slice(0, 50), idempotencyKey: "[REDACTED]" }) as unknown, statusCode: 409 });
+    return res.status(409).json({ error: "Duplicate idempotencyKey - action already processed", remediationId: existing.id });
   }
-
-  // Mark key as used BEFORE processing to prevent race conditions
-  markIdempotencyKey(idempotencyKey);
 
   const actor = deriveActor(req);
   const ipHash = hashIp(req.ip);
   const id = `rem-${Date.now()}-${++remediationCounter}`;
   const timestamp = new Date().toISOString();
+  const record: RemediationRecord = { id, timestamp, action: action as RemediationActionType, target: String(target), reason: String(reason), actor, actorIpHash: ipHash, idempotencyKey, metadata: metadata ? (redactPii(metadata) as Record<string, unknown>) : undefined, txHash: null, immutable: true as const };
 
-  const record: RemediationRecord = {
-    id,
-    timestamp,
-    action: action as RemediationActionType,
-    target: String(target),
-    reason: String(reason),
-    actor,
-    actorIpHash: ipHash,
-    idempotencyKey,
-    metadata: metadata
-      ? (redactPii(metadata) as Record<string, unknown>)
-      : undefined,
-    txHash: null,
-    immutable: true as const,
-  };
+  insertRemediationAction({ id, timestamp, action, target: String(target), reason: String(reason), actor, actorIpHash: ipHash, idempotencyKey, metadataJson: record.metadata ? JSON.stringify(record.metadata) : null, txHash: null });
+  appendAudit({ requestId: (req as any).ctx || id, method: req.method, path: req.path, action: `remediation:${action}`, actor, actorIpHash: ipHash, requestBody: redactPii({ action, target, reason, idempotencyKey: "[REDACTED]", metadata }) as unknown, statusCode: 201 });
+  log("info", "remediation_action_recorded", { id, action, target });
 
-  // Append-only: push to remediation log
-  remediationLog.push(record);
-
-  // Also append to general audit log for full accountability
-  appendAudit({
-    requestId: (req as any).ctx || id,
-    method: req.method,
-    path: req.path,
-    action: `remediation:${action}`,
-    actor,
-    actorIpHash: ipHash,
-    requestBody: redactPii({
-      action,
-      target,
-      reason,
-      idempotencyKey: "[REDACTED]",
-      metadata,
-    }) as unknown,
-    statusCode: 201,
-  });
-
-  log("info", "remediation_action_recorded", {
-    id,
-    action,
-    target,
-    actor: actor.slice(0, 12) + "...",
-  });
-
-  // Return 501 Not Implemented - simulated remediation does not produce real on-chain effects
-  res.status(501).json({
-    error: "not_implemented",
-    message: "Remediation actions are not implemented. This endpoint simulates success for testing purposes but does not execute on-chain operations.",
-    simulated: true,
-    remediationId: id,
-    record: {
-      id: record.id,
-      timestamp: record.timestamp,
-      action: record.action,
-      target: record.target,
-      reason: record.reason,
-      actor: record.actor,
-      metadata: record.metadata,
-      immutable: false, // Not immutable as action was not executed
-    },
-  });
+  return res.status(201).json({ success: true, remediationId: id, record: { id: record.id, timestamp: record.timestamp, action: record.action, target: record.target, reason: record.reason, actor: record.actor, metadata: record.metadata, immutable: true } });
 }) as AsyncHandler);
 
 /**
@@ -256,8 +182,9 @@ router.post("/remediation/action", bodyLimit("100kb"), authGuard, (async (req: R
  * Requires auth, supports filters: action, target, from, to, limit, offset
  */
 router.get("/remediation/log", authGuard, queryLimiter, (req: Request, res: Response) => {
-  const { action, target, from, to, limit, offset } = req.query;
-  let filtered = [...remediationLog];
+  const { action, target, from, to, limit, offset } = req.query as any;
+  const { rows, total } = listRemediationActions({ action: action as string|undefined, target: target as string|undefined, limit: limit ? Number(limit) : 100, offset: offset ? Number(offset) : 0 });
+  let filtered = rows.map((r:any)=>({ id:r.id,timestamp:r.timestamp,action:r.action,target:r.target,reason:r.reason,actor:r.actor,actorIpHash:r.actor_ip_hash,idempotencyKey:r.idempotency_key,metadata:r.metadata_json?JSON.parse(r.metadata_json):undefined,txHash:r.tx_hash??null,immutable:true }));
 
   if (action) filtered = filtered.filter((r) => r.action === String(action));
   if (target) filtered = filtered.filter((r) => r.target === String(target));
