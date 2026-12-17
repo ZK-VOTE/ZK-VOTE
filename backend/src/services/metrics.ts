@@ -1160,6 +1160,18 @@ export const backupAgeSeconds = new Gauge({
   registers: [register],
 });
 
+export const auditChainValid = new Gauge({
+  name: "zkvote_audit_chain_valid",
+  help: "1 if the last audit-log chain verification passed, 0 if it found a break",
+  registers: [register],
+});
+
+export const auditAnchorLastSuccess = new Gauge({
+  name: "zkvote_audit_anchor_last_success_timestamp_seconds",
+  help: "When the audit chain was last verified and confirmed against its external anchor",
+  registers: [register],
+});
+
 export const backupRestoreDrillTotal = new Counter({
   name: "zkvote_backup_restore_drill_total",
   help: "Total encrypted restore drills run (verify/decrypt round-trip)",

@@ -62,6 +62,10 @@ mod commit_reveal;
 
 const TREE_CONTRACT: Symbol = symbol_short!("tree");
 const REGISTRY: Symbol = symbol_short!("registry");
+const STORAGE_CATEGORY_VOTING: u32 = 1;
+pub(crate) const PROPOSAL_BYTES: u64 = 512;
+pub(crate) const NULLIFIER_BYTES: u64 = 32;
+pub(crate) const BALLOT_BYTES: u64 = 256;
 // #592 per-DAO registry pin: voting must pin the expected dao-registry contract
 // hash (REG_PIN) + allowlisted registry id, and verify get_admin responses come
 // from the pinned registry. A fake registry returning admin=self is rejected.
@@ -125,6 +129,11 @@ const TEMPORARY_TTL_EXTEND_BASE: u32 = 259_200;
 pub const DEFAULT_TTL_BUDGET_PER_PERIOD: u32 = 10_000;
 pub const DEFAULT_TTL_PERIOD_LEDGERS: u32 = 17_280; // ~24h at 5s/ledger
 pub const MIN_TTL_BUMP_COST: u32 = 10;
+
+/// Wire schema version stamped on every event of this contract (#1097).
+/// Raise it whenever an event's fields change. Events without the field are
+/// version 1. See docs/EVENTS.md.
+pub const EVENT_SCHEMA_VERSION: u32 = 2;
 
 #[contracttype]
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -989,6 +998,7 @@ pub struct EncryptedVoteEvent {
     pub c_yes: BytesN<64>,
     pub c_no: BytesN<64>,
     pub epoch: u32,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1002,6 +1012,7 @@ pub struct EncryptedTallyFinalizedEvent {
     pub no_votes: u64,
     pub ballot_count: u64,
     pub epoch: u32,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1010,6 +1021,7 @@ pub struct EncryptedVKSetEvent {
     #[topic]
     pub dao_id: u64,
     pub version: u32,
+    pub schema_version: u32,
 }
 
 // ── VDF-gated commit–reveal (#302) ─────────────────────────────────────────
@@ -1257,6 +1269,7 @@ pub struct ProposalInfo {
 pub struct VKSetEvent {
     #[topic]
     pub dao_id: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1269,6 +1282,7 @@ pub struct ProposalEvent {
     pub title: String,
     pub content_cid: String,
     pub creator: Address,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1279,6 +1293,7 @@ pub struct ProposalClosedEvent {
     #[topic]
     pub proposal_id: u64,
     pub closed_by: Address,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1289,6 +1304,7 @@ pub struct ProposalArchivedEvent {
     #[topic]
     pub proposal_id: u64,
     pub archived_by: Address,
+    pub schema_version: u32,
 }
 
 /// One vote inside a batched submission (#90).
@@ -1315,6 +1331,7 @@ pub struct VoteEvent {
     pub proposal_id: u64,
     pub choice: bool,
     pub nullifier: U256,
+    pub schema_version: u32,
 }
 
 /// Emitted once per successful batch, alongside the per-vote `VoteEvent`s.
@@ -1329,6 +1346,7 @@ pub struct VoteBatchEvent {
     pub votes: u32,
     pub yes_votes: u32,
     pub no_votes: u32,
+    pub schema_version: u32,
 }
 
 /// Attribution for one anonymous submission (#361 / ZV-029).
@@ -1354,6 +1372,7 @@ pub struct RelayerAttributionEvent {
     pub relayer: Address,
     /// `"vote"`, `"batch"`, or `"bls381"` — which entrypoint was used.
     pub path: Symbol,
+    pub schema_version: u32,
 }
 
 /// Guardian-managed relayer allowlist rotation.
@@ -1366,6 +1385,7 @@ pub struct RelayerRotationEvent {
     pub action: Symbol, // "added", "removed", "rotated"
     pub previous: Option<Address>,
     pub guardian: Address,
+    pub schema_version: u32,
 }
 
 /// Change to the opt-in legacy-entrypoint relayer policy.
@@ -1376,6 +1396,7 @@ pub struct RelayerPolicyEvent {
     pub action: Symbol, // "legacy_policy"
     pub required: bool,
     pub guardian: Address,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1386,6 +1407,7 @@ pub struct AtRiskVoterAlert {
     pub at_risk_root: U256,
     pub proposal_id: u64,
     pub deadline: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1393,6 +1415,7 @@ pub struct AtRiskVoterAlert {
 pub struct ContractUpgraded {
     pub from: u32,
     pub to: u32,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1402,6 +1425,7 @@ pub struct StorageMigratedEvent {
     pub to_version: u32,
     pub storage_version: u32,
     pub payload_hash: BytesN<32>,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1409,6 +1433,7 @@ pub struct StorageMigratedEvent {
 pub struct ContractRollbackEvent {
     pub from: u32,
     pub to: u32,
+    pub schema_version: u32,
 }
 
 /// Emitted when a release-train manifest is prepared on-chain.
@@ -1418,6 +1443,7 @@ pub struct UpgradePreparedEvent {
     pub from_version: u32,
     pub to_version: u32,
     pub manifest_hash: BytesN<32>,
+    pub schema_version: u32,
 }
 
 /// Emitted when readiness checks pass and the upgrade becomes committable.
@@ -1428,6 +1454,7 @@ pub struct UpgradeVerifiedEvent {
     pub to_version: u32,
     pub storage_version: u32,
     pub manifest_hash: BytesN<32>,
+    pub schema_version: u32,
 }
 
 /// Emitted when the migration window opens/closes, so indexers can reject or
@@ -1438,6 +1465,7 @@ pub struct MigrationWindowEvent {
     pub open: bool,
     pub from_version: u32,
     pub to_version: u32,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1445,6 +1473,7 @@ pub struct MigrationWindowEvent {
 pub struct ContractPausedEvent {
     pub guardian: Address,
     pub paused_at: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1455,12 +1484,14 @@ pub struct RandomnessCommittedEvent {
     #[topic]
     pub proposal_id: u64,
     pub participant: Address,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContractUnpausedEvent {
     pub guardian: Address,
+    pub schema_version: u32,
 }
 
 /// Tiered emergency halt state (ZV-114 / #954). `tiers` is a bitmask of
@@ -1488,6 +1519,7 @@ pub struct HaltActivatedEvent {
     pub activated_by: Address,
     pub expires_at: u64,
     pub reason: String,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1495,6 +1527,7 @@ pub struct HaltActivatedEvent {
 pub struct HaltRatifiedEvent {
     pub tiers: u32,
     pub approvals: u32,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1503,6 +1536,7 @@ pub struct HaltResumedEvent {
     pub tiers: u32,
     pub resumed_by: Address,
     pub via_quorum: bool,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1513,6 +1547,7 @@ pub struct RandomnessRevealedEvent {
     #[topic]
     pub proposal_id: u64,
     pub participant: Address,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1523,6 +1558,7 @@ pub struct CandidateSeedFinalizedEvent {
     #[topic]
     pub proposal_id: u64,
     pub seed: BytesN<32>,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1534,6 +1570,7 @@ pub struct QvVoteEvent {
     pub proposal_id: u64,
     pub nullifier: U256,
     pub total_credits_spent: u64,
+    pub schema_version: u32,
 }
 
 // ── Sybil-resistance layer (#301) ──────────────────────────────────────────
@@ -1548,6 +1585,7 @@ pub struct WeightedVoteEvent {
     pub choice: bool,
     pub weight: u32,
     pub nullifier: U256,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1558,6 +1596,7 @@ pub struct SybilWeightCapSetEvent {
     #[topic]
     pub proposal_id: u64,
     pub cap: u32,
+    pub schema_version: u32,
 }
 
 // ── VDF-gated commit–reveal (#302) ─────────────────────────────────────────
@@ -1571,6 +1610,7 @@ pub struct VoteCommittedEvent {
     pub proposal_id: u64,
     pub nullifier: U256,
     pub commit_index: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1582,6 +1622,7 @@ pub struct VoteRevealedEvent {
     pub proposal_id: u64,
     pub nullifier: U256,
     pub choice: bool,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1593,6 +1634,7 @@ pub struct CommitRevealConfiguredEvent {
     pub proposal_id: u64,
     pub commit_deadline: u64,
     pub reveal_opens_at: u64,
+    pub schema_version: u32,
 }
 
 // ── Anonymous delegation (#304) ────────────────────────────────────────────
@@ -1606,6 +1648,7 @@ pub struct DelegationRegisteredEvent {
     pub proposal_id: u64,
     pub delegation_commitment: U256,
     pub delegate_tag: U256,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1617,6 +1660,7 @@ pub struct DelegatedVoteEvent {
     pub proposal_id: u64,
     pub choice: bool,
     pub delegation_nullifier: U256,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1628,6 +1672,7 @@ pub struct DelegationRevokedEvent {
     pub proposal_id: u64,
     pub delegation_commitment: U256,
     pub reclaim_nullifier: U256,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1639,6 +1684,7 @@ pub struct VdfSubmittedEvent {
     pub proposal_id: u64,
     pub output: BytesN<32>,
     pub delay: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1652,6 +1698,7 @@ pub struct RecursiveTallySubmittedEvent {
     pub yes_votes: u64,
     pub no_votes: u64,
     pub final_nullifier_acc: U256,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1662,6 +1709,7 @@ pub struct QvTallyEvent {
     #[topic]
     pub round_id: u64,
     pub ballots: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1672,6 +1720,7 @@ pub struct VdfVerifiedEvent {
     #[topic]
     pub proposal_id: u64,
     pub verified: bool,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1686,6 +1735,7 @@ pub struct ElectionStatusChangedEvent {
     pub old_root: U256,
     pub new_root: U256,
     pub updated_at: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1697,6 +1747,7 @@ pub struct TtlExtensionRejectedEvent {
     pub requested_cost: u32,
     pub consumed_budget: u32,
     pub max_budget: u32,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1708,6 +1759,7 @@ pub struct TtlExtensionAppliedEvent {
     pub cost: u32,
     pub consumed_budget: u32,
     pub remaining_budget: u32,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1717,6 +1769,7 @@ pub struct TtlBudgetConfiguredEvent {
     pub dao_id: u64,
     pub max_budget: u32,
     pub period_length_ledgers: u32,
+    pub schema_version: u32,
 }
 
 #[contract]
@@ -1794,6 +1847,7 @@ impl Voting {
 
         if !allowed {
             TtlExtensionRejectedEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
                 dao_id,
                 priority: priority as u32,
                 requested_cost: effective_cost,
@@ -1811,6 +1865,7 @@ impl Voting {
             .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
 
         TtlExtensionAppliedEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             priority: priority as u32,
             cost: effective_cost,
@@ -1898,6 +1953,7 @@ impl Voting {
         Self::bump_persistent(&env, &key);
 
         TtlBudgetConfiguredEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             max_budget,
             period_length_ledgers: period_len,
@@ -2036,9 +2092,33 @@ impl Voting {
     /// election. Call only after `nullifier_is_used` has returned false, and
     /// before any proof verification that could re-enter.
     fn consume_nullifier(env: &Env, dao_id: u64, proposal_id: u64, nullifier: U256) {
+        Self::record_storage(env, dao_id, 1, NULLIFIER_BYTES);
+        Self::store_nullifier(env, dao_id, proposal_id, nullifier);
+    }
+
+    /// Write a nullifier whose storage the caller has already charged.
+    fn store_nullifier(env: &Env, dao_id: u64, proposal_id: u64, nullifier: U256) {
         let key = storage::nullifier_used_key(dao_id, proposal_id, nullifier);
         env.storage().persistent().set(&key, &true);
         Self::bump_nullifier_ttl(env, &key, dao_id, proposal_id);
+    }
+
+    /// Charge new persistent state to the DAO's quota in the registry (#1103).
+    /// One cross-contract call; reverts the transaction if the quota is full.
+    pub(crate) fn record_storage(env: &Env, dao_id: u64, entries: u32, bytes: u64) {
+        let registry: Address = env.storage().instance().get(&REGISTRY).unwrap();
+        env.invoke_contract::<()>(
+            &registry,
+            &Symbol::new(env, "record_storage_footprint"),
+            soroban_sdk::vec![
+                env,
+                dao_id.into_val(env),
+                STORAGE_CATEGORY_VOTING.into_val(env),
+                entries.into_val(env),
+                bytes.into_val(env),
+                env.current_contract_address().into_val(env),
+            ],
+        );
     }
 
     /// Constructor: Initialize contract with MembershipTree address
@@ -2054,6 +2134,7 @@ impl Voting {
             .instance()
             .set(&STORAGE_VERSION_KEY, &STORAGE_VERSION);
         ContractUpgraded {
+            schema_version: EVENT_SCHEMA_VERSION,
             from: 0,
             to: VERSION,
         }
@@ -2157,6 +2238,7 @@ impl Voting {
         path: Symbol,
     ) {
         RelayerAttributionEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             nullifier: nullifier.clone(),
@@ -2199,7 +2281,7 @@ impl Voting {
         if env.ledger().timestamp() >= paused_at.saturating_add(MAX_PAUSE_DURATION) {
             env.storage().instance().set(&DataKey::Paused, &false);
             let guardian: Address = env.storage().instance().get(&DataKey::Guardian).unwrap();
-            ContractUnpausedEvent { guardian }.publish(env);
+            ContractUnpausedEvent { schema_version: EVENT_SCHEMA_VERSION, guardian }.publish(env);
             return;
         }
         panic_with_error!(env, VotingError::ContractPaused);
@@ -2265,6 +2347,7 @@ impl Voting {
         Self::bump_persistent(&env, &key);
         env.storage().persistent().remove(&DataKey::UpgradeVerified(to_version));
         UpgradePreparedEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from_version,
             to_version,
             manifest_hash,
@@ -2293,12 +2376,14 @@ impl Voting {
 
         env.storage().instance().set(&DataKey::MigrationWindow, &true);
         MigrationWindowEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             open: true,
             from_version: prepared.from_version,
             to_version,
         }
         .publish(&env);
         UpgradeVerifiedEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from_version: prepared.from_version,
             to_version,
             storage_version: prepared.storage_version,
@@ -2373,6 +2458,7 @@ impl Voting {
         Self::bump_persistent(&env, &key);
 
         StorageMigratedEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from_version,
             to_version,
             storage_version,
@@ -2380,6 +2466,7 @@ impl Voting {
         }
         .publish(&env);
         ContractUpgraded {
+            schema_version: EVENT_SCHEMA_VERSION,
             from: from_version,
             to: to_version,
         }
@@ -2388,6 +2475,7 @@ impl Voting {
         // Commit closes the readiness barrier; the new Wasm takes over next.
         env.storage().instance().remove(&DataKey::MigrationWindow);
         MigrationWindowEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             open: false,
             from_version,
             to_version,
@@ -2450,11 +2538,13 @@ impl Voting {
         Self::bump_persistent(&env, &key);
 
         ContractRollbackEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from: from_version,
             to: to_version,
         }
         .publish(&env);
         MigrationWindowEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             open: false,
             from_version,
             to_version,
@@ -2557,6 +2647,7 @@ impl Voting {
             .set(&DataKey::HaltResumeApprovals, &Vec::<Address>::new(&env));
 
         HaltActivatedEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             tiers,
             activated_by: guardian,
             expires_at,
@@ -2613,6 +2704,7 @@ impl Voting {
             info.ratified = true;
             env.storage().instance().set(&DataKey::HaltState, &info);
             HaltRatifiedEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
                 tiers: info.tiers,
                 approvals: approvals.len() as u32,
             }
@@ -2647,6 +2739,7 @@ impl Voting {
             }
             Self::clear_halt(&env);
             HaltResumedEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
                 tiers: info.tiers,
                 resumed_by: caller,
                 via_quorum: false,
@@ -2684,6 +2777,7 @@ impl Voting {
         if resumed {
             Self::clear_halt(&env);
             HaltResumedEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
                 tiers: info.tiers,
                 resumed_by: caller,
                 via_quorum: true,
@@ -2881,7 +2975,7 @@ impl Voting {
         env.storage().persistent().set(&vk_ver_key, &vk);
         Self::bump_persistent(&env, &vk_ver_key);
 
-        VKSetEvent { dao_id }.publish(&env);
+        VKSetEvent { schema_version: EVENT_SCHEMA_VERSION, dao_id }.publish(&env);
     }
 
 
@@ -2921,6 +3015,7 @@ impl Voting {
         Self::bump_persistent(&env, &version_key);
 
         EncryptedVKSetEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             version: new_version,
         }
@@ -3541,7 +3636,7 @@ impl Voting {
         env.storage().persistent().set(&vk_ver_key, &vk);
         Self::bump_persistent(&env, &vk_ver_key);
 
-        VKSetEvent { dao_id }.publish(&env);
+        VKSetEvent { schema_version: EVENT_SCHEMA_VERSION, dao_id }.publish(&env);
     }
 
 
@@ -3772,6 +3867,7 @@ impl Voting {
         Self::bump_persistent(&env, &end_time_key);
 
         ProposalEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             title,
@@ -4033,6 +4129,7 @@ impl Voting {
         Self::bump_persistent(&env, &election_key);
 
         ProposalEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             title: params.title,
@@ -4102,6 +4199,7 @@ impl Voting {
             panic_coarse(&env, ctx, VotingError::EncryptedTallyAlreadyFinalized);
         }
 
+        Self::record_storage(&env, dao_id, 1, NULLIFIER_BYTES);
         env.storage().temporary().set(&null_key, &true);
         Self::bump_nullifier_ttl(&env, &null_key, dao_id, proposal_id);
 
@@ -4198,6 +4296,7 @@ impl Voting {
             epoch,
         };
         let ballot_key = DataKey::EncryptedBallot(dao_id, proposal_id, nullifier.clone());
+        Self::record_storage(&env, dao_id, 1, BALLOT_BYTES);
         env.storage().persistent().set(&ballot_key, &ballot);
         Self::bump_persistent(&env, &ballot_key);
 
@@ -4217,6 +4316,7 @@ impl Voting {
         Self::clear_reentrancy_lock(&env);
 
         EncryptedVoteEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             nullifier,
@@ -4330,6 +4430,7 @@ impl Voting {
         Self::bump_persistent(&env, &tally_key);
 
         EncryptedTallyFinalizedEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             yes_votes: params.yes_votes,
@@ -4700,6 +4801,7 @@ impl Voting {
         }
 
         VoteEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             choice: vote_choice,
@@ -4779,6 +4881,7 @@ impl Voting {
             panic_coarse(&env, ctx, VotingError::VotingClosed);
         }
 
+        Self::record_storage(&env, dao_id, 1, NULLIFIER_BYTES);
         env.storage().temporary().set(&null_key, &true);
         Self::bump_nullifier_ttl(&env, &null_key, dao_id, proposal_id);
 
@@ -4827,6 +4930,7 @@ impl Voting {
         Self::clear_reentrancy_lock(&env);
 
         VoteEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             choice: vote_choice,
@@ -5019,6 +5123,7 @@ impl Voting {
             .unwrap_or_else(|| panic_with_error!(&env, VotingError::VkNotSet));
 
         // Checks-effects-interactions: burn the nullifier before the pairing check.
+        Self::record_storage(&env, dao_id, 1, NULLIFIER_BYTES);
         env.storage().persistent().set(&null_key, &true);
         Self::bump_persistent(&env, &null_key);
 
@@ -5086,6 +5191,7 @@ impl Voting {
         Self::clear_reentrancy_lock(&env);
 
         WeightedVoteEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             choice: vote_choice,
@@ -5312,6 +5418,7 @@ impl Voting {
         }
 
         VoteEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             choice: vote_choice,
@@ -5675,9 +5782,11 @@ impl Voting {
         // Only once the whole batch has verified do any nullifiers get burned:
         // a failed batch must not consume the nullifiers of the honest votes
         // that were grouped with a bad one.
+        let count = votes.len();
+        Self::record_storage(&env, dao_id, count, count as u64 * NULLIFIER_BYTES);
         for i in 0..count {
             let entry = votes.get(i).expect("vote missing");
-            Self::consume_nullifier(&env, dao_id, proposal_id, entry.nullifier.clone());
+            Self::store_nullifier(&env, dao_id, proposal_id, entry.nullifier.clone());
         }
 
         let pinned: BytesN<32> = env
@@ -6023,6 +6132,7 @@ impl Voting {
             env.storage().persistent().set(&key, &proposal);
             Self::bump_persistent(&env, &key);
             ProposalClosedEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
                 dao_id,
                 proposal_id,
                 closed_by: admin,
@@ -6078,6 +6188,7 @@ impl Voting {
         let count: u64 = env.storage().instance().get(&count_key).unwrap_or(0);
         let new_id = count + 1;
         env.storage().instance().set(&count_key, &new_id);
+        Self::record_storage(env, dao_id, 1, PROPOSAL_BYTES);
         new_id
     }
 
@@ -6484,6 +6595,7 @@ impl Voting {
         Self::bump_persistent(&env, &prop_key);
 
         VoteEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             choice: vote_choice,

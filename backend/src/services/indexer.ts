@@ -96,6 +96,32 @@ function notifySubscribers(event: EventInput): void {
   if (notification) publishNotificationEventSafely(notification);
 }
 
+/** `#[contractevent]` publishes topic[0] as the snake_case struct name. */
+const toTopicName = (name: string): string =>
+  name
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase();
+
+/**
+ * Stored type by topic name. Both spellings are accepted so events ingest
+ * whichever way they were published.
+ */
+const TYPE_BY_TOPIC = new Map(
+  Object.entries(EVENT_TYPES).flatMap(([name, type]) => [
+    [name, type],
+    [toTopicName(name), type],
+  ]),
+);
+
+/** u64 and U256 decode to BigInt, which cannot be stored as JSON. */
+const toJsonSafe = (value: unknown): unknown =>
+  JSON.parse(
+    JSON.stringify(value, (_key, v) =>
+      typeof v === "bigint" ? v.toString() : v,
+    ),
+  );
+
 /** Parsed event from the chain */
 interface ParsedEvent {
   type: string;
@@ -216,7 +242,10 @@ export function parseEventData(event: {
 
       if (topics.length > 1) {
         try {
-          daoId = Number(StellarSdk.scValToNative(topics[1]));
+          // Some events are keyed by an address, not a DAO (e.g. token
+          // transfers). NaN would fail the whole batch at insert time.
+          const topicDaoId = Number(StellarSdk.scValToNative(topics[1]));
+          if (Number.isFinite(topicDaoId)) daoId = topicDaoId;
         } catch {
           // Not a DAO ID
         }
@@ -249,7 +278,11 @@ export function parseEventData(event: {
     return {
       type: eventType,
       daoId,
-      data: proposalId === null ? parsed : { proposalId, ...parsed },
+      data: {
+        ...(proposalId === null ? {} : { proposalId }),
+        schema_version: 1,
+        ...parsed,
+      },
       ledger: event.ledger ?? 0,
       txHash: event.txHash ?? null,
       timestamp: new Date().toISOString(),
@@ -311,8 +344,14 @@ export async function fetchContractEvents(
       all.push(event);
     }
     const last = pageEvents[pageEvents.length - 1];
-    const next = (page as { cursor?: string }).cursor ?? last?.pagingToken ?? last?.id;
-    if (pastEnd || pageEvents.length < EVENTS_PAGE_LIMIT || !next || next === cursor) {
+    const next =
+      (page as { cursor?: string }).cursor ?? last?.pagingToken ?? last?.id;
+    if (
+      pastEnd ||
+      pageEvents.length < EVENTS_PAGE_LIMIT ||
+      !next ||
+      next === cursor
+    ) {
       return { events: all };
     }
     cursor = next;
@@ -811,7 +850,9 @@ export function getIndexedDaos(): number[] {
 /**
  * Ingest an event through the backpressure queue
  */
-export async function pushStreamEvent(eventInput: EventInput): Promise<boolean> {
+export async function pushStreamEvent(
+  eventInput: EventInput,
+): Promise<boolean> {
   eventQueue.push(eventInput);
   indexerQueueDepth.set(eventQueue.length);
 

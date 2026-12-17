@@ -9,6 +9,8 @@ mod poseidon_params_bls12_381;
 
 const SBT_CONTRACT: Symbol = symbol_short!("sbt");
 const REGISTRY: Symbol = symbol_short!("registry");
+const STORAGE_CATEGORY_MEMBERSHIP: u32 = 2;
+const LEAF_BYTES: u64 = 64;
 const VOTING_CONTRACT_KEY: Symbol = symbol_short!("voting");
 const DEFAULT_MAX_ROOTS: u32 = 30;
 const MIN_MAX_ROOTS: u32 = 10;
@@ -436,6 +438,39 @@ impl MembershipTree {
         Self::ensure_zeros_cache(&env);
     }
 
+    /// Charge new persistent state to the DAO's quota in the registry (#1103).
+    /// One cross-contract call; reverts the transaction if the quota is full.
+    fn record_storage(env: &Env, dao_id: u64, entries: u32, bytes: u64) {
+        let registry: Address = env.storage().instance().get(&REGISTRY).unwrap();
+        env.invoke_contract::<()>(
+            &registry,
+            &Symbol::new(env, "record_storage_footprint"),
+            soroban_sdk::vec![
+                env,
+                dao_id.into_val(env),
+                STORAGE_CATEGORY_MEMBERSHIP.into_val(env),
+                entries.into_val(env),
+                bytes.into_val(env),
+                env.current_contract_address().into_val(env),
+            ],
+        );
+    }
+
+    fn release_storage(env: &Env, dao_id: u64, bytes: u64) {
+        let registry: Address = env.storage().instance().get(&REGISTRY).unwrap();
+        env.invoke_contract::<()>(
+            &registry,
+            &Symbol::new(env, "release_storage_footprint"),
+            soroban_sdk::vec![
+                env,
+                dao_id.into_val(env),
+                STORAGE_CATEGORY_MEMBERSHIP.into_val(env),
+                bytes.into_val(env),
+                env.current_contract_address().into_val(env),
+            ],
+        );
+    }
+
     fn sbt_contract(env: &Env) -> Address {
         env.storage()
             .instance()
@@ -823,6 +858,7 @@ impl MembershipTree {
         }
 
         // Insert leaf into tree
+        Self::record_storage(&env, dao_id, 1, LEAF_BYTES);
         let (new_root, root_index) =
             Self::insert_leaf(&env, dao_id, commitment.clone(), next_index, depth);
 
@@ -931,6 +967,7 @@ impl MembershipTree {
         }
 
         // Insert leaf into tree
+        Self::record_storage(&env, dao_id, 1, LEAF_BYTES);
         let (new_root, root_index) =
             Self::insert_leaf(&env, dao_id, commitment.clone(), next_index, depth);
 
@@ -1618,6 +1655,7 @@ impl MembershipTree {
         env.storage().persistent().remove(&leaf_index_key);
         let last_reg_key = DataKey::LastRegistrationAt(dao_id, member.clone());
         env.storage().persistent().remove(&last_reg_key);
+        Self::release_storage(&env, dao_id, LEAF_BYTES);
 
         // Record reinstatement timestamp
         let reinstated_at = env.ledger().timestamp();

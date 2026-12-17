@@ -155,6 +155,9 @@ jobs:
         env:
           ZK_VOTE_ALLOW_MISSING_VKEY: "1"
         run: npm run drift:check
+      - name: Contract event schema drift
+        working-directory: .
+        run: node scripts/generate-event-types.mjs --check
       - name: Drift guard self-tests
         working-directory: .
         run: npm run test:drift

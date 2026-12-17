@@ -82,6 +82,7 @@ pub enum RewardsError {
     InvalidRewardAmount = 21,
     FundingCapExceeded = 22,
     InvalidTreasury = 23,
+    TreasuryHalted = 24,
     // -- Coarse error codes (100-106) --
     InvalidInput = 100,
     EligibilityFailed = 101,
@@ -131,6 +132,8 @@ fn panic_coarse(env: &Env, ctx: PathContext, err: RewardsError) -> ! {
 }
 
 const MAX_IC_LENGTH: u32 = 21;
+/// Mirrors `HALT_TIER_TREASURY_EXECUTION` in the voting contract.
+const HALT_TIER_TREASURY_EXECUTION: u32 = 0x4;
 const NUM_PUBLIC_SIGNALS: u32 = 5;
 const CLAIM_CIRCUIT_IC_LEN: u32 = NUM_PUBLIC_SIGNALS + 1;
 
@@ -526,6 +529,17 @@ impl Rewards {
 
         let ctx = PathContext::Anonymous;
 
+        // Payouts stop while the treasury tier is halted (#1103).
+        let voting: Address = env.storage().instance().get(&VOTING_CONTRACT).unwrap();
+        let halted: bool = env.invoke_contract(
+            &voting,
+            &Symbol::new(&env, "is_tier_halted"),
+            soroban_sdk::vec![&env, HALT_TIER_TREASURY_EXECUTION.into_val(&env)],
+        );
+        if halted {
+            panic_coarse(&env, ctx, RewardsError::TreasuryHalted);
+        }
+
         // Field checks first (prevent modular reduction bypass)
         Self::assert_in_field(&env, ctx, &vote_nullifier);
         Self::assert_in_field(&env, ctx, &claim_nullifier);
@@ -542,7 +556,6 @@ impl Rewards {
         }
 
         // Gate: only those who have voted can claim (check vote nullifier used)
-        let voting: Address = env.storage().instance().get(&VOTING_CONTRACT).unwrap();
         let voted: bool = env.invoke_contract(
             &voting,
             &Symbol::new(&env, "is_nullifier_used"),

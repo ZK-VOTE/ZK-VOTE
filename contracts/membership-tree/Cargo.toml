@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 soroban-sdk = { workspace = true, features = ["hazmat"] }
 
 [dev-dependencies]
+dao-registry = { path = "../dao-registry" }
 soroban-sdk = { workspace = true, features = ["testutils", "hazmat"] }
 
 [features]
