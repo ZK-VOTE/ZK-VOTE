@@ -1,6 +1,7 @@
 import { Component } from "react";
 import type { ErrorInfo, ReactNode } from "react";
 import { Button } from "./ui/Button";
+import { reportError } from "../lib/error-reporting/reporter";
 
 interface Props {
   children: ReactNode;
@@ -30,6 +31,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error("ErrorBoundary caught an error:", error, errorInfo);
+    reportError(error, { mechanism: "react-boundary", componentStack: errorInfo.componentStack ?? undefined });
     this.setState({ errorInfo });
   }
 

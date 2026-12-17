@@ -200,6 +200,25 @@ const log = (level: LogLevel, event: string, meta: LogMeta = {}): void => {
 // ============================================
 
 /**
+ * Soroban emits `#[contractevent]` names in snake_case (`vote_event`) while
+ * EVENT_TYPES is keyed by the Rust struct name, so match ignoring case and "_".
+ */
+const normaliseEventName = (name: string): string => name.replace(/_/g, "").toLowerCase();
+const EVENT_TYPES_BY_NAME = new Map(
+  Object.entries(EVENT_TYPES).map(([name, type]) => [normaliseEventName(name), type]),
+);
+
+/** U256/u64 values decode to BigInt, which JSON cannot serialise: use decimal strings. */
+function toJsonSafe(value: unknown): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (Array.isArray(value)) return value.map(toJsonSafe);
+  if (value !== null && typeof value === "object" && !(value instanceof Uint8Array)) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, toJsonSafe(v)]));
+  }
+  return value;
+}
+
+/**
  * Parse contract event data from Soroban RPC
  */
 export function parseEventData(event: {
@@ -219,11 +238,7 @@ export function parseEventData(event: {
 
     if (topics.length > 0) {
       const eventName = StellarSdk.scValToNative(topics[0]) as string;
-      // Events we do not index are skipped: the store rejects unknown types,
-      // and one rejection would abort the whole batch.
-      const known = TYPE_BY_TOPIC.get(eventName);
-      if (!known) return null;
-      eventType = known;
+      eventType = EVENT_TYPES_BY_NAME.get(normaliseEventName(eventName)) ?? eventName;
 
       if (topics.length > 1) {
         try {
@@ -254,12 +269,7 @@ export function parseEventData(event: {
 
     if (data) {
       try {
-        // Data is a map keyed by field name, so fields added by a newer
-        // contract pass through untouched.
-        parsed = toJsonSafe(StellarSdk.scValToNative(data)) as Record<
-          string,
-          unknown
-        >;
+        parsed = toJsonSafe(StellarSdk.scValToNative(data)) as Record<string, unknown>;
       } catch {
         // Keep raw
       }
@@ -307,7 +317,7 @@ const EVENTS_PAGE_LIMIT = 100;
  * events permanently. Follow the response cursor until a short page, and
  * drop anything past `endLedger` (cursor pages aren't bounded by it).
  */
-async function fetchContractEvents(
+export async function fetchContractEvents(
   server: StellarSdk.rpc.Server,
   contractId: string,
   startLedger: number,

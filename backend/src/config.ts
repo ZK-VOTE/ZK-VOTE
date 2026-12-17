@@ -436,6 +436,7 @@ const envSchema = z.object({
   BACKUP_RETENTION_COUNT: z.coerce.number().int().positive().default(10),
   ARCHIVAL_AGE_DAYS: z.coerce.number().int().positive().default(90),
   ARCHIVAL_INTERVAL_MS: z.coerce.number().int().positive().default(86400000),
+  ARCHIVE_RETENTION_DAYS: z.coerce.number().int().positive().default(365),
 
   AUDIT_LOG_RETENTION_DAYS: z.coerce.number().int().positive().default(90),
   AUDIT_LOG_ROTATION_INTERVAL_MS: z.coerce
@@ -464,6 +465,7 @@ const envSchema = z.object({
   // keyed by HMAC of this secret; without it, IP is only a weak fallback.
   RATE_LIMIT_TOKEN_HMAC_SECRET: z.string().min(16).optional(),
   RATE_LIMIT_OVERRIDES_JSON: z.string().optional(),
+  RATE_LIMIT_STORE: z.enum(["memory", "database"]).default("memory"),
 
   // DAO factory saga: real transaction-status polling (no simulated sleeps).
   FACTORY_CONTRACT_ID: z.string().optional(),
@@ -967,6 +969,7 @@ export const config = {
   backupRetentionCount: validatedEnv.BACKUP_RETENTION_COUNT,
   archivalAgeDays: validatedEnv.ARCHIVAL_AGE_DAYS,
   archivalIntervalMs: validatedEnv.ARCHIVAL_INTERVAL_MS,
+  archivalRetentionDays: validatedEnv.ARCHIVE_RETENTION_DAYS,
 
   // Audit log rotation and archival
   auditLogRetentionDays: validatedEnv.AUDIT_LOG_RETENTION_DAYS,
@@ -982,6 +985,7 @@ export const config = {
   walletRateLimitWindowMs: validatedEnv.WALLET_RATE_LIMIT_WINDOW_MS,
   rateLimitTokenHmacSecret: validatedEnv.RATE_LIMIT_TOKEN_HMAC_SECRET,
   rateLimitOverridesJson: validatedEnv.RATE_LIMIT_OVERRIDES_JSON,
+  rateLimitStore: validatedEnv.RATE_LIMIT_STORE,
   factoryContractId: validatedEnv.FACTORY_CONTRACT_ID,
   factoryTxPollTimeoutMs: validatedEnv.FACTORY_TX_POLL_TIMEOUT_MS,
   factoryTxPollIntervalMs: validatedEnv.FACTORY_TX_POLL_INTERVAL_MS,

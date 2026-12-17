@@ -22,6 +22,7 @@ import {
   profileEventQueries,
 } from "./dbMonitor.js";
 import { migrateUp } from "./migrate.js";
+import { ensureDurableSchema } from "./durable-schema.js";
 import { assertBackendConfigured } from "./dbDialect.js";
 import { kysely } from "./kysely.js";
 import { sql } from "kysely";
