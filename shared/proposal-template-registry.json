@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "1.0.0",
+  "templates": [
+    {
+      "id": "treasury-grant",
+      "version": "1.0.0",
+      "owner": "governance-working-group",
+      "reviewStatus": "approved",
+      "locales": {
+        "en": {
+          "title": "Treasury Grant Proposal",
+          "body": "Request funding from the DAO treasury."
+        },
+        "ar": {
+          "title": "مقترح منحة الخزينة",
+          "body": "طلب تمويل من خزينة المنظمة."
+        }
+      }
+    }
+  ]
+}
