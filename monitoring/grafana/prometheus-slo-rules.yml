@@ -1,0 +1,23 @@
+groups:
+  - name: zkvote_slos
+    rules:
+      - alert: WebVitalLcpBudgetExceeded
+        expr: histogram_quantile(0.75, sum(rate(zkvote_web_vital_lcp_ms_bucket[5m])) by (le)) > 2500
+        for: 5m
+        labels:
+          severity: warning
+      - alert: WebVitalInpBudgetExceeded
+        expr: histogram_quantile(0.75, sum(rate(zkvote_web_vital_inp_ms_bucket[5m])) by (le)) > 200
+        for: 5m
+        labels:
+          severity: warning
+      - alert: RelayerVoteLatencySloBreach
+        expr: histogram_quantile(0.99, sum(rate(zkvote_relayer_submit_duration_seconds_bucket[5m])) by (le)) > 15
+        for: 5m
+        labels:
+          severity: critical
+      - alert: RelayerQueueDepthHigh
+        expr: zkvote_relayer_queue_depth > 100
+        for: 5m
+        labels:
+          severity: warning
