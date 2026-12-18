@@ -112,6 +112,7 @@ import {
   transactionRoutes,
   authRoutes,
   quadraticRoutes,
+  delegationRoutes,
   metricsRoutes,
   remediationRoutes,
   novaRoutes,
@@ -412,6 +413,7 @@ app.use(circuitRoutes);
 app.use(transactionRoutes);
 app.use(authRoutes);
 app.use(quadraticRoutes);
+app.use(delegationRoutes);
 app.use("/api/v1/nova", novaRoutes);
 app.use(noStore, adminRoutes);
 app.use(noStore, thresholdRoutes);
@@ -448,6 +450,7 @@ function mountV1(): void {
   v1Router.use(transactionRoutes);
   v1Router.use(authRoutes);
   v1Router.use(quadraticRoutes);
+  v1Router.use(delegationRoutes);
   v1Router.use(noStore, adminRoutes);
   v1Router.use(noStore, thresholdRoutes);
   v1Router.use(auditRoutes);
@@ -485,6 +488,7 @@ function mountV2(): void {
   v2Router.use(transactionRoutes);
   v2Router.use(authRoutes);
   v2Router.use(quadraticRoutes);
+  v2Router.use(delegationRoutes);
   v2Router.use(noStore, adminRoutes);
   v2Router.use(noStore, thresholdRoutes);
   v2Router.use(auditRoutes);

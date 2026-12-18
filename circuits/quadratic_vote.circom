@@ -110,6 +110,24 @@ template QuadraticVote(levels, N, CREDIT_BITS, MAX_CREDITS, BUDGET_BITS, MAX_BUD
     // during tally to prevent this. Alternatively, add uniqueness constraints here
     // (but that breaks legitimate multi-proposal allocation UX). This is a known
     // limitation of the current QV design.
+    // Enforce uniqueness of allocProposalIds across all active (non-zero) slots
+    // so a prover cannot split credits for one proposal across multiple slots.
+    component vcIsZero[N];
+    for (var i = 0; i < N; i++) {
+        vcIsZero[i] = IsZero();
+        vcIsZero[i].in <== voiceCredits[i];
+    }
+    component pidEq[N][N];
+    signal activePair[N][N];
+    for (var i = 0; i < N; i++) {
+        for (var j = i + 1; j < N; j++) {
+            pidEq[i][j] = IsZero();
+            pidEq[i][j].in <== allocProposalIds[i] - allocProposalIds[j];
+            activePair[i][j] <== (1 - vcIsZero[i].out) * (1 - vcIsZero[j].out);
+            activePair[i][j] * pidEq[i][j].out === 0;
+        }
+    }
+
     component allocHasher = Poseidon(2 * N);
     for (var i = 0; i < N; i++) {
         allocHasher.inputs[2 * i] <== voiceCredits[i];

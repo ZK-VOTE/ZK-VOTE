@@ -55,10 +55,8 @@ mod sybil;
 // VDF-gated vote commit–reveal (issue #302)
 mod commit_reveal;
 
-// Anonymous vote delegation / liquid democracy (issue #304) is declared in the
-// tracker but has no implementation in this tree: `delegation.rs` has never
-// existed on any branch and nothing references `delegation::`. The module
-// declaration is left out until the implementation lands, so the crate builds.
+// Anonymous vote delegation / liquid democracy (issue #304 / #1052)
+mod delegation;
 
 const TREE_CONTRACT: Symbol = symbol_short!("tree");
 const REGISTRY: Symbol = symbol_short!("registry");
