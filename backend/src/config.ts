@@ -145,8 +145,8 @@ const envSchema = z.object({
     .transform((v) => v === "true"),
   HEALTH_EXPOSE_DETAILS: z
     .enum(["true", "false"])
-    .default("true")
-    .transform((v) => v !== "false"),
+    .default(process.env.NODE_ENV === "production" ? "false" : "true")
+    .transform((v) => v === "true"),
   HEALTHCHECK_PING: z
     .enum(["true", "false"])
     .default("false")
