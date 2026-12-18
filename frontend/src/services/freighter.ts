@@ -250,20 +250,27 @@ export async function signVotePayload(
   payload: string,
   publicKey: string,
   networkPassphrase: string,
+  horizonUrl?: string,
 ): Promise<string> {
   const provider = getFreighterProvider();
   if (!provider || !provider.signTransaction) {
     throw new Error("Freighter does not support transaction signing");
   }
 
-  const { Account, TransactionBuilder, Operation, hash } =
+  const { Account, Horizon, TransactionBuilder, Operation, hash } =
     await import("@stellar/stellar-sdk");
 
   // hash() is SHA-256 from stellar-sdk, returns a Buffer
   const payloadHash = hash(Buffer.from(payload, "utf8"));
 
-  // Dummy account — sequence 0, only used to build the tx structure
-  const account = new Account(publicKey, "0");
+  const resolvedHorizon =
+    horizonUrl ||
+    (networkPassphrase.includes("Public Global")
+      ? "https://horizon.stellar.org"
+      : "https://horizon-testnet.stellar.org");
+  const server = new Horizon.Server(resolvedHorizon);
+  const loadedAccount = await server.loadAccount(publicKey);
+  const account = new Account(publicKey, loadedAccount.sequenceNumber());
 
   const tx = new TransactionBuilder(account, {
     fee: "100",
