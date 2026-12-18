@@ -24,6 +24,7 @@ router.post("/pay", bodyLimit("5kb"), async (req, res) => {
 });
 
 import { batch_partial_failure_total } from "../services/metrics.js";
+import { shieldNote, transferShielded, unshieldNote } from "../services/shieldedTransfer.js";
 
 router.post("/pay/batch", bodyLimit("256kb"), async (req, res) => {
   try {
@@ -34,6 +35,41 @@ router.post("/pay/batch", bodyLimit("256kb"), async (req, res) => {
   } catch (e: any) {
     batch_partial_failure_total.inc({ batch_type: "payments", reason: String(e.message || "unknown") });
     res.status(500).json({ error: e.message });
+  }
+});
+
+router.post("/pay/shield", bodyLimit("5kb"), (req, res) => {
+  try {
+    const { commitment, amount } = req.body;
+    const result = shieldNote(String(commitment), BigInt(amount));
+    res.json(result);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+router.post("/pay/transfer-shielded", bodyLimit("16kb"), (req, res) => {
+  try {
+    const { nullifiers, inputAmounts, outputAmounts, outputCommitments } = req.body;
+    const result = transferShielded({
+      nullifiers: (nullifiers ?? []).map(String),
+      inputAmounts: (inputAmounts ?? []).map((v: string | number) => BigInt(v)),
+      outputAmounts: (outputAmounts ?? []).map((v: string | number) => BigInt(v)),
+      outputCommitments: (outputCommitments ?? []).map(String),
+    });
+    res.json(result);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+router.post("/pay/unshield", bodyLimit("5kb"), (req, res) => {
+  try {
+    const { nullifier, amount } = req.body;
+    const result = unshieldNote(String(nullifier), BigInt(amount));
+    res.json(result);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
   }
 });
 
