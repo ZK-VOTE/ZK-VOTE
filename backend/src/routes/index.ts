@@ -22,6 +22,7 @@ export { default as circuitRoutes } from "./circuits.js";
 export { default as transactionRoutes } from "./transactions.js";
 export { default as authRoutes } from "./auth.js";
 export { default as quadraticRoutes } from "./quadratic.js";
+export { default as delegationRoutes } from "./delegation.js";
 export { default as metricsRoutes } from "./metrics.js";
 export { default as remediationRoutes } from "./remediation.js";
 export { default as novaRoutes } from "./nova.js";
