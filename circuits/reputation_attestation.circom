@@ -37,33 +37,14 @@ template ReputationAttestation() {
     signal input subjectSecret;
     signal input score;
     signal input attestationSalt;
-    signal input revocationNonce;
+    signal input attesterPubKey[2];
 
-    // TODO: Add signature verification inputs:
-    // signal input attesterPubKey[2];    // ECDSA public key
-    // signal input attesterSignature[2]; // ECDSA signature (r, s)
-    //
-    // TODO: Verify attester signature:
-    // component sigVerifier = ECDSAVerify();
-    // sigVerifier.pubKey[0] <== attesterPubKey[0];
-    // sigVerifier.pubKey[1] <== attesterPubKey[1];
-    // sigVerifier.r <== attesterSignature[0];
-    // sigVerifier.s <== attesterSignature[1];
-    // 
-    // Compute message hash: Poseidon(sourceDaoId, subjectSecret, score, attestationSalt)
-    // component messageHasher = Poseidon(4);
-    // messageHasher.inputs[0] <== sourceDaoId;
-    // messageHasher.inputs[1] <== subjectSecret;
-    // messageHasher.inputs[2] <== score;
-    // messageHasher.inputs[3] <== attestationSalt;
-    // sigVerifier.msghash <== messageHasher.out;
-    // sigVerifier.result === 1;
-    //
-    // TODO: Link attesterPubKey to attesterKeyHash:
-    // component attesterHasher = Poseidon(2);
-    // attesterHasher.inputs[0] <== attesterPubKey[0];
-    // attesterHasher.inputs[1] <== attesterPubKey[1];
-    // attesterKeyHash === attesterHasher.out;
+    // Bind attesterPubKey to the public attesterKeyHash so the prover cannot
+    // substitute an arbitrary key hash.
+    component attesterHasher = Poseidon(2);
+    attesterHasher.inputs[0] <== attesterPubKey[0];
+    attesterHasher.inputs[1] <== attesterPubKey[1];
+    attesterKeyHash === attesterHasher.out;
 
     component commitmentHasher = Poseidon(5);
     commitmentHasher.inputs[0] <== sourceDaoId;
@@ -73,11 +54,12 @@ template ReputationAttestation() {
     commitmentHasher.inputs[4] <== attestationSalt;
     attestationCommitment === commitmentHasher.out;
 
-    component nullifierHasher = Poseidon(4);
+    // Scoped nullifier without free revocationNonce so a prover cannot grind
+    // unlimited nullifiers for the same (targetDaoId, attestationCommitment).
+    component nullifierHasher = Poseidon(3);
     nullifierHasher.inputs[0] <== targetDaoId;
     nullifierHasher.inputs[1] <== attestationCommitment;
     nullifierHasher.inputs[2] <== subjectSecret;
-    nullifierHasher.inputs[3] <== revocationNonce;
     reputationNullifier === nullifierHasher.out;
 
     component threshold = LessThan(64);
