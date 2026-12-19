@@ -31,7 +31,7 @@ import { recoverQueuedVoteJobs } from "./routes/voting.js";
 import { initializeTelemetry } from "./services/tracing.js";
 import { ServiceSupervisor } from "./services/supervisor.js";
 import { closeDb } from "./services/db.js";
-import { buildOpenApiDocument, openApiSpec } from "./openapi.js";
+import { buildOpenApiDocument } from "./openapi.js";
 import { priorityMiddleware } from "./priority/priorityMiddleware.js";
 
 import {
@@ -96,6 +96,11 @@ import {
   sharedRateLimiter,
 } from "./middleware/index.js";
 
+import {
+  initClaimRoutes,
+  initHealthRoutes,
+  initIndexerRoutes,
+} from "./routes/index.js";
 import { registerShutdownHandler } from "./routes/admin.js";
 
 /** Set once the notification worker starts; called on shutdown. */
@@ -340,8 +345,10 @@ mountRoutes(v2Router, services, services.profile, { variant: "v2" });
 app.use("/api/v2", v2Router);
 
 // OpenAPI spec + interactive docs
+// Single spec source: buildOpenApiDocument() drives /openapi.json, the
+// /api-docs UI and the committed openapi.json artifact (via docs:generate).
 const openApiDocument = buildOpenApiDocument();
-app.get("/openapi.json", (_req, res) => res.json(openApiSpec));
+app.get("/openapi.json", (_req, res) => res.json(openApiDocument));
 app.get("/api-docs/openapi.json", (_req, res) => res.json(openApiDocument));
 app.use(
   "/api-docs",

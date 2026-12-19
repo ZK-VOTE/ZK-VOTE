@@ -1,94 +1,69 @@
 {
-  "openapi": "3.0.3",
+  "openapi": "3.1.0",
   "info": {
-    "title": "ZKVote Relayer API",
+    "title": "ZK-VOTE Relayer API",
     "version": "1.0.0",
-    "description": "Anonymous voting relayer with full audit trail and incident response"
+    "description": "Backend relayer for anonymous voting on Stellar/Soroban. Generated from route definitions and Zod validation schemas — see backend/API.md for prose docs and GET /api-docs for interactive documentation."
   },
   "servers": [
     {
       "url": "http://localhost:3001",
-      "description": "Local"
-    }
-  ],
-  "security": [
-    {
-      "bearerAuth": []
+      "description": "Local development"
     }
   ],
   "components": {
     "securitySchemes": {
-      "bearerAuth": {
-        "type": "http",
-        "scheme": "bearer",
-        "bearerFormat": "JWT"
-      },
-      "relayerAuth": {
+      "RelayerAuth": {
         "type": "apiKey",
         "in": "header",
-        "name": "X-Relayer-Auth"
+        "name": "X-Relayer-Auth",
+        "description": "Shared relayer auth token (also accepted as `Authorization: Bearer <token>`). There is currently one shared token per deployment, not per-user credentials."
       }
     },
     "schemas": {
-      "VoteRequest": {
+      "HealthResponse": {
         "type": "object",
-        "required": [
-          "daoId",
-          "proposalId",
-          "choice",
-          "nullifier",
-          "root",
-          "proof"
-        ],
         "properties": {
-          "daoId": {
-            "type": "integer"
-          },
-          "proposalId": {
-            "type": "integer"
-          },
-          "choice": {
-            "type": "boolean"
-          },
-          "nullifier": {
+          "status": {
             "type": "string",
-            "description": "BN254 field element hex < modulus (redacted in audit)"
-          },
-          "root": {
-            "type": "string",
-            "description": "Merkle root hex (redacted in audit)"
-          },
-          "proof": {
-            "type": "object",
-            "description": "Groth16 proof (redacted in audit)",
-            "properties": {
-              "a": {
-                "type": "string"
-              },
-              "b": {
-                "type": "string"
-              },
-              "c": {
-                "type": "string"
-              }
-            }
+            "example": "ok"
           }
-        }
+        },
+        "required": [
+          "status"
+        ]
       },
-      "AuditEntry": {
+      "ReadyResponse": {
         "type": "object",
         "properties": {
-          "id": {
-            "type": "string"
-          },
-          "timestamp": {
+          "status": {
             "type": "string",
-            "format": "date-time"
-          },
-          "requestId": {
+            "example": "ready"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string",
+            "example": "Unauthorized"
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "ConfigResponse": {
+        "type": "object",
+        "properties": {
+          "networkPassphrase": {
             "type": "string"
           },
-          "method": {
+          "rpcUrl": {
             "type": "string"
           },
           "ipfsEnabled": {
@@ -153,126 +128,388 @@
             "type": "boolean",
             "example": true
           },
-          "action": {
-            "type": "string"
-          },
-          "actor": {
+          "txHash": {
             "type": "string",
-            "description": "Hashed actor identifier (PII redacted)"
+            "example": "a1b2c3...64hex"
+          }
+        },
+        "required": [
+          "success"
+        ]
+      },
+      "PaginatedResponse": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": {}
+            }
           },
-          "statusCode": {
-            "type": "integer"
-          },
-          "immutable": {
-            "type": "boolean",
-            "enum": [
-              true
+          "pagination": {
+            "type": "object",
+            "properties": {
+              "cursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "hasMore": {
+                "type": "boolean"
+              },
+              "total": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "hasMore",
+              "total"
             ]
           }
-        }
-      },
-      "RemediationAction": {
-        "type": "object",
+        },
         "required": [
-          "action",
-          "target",
-          "reason",
-          "idempotencyKey"
-        ],
+          "data",
+          "pagination"
+        ]
+      },
+      "DaosListResponse": {
+        "type": "object",
         "properties": {
-          "action": {
-            "type": "string",
-            "enum": [
-              "freeze_dao",
-              "unfreeze_dao",
-              "pause_voting",
-              "resume_voting",
-              "revoke_member",
-              "restore_member",
-              "emergency_pause",
-              "emergency_resume",
-              "rotate_vk",
-              "quarantine_proposal"
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": {}
+            }
+          },
+          "pagination": {
+            "type": "object",
+            "properties": {
+              "cursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "hasMore": {
+                "type": "boolean"
+              },
+              "total": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "hasMore",
+              "total"
             ]
           },
-          "target": {
-            "type": "string",
-            "description": "DAO or proposal identifier"
+          "lastSync": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
+          "cached": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "data",
+          "pagination",
+          "lastSync",
+          "cached"
+        ]
+      },
+      "MemoPolicyOverride": {
+        "type": "object",
+        "properties": {
           "reason": {
             "type": "string",
-            "minLength": 5
-          },
-          "idempotencyKey": {
-            "type": "string",
-            "minLength": 8,
-            "description": "Replay protection - duplicate keys return 409"
-          },
-          "metadata": {
-            "type": "object",
-            "additionalProperties": true
+            "minLength": 10,
+            "maxLength": 200
           }
-        }
+        },
+        "required": [
+          "reason"
+        ]
       },
       "PayRequest": {
         "type": "object",
-        "required": ["asset", "destination", "amount"],
         "properties": {
-          "asset": {
-            "type": "string",
-            "enum": ["XLM", "USDC", "EURC"]
-          },
           "destination": {
             "type": "string",
-            "description": "G... base account or M... muxed sub-account. Not interchangeable."
+            "description": "Payment destination. G... = base account, M... = muxed sub-account. They are not interchangeable.",
+            "example": "GABCDEF234567..."
+          },
+          "asset": {
+            "type": "string",
+            "enum": [
+              "XLM",
+              "USDC",
+              "EURC"
+            ],
+            "description": "Payment asset code",
+            "example": "XLM"
           },
           "amount": {
             "type": "string",
+            "pattern": "^\\d+(\\.\\d{1,7})?$",
+            "description": "Amount as decimal string, max 7 decimals",
             "example": "10.0000000"
           },
           "memo": {
             "type": "string",
-            "maxLength": 28
-          }
-        }
-      },
-      "PayBatchRequest": {
-        "type": "object",
-        "required": ["ops"],
-        "properties": {
-          "ops": {
-            "type": "array",
-            "minItems": 1,
-            "maxItems": 100,
-            "items": {
-              "$ref": "#/components/schemas/PayRequest"
-            }
-          }
-        }
-      },
-      "SwapSubmitRequest": {
-        "type": "object",
-        "required": ["from", "to", "amount"],
-        "properties": {
-          "from": {
-            "type": "string",
-            "enum": ["XLM", "USDC", "EURC"]
+            "description": "Public text memo, max 28 bytes",
+            "example": "invoice-42"
           },
-          "to": {
+          "memoHash": {
             "type": "string",
-            "enum": ["XLM", "USDC", "EURC"]
+            "description": "Hash memo: 64 hex chars (32 bytes)"
+          },
+          "memoPolicyOverride": {
+            "$ref": "#/components/schemas/MemoPolicyOverride"
+          }
+        },
+        "required": [
+          "destination",
+          "asset",
+          "amount"
+        ]
+      },
+      "PaymentOp": {
+        "type": "object",
+        "properties": {
+          "destination": {
+            "type": "string",
+            "description": "Payment destination. G... = base account, M... = muxed sub-account. They are not interchangeable.",
+            "example": "GABCDEF234567..."
+          },
+          "asset": {
+            "type": "string",
+            "enum": [
+              "XLM",
+              "USDC",
+              "EURC"
+            ],
+            "description": "Payment asset code",
+            "example": "XLM"
           },
           "amount": {
             "type": "string",
+            "pattern": "^\\d+(\\.\\d{1,7})?$",
+            "description": "Amount as decimal string, max 7 decimals",
+            "example": "10.0000000"
+          },
+          "memo": {
+            "type": "string",
+            "description": "Public text memo, max 28 bytes",
+            "example": "invoice-42"
+          },
+          "memoHash": {
+            "type": "string",
+            "description": "Hash memo: 64 hex chars (32 bytes)"
+          },
+          "memoPolicyOverride": {
+            "$ref": "#/components/schemas/MemoPolicyOverride"
+          }
+        },
+        "required": [
+          "destination",
+          "asset",
+          "amount"
+        ]
+      },
+      "PayBatchRequest": {
+        "type": "object",
+        "properties": {
+          "ops": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PaymentOp"
+            },
+            "minItems": 1,
+            "maxItems": 100,
+            "description": "Batch operations (max 100/tx)"
+          }
+        },
+        "required": [
+          "ops"
+        ]
+      },
+      "SwapSubmitRequest": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string",
+            "enum": [
+              "XLM",
+              "USDC",
+              "EURC"
+            ],
+            "description": "Payment asset code",
+            "example": "XLM"
+          },
+          "to": {
+            "type": "string",
+            "enum": [
+              "XLM",
+              "USDC",
+              "EURC"
+            ],
+            "description": "Payment asset code",
+            "example": "XLM"
+          },
+          "amount": {
+            "type": "string",
+            "pattern": "^\\d+(\\.\\d{1,7})?$",
+            "description": "Amount as decimal string, max 7 decimals",
             "example": "10.0000000"
           },
           "destMin": {
             "type": "string",
+            "pattern": "^\\d+(\\.\\d{1,7})?$",
+            "description": "Amount as decimal string, max 7 decimals",
             "example": "9.5000000"
           },
           "destination": {
             "type": "string",
-            "description": "Defaults to the relayer account when omitted. G... or M..."
+            "description": "Defaults to the relayer account when omitted",
+            "example": "GABCDEF234567..."
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "amount"
+        ]
+      }
+    },
+    "parameters": {}
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "Health"
+        ],
+        "summary": "Basic health check and RPC pool status",
+        "description": "No rate limit.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                },
+                "example": {
+                  "status": "ok",
+                  "rpc": {
+                    "ok": true,
+                    "pool": {}
+                  },
+                  "db": {
+                    "totalEvents": 0,
+                    "daoCount": 0,
+                    "lastLedger": 0
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "tags": [
+          "Health"
+        ],
+        "summary": "Readiness check (verifies RPC connectivity)",
+        "description": "No rate limit.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyResponse"
+                },
+                "example": {
+                  "status": "ready"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error (HTTP 503)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/config": {
+      "get": {
+        "tags": [
+          "Health"
+        ],
+        "summary": "Public configuration for frontend clients",
+        "description": "No rate limit.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigResponse"
+                },
+                "example": {
+                  "votingContract": "C...",
+                  "networkPassphrase": "Test SDF Network ; September 2015",
+                  "ipfsEnabled": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/db/stats": {
+      "get": {
+        "tags": [
+          "Health"
+        ],
+        "summary": "Database diagnostics (full detail requires auth)",
+        "description": "No rate limit.",
+        "security": [
+          {
+            "RelayerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "queries": {},
+                  "tables": [],
+                  "cache": {}
+                }
+              }
+            }
           }
         }
       }
@@ -364,10 +601,10 @@
     "/vote": {
       "post": {
         "tags": [
-          "Membership"
+          "Voting"
         ],
-        "summary": "Prepare a commitment registration transaction (per-member rate limited, #371)",
-        "description": "Rate limit: commitmentRegistrationLimiter.",
+        "summary": "Submit an anonymous vote with a ZK proof",
+        "description": "Rate limit: voteLimiter.",
         "security": [
           {
             "RelayerAuth": []
@@ -383,16 +620,73 @@
                     "type": "integer",
                     "minimum": 0
                   },
-                  "commitment": {
+                  "proposalId": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "choice": {
+                    "type": "boolean"
+                  },
+                  "nullifier": {
                     "type": "string"
                   },
-                  "caller": {
-                    "type": "string",
-                    "pattern": "^G[A-Z2-7]{55}$"
+                  "root": {
+                    "type": "string"
                   },
-                  "voterSignature": {
-                    "type": "string",
-                    "minLength": 1
+                  "proof": {
+                    "type": "object",
+                    "properties": {
+                      "a": {
+                        "type": "string"
+                      },
+                      "b": {
+                        "type": "string"
+                      },
+                      "c": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "a",
+                      "b",
+                      "c"
+                    ]
+                  },
+                  "redundantProof": {
+                    "type": "object",
+                    "properties": {
+                      "a": {
+                        "type": "string"
+                      },
+                      "b": {
+                        "type": "string"
+                      },
+                      "c": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "a",
+                      "b",
+                      "c"
+                    ]
+                  },
+                  "nonce": {
+                    "type": "string"
+                  },
+                  "timestamp": {
+                    "type": "integer"
+                  },
+                  "encryptedPayload": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": {}
+                      }
+                    ]
                   },
                   "sponsor": {
                     "type": "string",
@@ -413,9 +707,10 @@
                 },
                 "required": [
                   "daoId",
-                  "commitment",
-                  "caller"
-                ]
+                  "proposalId",
+                  "choice"
+                ],
+                "additionalProperties": false
               }
             }
           }
@@ -425,16 +720,13 @@
             "description": "Success",
             "content": {
               "application/json": {
-                "schema": {},
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse"
+                },
                 "example": {
                   "success": true,
-                  "prepared": true,
-                  "daoId": 0,
-                  "caller": "G...",
-                  "transactionXdr": "AAAA...",
-                  "authEntry": [
-                    "AAAAA..."
-                  ]
+                  "txHash": "a1b2c3...64hex",
+                  "status": "SUCCESS"
                 }
               }
             }
@@ -451,26 +743,6 @@
           },
           "401": {
             "description": "Error (HTTP 401)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Error (HTTP 403)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Error (HTTP 409)",
             "content": {
               "application/json": {
                 "schema": {
@@ -521,255 +793,445 @@
           }
         }
       }
-    }
-  },
-  "paths": {
-    "/vote": {
-      "post": {
-        "summary": "Submit anonymous vote (audited)",
-        "security": [
-          {
-            "relayerAuth": []
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/VoteRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Vote submitted"
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        },
-        "x-audited": true,
-        "x-redacted-fields": [
-          "nullifier",
-          "root",
-          "proof"
-        ]
-      }
     },
-    "/comment/anonymous": {
-      "post": {
-        "summary": "Anonymous comment (audited)",
-        "security": [
-          {
-            "relayerAuth": []
-          }
-        ],
-        "x-audited": true,
-        "x-redacted-fields": [
-          "nullifier",
-          "root",
-          "proof"
-        ]
-      }
-    },
-    "/comment/edit": {
-      "post": {
-        "summary": "Edit comment (audited)",
-        "security": [
-          {
-            "relayerAuth": []
-          }
-        ],
-        "x-audited": true
-      }
-    },
-    "/comment/delete": {
-      "post": {
-        "summary": "Delete comment (audited)",
-        "security": [
-          {
-            "relayerAuth": []
-          }
-        ],
-        "x-audited": true
-      }
-    },
-    "/bridge/vote": {
-      "post": {
-        "summary": "Bridge vote (audited)",
-        "x-audited": true,
-        "x-redacted-fields": [
-          "nullifier",
-          "voteRoot",
-          "sbtRoot",
-          "proof"
-        ]
-      }
-    },
-    "/bridge/relay": {
-      "post": {
-        "summary": "Manual relay (audited)",
-        "security": [
-          {
-            "relayerAuth": []
-          }
-        ],
-        "x-audited": true
-      }
-    },
-    "/pay": {
-      "post": {
-        "summary": "Send a single XLM/USDC/EURC payment via the relayer",
-        "security": [
-          {
-            "relayerAuth": []
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PayRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Payment submitted"
-          },
-          "400": {
-            "description": "Invalid asset, destination (must be G... or M...), or amount"
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        },
-        "x-audited": true
-      }
-    },
-    "/pay/batch": {
-      "post": {
-        "summary": "Send up to 100 payment ops in one transaction (withSequenceLock)",
-        "security": [
-          {
-            "relayerAuth": []
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PayBatchRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Batch submitted"
-          },
-          "400": {
-            "description": "Invalid ops array (1-100, each with valid G.../M... destination)"
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        },
-        "x-audited": true
-      }
-    },
-    "/swap/quote": {
+    "/proposal/{daoId}/{proposalId}": {
       "get": {
-        "summary": "Quote XLM<->USDC/EURC via Horizon strict-send (Soroswap fallback)",
+        "tags": [
+          "Voting"
+        ],
+        "summary": "Get proposal vote tallies",
+        "description": "Rate limit: queryLimiter.",
+        "security": [],
         "parameters": [
           {
-            "name": "from",
-            "in": "query",
-            "required": true,
             "schema": {
               "type": "string",
-              "enum": ["XLM", "USDC", "EURC"]
-            }
+              "description": "DAO identifier",
+              "example": "0"
+            },
+            "required": true,
+            "name": "daoId",
+            "in": "path"
           },
           {
-            "name": "to",
-            "in": "query",
-            "required": true,
             "schema": {
               "type": "string",
-              "enum": ["XLM", "USDC", "EURC"]
-            }
-          },
-          {
-            "name": "amount",
-            "in": "query",
+              "description": "Proposal identifier",
+              "example": "1"
+            },
             "required": true,
-            "schema": {
-              "type": "string",
-              "example": "10.0000000"
-            }
+            "name": "proposalId",
+            "in": "path"
           }
         ],
         "responses": {
           "200": {
-            "description": "Quote"
-          },
-          "400": {
-            "description": "from, to, amount required"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "daoId": 0,
+                  "proposalId": 1,
+                  "yesVotes": 12,
+                  "noVotes": 3
+                }
+              }
+            }
           }
         }
       }
     },
-    "/swap/submit": {
+    "/root/{daoId}": {
+      "get": {
+        "tags": [
+          "Voting"
+        ],
+        "summary": "Get the current membership merkle root for a DAO",
+        "description": "Rate limit: queryLimiter.",
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "description": "DAO identifier",
+              "example": "0"
+            },
+            "required": true,
+            "name": "daoId",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "daoId": 0,
+                  "root": "0x..."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/comment/anonymous": {
       "post": {
-        "summary": "Execute a path-payment swap via the relayer",
+        "tags": [
+          "Comments"
+        ],
+        "summary": "Submit an anonymous comment with a ZK proof",
+        "description": "Rate limit: commentLimiter.",
         "security": [
           {
-            "relayerAuth": []
+            "RelayerAuth": []
           }
         ],
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SwapSubmitRequest"
+                "type": "object",
+                "properties": {
+                  "daoId": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "proposalId": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "contentCid": {
+                    "type": "string"
+                  },
+                  "parentId": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "voteChoice": {
+                    "type": "boolean"
+                  },
+                  "nullifier": {
+                    "type": "string"
+                  },
+                  "root": {
+                    "type": "string"
+                  },
+                  "proof": {
+                    "type": "object",
+                    "properties": {
+                      "a": {
+                        "type": "string"
+                      },
+                      "b": {
+                        "type": "string"
+                      },
+                      "c": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "a",
+                      "b",
+                      "c"
+                    ]
+                  },
+                  "serverId": {
+                    "type": "string"
+                  },
+                  "workNonce": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "daoId",
+                  "proposalId",
+                  "contentCid",
+                  "voteChoice",
+                  "nullifier",
+                  "root",
+                  "proof"
+                ]
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Swap submitted"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse"
+                },
+                "example": {
+                  "success": true,
+                  "commentId": 42,
+                  "txHash": "a1b2c3...64hex"
+                }
+              }
+            }
           },
           "400": {
-            "description": "Invalid swap request"
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Error (HTTP 401)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error (HTTP 429)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error (HTTP 503)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Error (HTTP 504)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        },
-        "x-audited": true
+        }
       }
     },
-    "/ipfs/image": {
-      "post": {
-        "summary": "Upload image (audited)",
-        "security": [
+    "/comment/challenge/{commitment}": {
+      "get": {
+        "tags": [
+          "Comments"
+        ],
+        "summary": "Get a proof-of-work challenge for a commitment (anti-spam)",
+        "description": "Rate limit: queryLimiter.",
+        "security": [],
+        "parameters": [
           {
-            "relayerAuth": []
+            "schema": {
+              "type": "string",
+              "description": "Commitment hash",
+              "example": "0x1234...64hex"
+            },
+            "required": true,
+            "name": "commitment",
+            "in": "path"
           }
         ],
-        "x-audited": true
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "serverId": "abc123",
+                  "difficulty": 20,
+                  "expiresAt": 1785200000000
+                }
+              }
+            }
+          }
+        }
       }
     },
-    "/ipfs/metadata": {
-      "post": {
-        "summary": "Upload metadata (audited)",
-        "security": [
+    "/comments/{daoId}/{proposalId}/nonce": {
+      "get": {
+        "tags": [
+          "Comments"
+        ],
+        "summary": "Get the next comment nonce for a commitment",
+        "description": "Rate limit: queryLimiter.",
+        "security": [],
+        "parameters": [
           {
-            "relayerAuth": []
+            "schema": {
+              "type": "string",
+              "description": "DAO identifier",
+              "example": "0"
+            },
+            "required": true,
+            "name": "daoId",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "description": "Proposal identifier",
+              "example": "1"
+            },
+            "required": true,
+            "name": "proposalId",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "nonce": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/comments/{daoId}/{proposalId}": {
+      "get": {
+        "tags": [
+          "Comments"
+        ],
+        "summary": "List comments for a proposal (paginated)",
+        "description": "Rate limit: queryLimiter.",
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "description": "DAO identifier",
+              "example": "0"
+            },
+            "required": true,
+            "name": "daoId",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "description": "Proposal identifier",
+              "example": "1"
+            },
+            "required": true,
+            "name": "proposalId",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "example": 100
+            },
+            "required": false,
+            "name": "limit",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "example": "eyJpIjoxMjN9"
+            },
+            "required": false,
+            "name": "cursor",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedResponse"
+                },
+                "example": {
+                  "data": [],
+                  "pagination": {
+                    "hasMore": false,
+                    "total": 0
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/comment/{daoId}/{proposalId}/{commentId}": {
+      "get": {
+        "tags": [
+          "Comments"
+        ],
+        "summary": "Get a single comment",
+        "description": "Rate limit: queryLimiter.",
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "description": "DAO identifier",
+              "example": "0"
+            },
+            "required": true,
+            "name": "daoId",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "description": "Proposal identifier",
+              "example": "1"
+            },
+            "required": true,
+            "name": "proposalId",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "description": "Comment identifier",
+              "example": "42"
+            },
+            "required": true,
+            "name": "commentId",
+            "in": "path"
           }
         ],
         "responses": {
@@ -1990,8 +2452,12 @@
           "Bridge"
         ],
         "summary": "Submit a cross-chain (EVM -> Soroban) vote",
-        "description": "No rate limit.",
-        "security": [],
+        "description": "Rate limit: voteLimiter.",
+        "security": [
+          {
+            "RelayerAuth": []
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -2023,6 +2489,26 @@
                     "type": "string",
                     "pattern": "^0x[0-9a-fA-F]{1,64}$"
                   },
+                  "sbtContractAddr": {
+                    "type": "string",
+                    "pattern": "^0x[0-9a-fA-F]{1,64}$"
+                  },
+                  "memberAddr": {
+                    "type": "string",
+                    "pattern": "^0x[0-9a-fA-F]{1,64}$"
+                  },
+                  "chainId": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "exclusiveMinimum": 0
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^[0-9]+$"
+                      }
+                    ]
+                  },
                   "proof": {
                     "type": "object",
                     "properties": {
@@ -2053,6 +2539,9 @@
                   "nullifier",
                   "voteRoot",
                   "sbtRoot",
+                  "sbtContractAddr",
+                  "memberAddr",
+                  "chainId",
                   "proof"
                 ]
               }
@@ -2084,6 +2573,26 @@
               }
             }
           },
+          "401": {
+            "description": "Error (HTTP 401)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error (HTTP 429)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Error (HTTP 500)",
             "content": {
@@ -2097,84 +2606,447 @@
         }
       }
     },
-    "/daos/sync": {
-      "post": {
-        "summary": "Sync DAOs (audited)",
-        "security": [
+    "/bridge/nullifier/{daoId}/{proposalId}/{nullifier}": {
+      "get": {
+        "tags": [
+          "Bridge"
+        ],
+        "summary": "Check whether a nullifier has already been used",
+        "description": "Rate limit: queryLimiter.",
+        "security": [],
+        "parameters": [
           {
-            "relayerAuth": []
+            "schema": {
+              "type": "string",
+              "description": "DAO identifier",
+              "example": "0"
+            },
+            "required": true,
+            "name": "daoId",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "description": "Proposal identifier",
+              "example": "1"
+            },
+            "required": true,
+            "name": "proposalId",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "description": "Nullifier hash",
+              "example": "0x1234..."
+            },
+            "required": true,
+            "name": "nullifier",
+            "in": "path"
           }
         ],
-        "x-audited": true
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "daoId": 0,
+                  "proposalId": 1,
+                  "nullifier": "0x1234...",
+                  "used": false
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (HTTP 404)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
-    "/events": {
+    "/bridge/relay": {
       "post": {
-        "summary": "Manual event (audited)",
+        "tags": [
+          "Bridge"
+        ],
+        "summary": "Manually trigger cross-chain event relay (admin only)",
+        "description": "No rate limit.",
         "security": [
           {
-            "relayerAuth": []
+            "RelayerAuth": []
           }
         ],
-        "x-audited": true
-      }
-    },
-    "/events/notify": {
-      "post": {
-        "summary": "Notify event (audited)",
-        "security": [
-          {
-            "relayerAuth": []
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "success": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (HTTP 401)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        ],
-        "x-audited": true
+        }
       }
     },
-    "/remediation/action": {
+    "/pay": {
       "post": {
-        "summary": "Structured remediation action (append-only, authz, replay-safe)",
+        "tags": [
+          "Payments"
+        ],
+        "summary": "Send a single XLM/USDC/EURC payment via the relayer",
+        "description": "Rate limit: queryLimiter.",
         "security": [
           {
-            "relayerAuth": []
+            "RelayerAuth": []
           }
         ],
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RemediationAction"
+                "$ref": "#/components/schemas/PayRequest"
               }
             }
           }
         },
         "responses": {
-          "201": {
-            "description": "Recorded"
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "hash": "a1b2c3...64hex"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Error (HTTP 401)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
-          "409": {
-            "description": "Duplicate idempotencyKey"
+          "429": {
+            "description": "Error (HTTP 429)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        },
-        "x-audited": true,
-        "x-append-only": true,
-        "x-replay-safe": true
+        }
       }
     },
-    "/remediation/log": {
-      "get": {
-        "summary": "Query remediation log",
+    "/pay/batch": {
+      "post": {
+        "tags": [
+          "Payments"
+        ],
+        "summary": "Send up to 100 payment ops in one transaction (withSequenceLock)",
+        "description": "Rate limit: queryLimiter.",
         "security": [
           {
-            "relayerAuth": []
+            "RelayerAuth": []
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PayBatchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "hash": "a1b2c3...64hex",
+                  "ops": 3
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (HTTP 401)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error (HTTP 429)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/swap/quote": {
+      "get": {
+        "tags": [
+          "Swap"
+        ],
+        "summary": "Quote XLM<->USDC/EURC via Horizon strict-send (Soroswap fallback)",
+        "description": "Rate limit: queryLimiter.",
+        "security": [],
         "parameters": [
           {
-            "name": "action",
-            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "XLM",
+                "USDC",
+                "EURC"
+              ],
+              "description": "Payment asset code",
+              "example": "XLM"
+            },
+            "required": true,
+            "name": "from",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "XLM",
+                "USDC",
+                "EURC"
+              ],
+              "description": "Payment asset code",
+              "example": "XLM"
+            },
+            "required": true,
+            "name": "to",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d+(\\.\\d{1,7})?$",
+              "description": "Amount as decimal string, max 7 decimals",
+              "example": "10.0000000"
+            },
+            "required": true,
+            "name": "amount",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "destAmount": "9.8000000",
+                  "path": []
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/swap/submit": {
+      "post": {
+        "tags": [
+          "Swap"
+        ],
+        "summary": "Execute a path-payment swap via the relayer",
+        "description": "Rate limit: queryLimiter.",
+        "security": [
+          {
+            "RelayerAuth": []
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SwapSubmitRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "hash": "a1b2c3...64hex"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (HTTP 401)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error (HTTP 429)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/circuits/{dao}/{type}/status": {
+      "get": {
+        "tags": [
+          "Circuits"
+        ],
+        "summary": "Get the active/available ZK circuit versions for a DAO",
+        "description": "Rate limit: queryLimiter.",
+        "security": [],
+        "parameters": [
+          {
             "schema": {
               "type": "string",
               "description": "DAO identifier",
@@ -2185,8 +3057,6 @@
             "in": "path"
           },
           {
-            "name": "target",
-            "in": "query",
             "schema": {
               "type": "string",
               "enum": [
@@ -2203,7 +3073,18 @@
         ],
         "responses": {
           "200": {
-            "description": "Log entries"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "daoId": 0,
+                  "circuitType": "Vote",
+                  "currentCircuit": "vote_v1",
+                  "availableCircuits": []
+                }
+              }
+            }
           }
         }
       }
@@ -2217,7 +3098,7 @@
         "description": "No rate limit.",
         "security": [
           {
-            "relayerAuth": []
+            "RelayerAuth": []
           }
         ],
         "responses": {
@@ -2393,8 +3274,6 @@
         "security": [],
         "parameters": [
           {
-            "name": "from",
-            "in": "query",
             "schema": {
               "type": "string",
               "description": "DAO identifier",
@@ -2452,8 +3331,6 @@
         "security": [],
         "parameters": [
           {
-            "name": "to",
-            "in": "query",
             "schema": {
               "type": "string",
               "description": "DAO identifier",
@@ -2491,20 +3368,17 @@
               }
             }
           },
-          {
-            "name": "offset",
-            "in": "query",
-            "schema": {
-              "type": "integer"
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
             }
           }
-        ],
-        "responses": {
-          "200": {
-            "description": "Audit entries"
-          }
-        },
-        "x-redacted": true
+        }
       }
     },
     "/admin/audit-log": {
@@ -2516,13 +3390,11 @@
         "description": "Rate limit: queryLimiter.",
         "security": [
           {
-            "relayerAuth": []
+            "RelayerAuth": []
           }
         ],
         "parameters": [
           {
-            "name": "format",
-            "in": "query",
             "schema": {
               "type": "string",
               "example": "50"
@@ -2611,26 +3483,761 @@
           }
         }
       }
+    },
+    "/metrics": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Prometheus metrics scrape endpoint",
+        "description": "No rate limit.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "zkvote_requests_total": 0
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/analytics/{daoId}": {
+      "get": {
+        "tags": [
+          "Analytics"
+        ],
+        "summary": "Aggregated participation analytics for a DAO",
+        "description": "Rate limit: queryLimiter.",
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "description": "DAO identifier",
+              "example": "0"
+            },
+            "required": true,
+            "name": "daoId",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "daoId": 0,
+                  "participation": 0
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (HTTP 404)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/remediation/log": {
+      "get": {
+        "tags": [
+          "Remediation"
+        ],
+        "summary": "Query the append-only remediation log",
+        "description": "Rate limit: queryLimiter.",
+        "security": [
+          {
+            "RelayerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "entries": [],
+                  "total": 0
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (HTTP 401)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/remediation/action": {
+      "post": {
+        "tags": [
+          "Remediation"
+        ],
+        "summary": "Record a structured, replay-safe remediation action",
+        "description": "No rate limit.",
+        "security": [
+          {
+            "RelayerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "recorded": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (HTTP 401)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error (HTTP 409)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/claim/treasury/{daoId}": {
+      "get": {
+        "tags": [
+          "Claims"
+        ],
+        "summary": "Treasury claim eligibility for a DAO",
+        "description": "Rate limit: queryLimiter.",
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "description": "DAO identifier",
+              "example": "0"
+            },
+            "required": true,
+            "name": "daoId",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "daoId": 0,
+                  "eligible": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (HTTP 404)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/config": {
+      "get": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Current relayer auth configuration (master key only)",
+        "description": "No rate limit.",
+        "security": [
+          {
+            "RelayerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "authEnabled": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (HTTP 401)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/qv/tally": {
+      "post": {
+        "tags": [
+          "Quadratic"
+        ],
+        "summary": "Tally quadratic voting voice credits for a proposal",
+        "description": "Rate limit: voteLimiter.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "tally": {}
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error (HTTP 429)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/threshold/status": {
+      "get": {
+        "tags": [
+          "Threshold"
+        ],
+        "summary": "Threshold cryptography service status",
+        "description": "No rate limit.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "ready": true
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/audit/logs": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Query redacted audit logs",
+        "description": "Rate limit: queryLimiter.",
+        "security": [
+          {
+            "RelayerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "logs": [],
+                  "total": 0
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (HTTP 401)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/factory/create": {
+      "post": {
+        "tags": [
+          "Factory"
+        ],
+        "summary": "Create a DAO through the async factory pipeline",
+        "description": "No rate limit.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "ticketId": "ticket-1"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error (HTTP 429)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ramp/deposit": {
+      "get": {
+        "tags": [
+          "Ramp"
+        ],
+        "summary": "Deposit instructions for the fiat on-ramp",
+        "description": "Rate limit: queryLimiter.",
+        "security": [
+          {
+            "RelayerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "address": "GABCDEF234567..."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (HTTP 401)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/onboarding/funnel": {
+      "post": {
+        "tags": [
+          "Onboarding"
+        ],
+        "summary": "Record an onboarding funnel event",
+        "description": "No rate limit.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "recorded": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error (HTTP 429)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/notifications/channels": {
+      "get": {
+        "tags": [
+          "Notifications"
+        ],
+        "summary": "List supported notification channels",
+        "description": "Rate limit: queryLimiter.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "channels": []
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/prover/health": {
+      "get": {
+        "tags": [
+          "Prover"
+        ],
+        "summary": "Distributed prover service health",
+        "description": "No rate limit.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "status": "ok",
+                  "jobs": 0
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nova/aggregate": {
+      "post": {
+        "tags": [
+          "Nova"
+        ],
+        "summary": "Aggregate Nova recursive proofs",
+        "description": "Rate limit: voteLimiter.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "aggregate": "a1b2c3...64hex"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (HTTP 400)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error (HTTP 429)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error (HTTP 500)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
-  "x-audit": {
-    "description": "All mutating routes are audited with PII redaction. 100% coverage via global auditMiddleware.",
-    "mutatingRoutes": [
-      "POST /vote",
-      "POST /comment/anonymous",
-      "POST /comment/edit",
-      "POST /comment/delete",
-      "POST /bridge/vote",
-      "POST /bridge/relay",
-      "POST /ipfs/image",
-      "POST /ipfs/metadata",
-      "POST /daos/sync",
-      "POST /events",
-      "POST /events/notify",
-      "POST /remediation/action"
-    ],
-    "redaction": "proof, nullifier, root, commitment, secret, token, password, jwt always redacted",
-    "immutable": "audit logs and remediation logs are append-only, no update/delete APIs",
-    "replaySafe": "remediation uses idempotencyKey; duplicates return 409"
-  }
+  "webhooks": {}
 }

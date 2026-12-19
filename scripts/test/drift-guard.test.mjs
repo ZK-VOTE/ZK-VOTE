@@ -34,6 +34,10 @@ function makeFixture(t) {
   copy("contracts/zkvote-groth16/src/lib.rs");
   copy("contracts/voting/src/lib.rs");
   copy("circuits/vote.circom");
+  copy("circuits/vote_v2.circom");
+  copy("circuits/comment_v2.circom");
+  copy("circuits/vote_v2.test.js");
+  copy("circuits/comment_v2.test.js");
   copy("docs/SIGNAL_REGISTRY.md");
   copy("docs/zk-voting-protocol.md");
   return dir;
@@ -73,6 +77,28 @@ test("an injected public-signal mismatch is reported precisely", (t) => {
   assert.match(message, /extraSignal/);
   assert.match(message, /declares \[root, nullifier, daoId, proposalId, voteChoice, numCandidates, extraSignal\]/);
   assert.match(message, /IC length must be 7/);
+});
+
+test("legacy 2-input commitment drift in v2 tests is detected", (t) => {
+  const dir = makeFixture(t);
+  const rel = "circuits/comment_v2.test.js";
+  const source = fs.readFileSync(path.join(dir, rel), "utf-8");
+  overwrite(
+    dir,
+    rel,
+    source.replace(
+      "hash([DOMAIN_TAG, secret, salt, blindingFactor])",
+      "hash([secret, salt])",
+    ),
+  );
+
+  const result = runDriftGuard({ root: dir });
+  assert.equal(result.ok, false);
+  const drift = result.findings.filter((f) => f.code === "public_signal_drift");
+  assert.ok(
+    drift.some((f) => /legacy 2-input Poseidon\(secret, salt\)/.test(f.message)),
+    JSON.stringify(drift, null, 2),
+  );
 });
 
 test("a stale generated binding is detected and --fix repairs it", (t) => {

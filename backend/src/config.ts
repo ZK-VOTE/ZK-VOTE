@@ -662,18 +662,6 @@ export function isValidContractId(
   return /^C[A-Z2-7]{55}$/.test(contractId);
 }
 
-/** Merge singular + plural URL env vars into a de-duplicated pool. */
-function urlPool(
-  fallback: string,
-  ...values: Array<string | undefined>
-): string[] {
-  const urls = values
-    .flatMap((v) => (v ? v.split(",") : []))
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return urls.length > 0 ? Array.from(new Set(urls)) : [fallback];
-}
-
 // ============================================
 // CONFIGURATION
 // ============================================

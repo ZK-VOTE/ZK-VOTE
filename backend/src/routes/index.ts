@@ -1,45 +1,58 @@
 /**
- * Routes Module Index + declarative route registry (#358 / ZV-065).
+ * Routes Module Index + declarative route registry.
  *
- * Historically this file was a flat list of re-exports and the entry point held
- * a hand-written list of `app.use(...)` calls (duplicated once per API
- * version). The registry below makes the mount order, required services and
- * per-version availability explicit, and `mountRoutes()` validates those
- * requirements **before** mounting anything. The named re-exports remain as
- * aliases so no existing import site needs to change.
+ * This file is the single source of truth for which routers are mounted. The
+ * entry point consumes `routeRegistry` through `mountRoutes()` for all three
+ * mounts (root, /api/v1 and /api/v2), so mount order, prerequisites and
+ * per-route `Cache-Control: no-store` policy cannot drift between variants.
+ *
+ * The pure metadata lives in `registry.ts` so the OpenAPI parity test can
+ * inspect the registry without importing every route implementation.
  */
 
-import type { Express, Router } from "express";
+import type { NextFunction, Request, RequestHandler, Response, Router } from "express";
+import type { AppServices } from "../composition-root.js";
+import type { ResolvedStartupProfile, StartupProfile } from "../config.js";
 
-import type { StellarContext } from "../services/interfaces.js";
-import { healthRoutes, initHealthRoutes } from "./health.js";
-import { analyticsRoutes } from "./analytics.js";
-import { votingRoutes } from "./voting.js";
-import { daoRoutes } from "./daos.js";
-import { ipfsRoutes } from "./ipfs.js";
-import { commentsRoutes } from "./comments.js";
-import { claimRoutes, initClaimRoutes } from "./claim.js";
-import { indexerRoutes, initIndexerRoutes } from "./indexer.js";
-import { bridgeRoutes } from "./bridge.js";
-import { circuitRoutes } from "./circuits.js";
-import { transactionRoutes } from "./transactions.js";
-import { authRoutes } from "./auth.js";
-import { quadraticRoutes } from "./quadratic.js";
-import { metricsRoutes } from "./metrics.js";
-import { remediationRoutes } from "./remediation.js";
-import { novaRoutes } from "./nova.js";
-import { adminRoutes } from "./admin.js";
-import { thresholdRoutes } from "./threshold.js";
-import { auditRoutes } from "./audit.js";
-import { randomnessRoutes } from "./randomness.js";
-import { factoryRoutes } from "./factory.js";
-import { payRoutes } from "./pay.js";
-import { swapRoutes } from "./swap.js";
-import { rampRoutes } from "./ramp.js";
-import { onboardingRoutes } from "./onboarding.js";
-import { notificationRoutes } from "./notifications.js";
+import healthRoutes, { initHealthRoutes } from "./health.js";
+import analyticsRoutes from "./analytics.js";
+import votingRoutes from "./voting.js";
+import daoRoutes from "./daos.js";
+import ipfsRoutes from "./ipfs.js";
+import commentsRoutes from "./comments.js";
+import claimRoutes, { initClaimRoutes } from "./claim.js";
+import indexerRoutes, { initIndexerRoutes } from "./indexer.js";
+import bridgeRoutes from "./bridge.js";
+import circuitRoutes from "./circuits.js";
+import transactionRoutes from "./transactions.js";
+import authRoutes from "./auth.js";
+import quadraticRoutes from "./quadratic.js";
+import metricsRoutes from "./metrics.js";
+import remediationRoutes from "./remediation.js";
+import novaRoutes from "./nova.js";
+import adminRoutes from "./admin.js";
+import thresholdRoutes from "./threshold.js";
+import auditRoutes from "./audit.js";
+import randomnessRoutes from "./randomness.js";
+import factoryRoutes from "./factory.js";
+import payRoutes from "./pay.js";
+import swapRoutes from "./swap.js";
+import rampRoutes from "./ramp.js";
+import onboardingRoutes from "./onboarding.js";
+import notificationRoutes from "./notifications.js";
 import { proverRoutes } from "./prover.js";
 import { eventsRoutes } from "./events.js";
+import {
+  findMissingRoutes,
+  matchesRouteProfile,
+  profileName,
+  registeredPaths,
+  routeDefinitions,
+  RouteValidationError,
+  validateRouteRequirements,
+  type RouteDefinition as RouteMetadata,
+  type RouteVariant,
+} from "./registry.js";
 
 export {
   healthRoutes,
@@ -73,17 +86,30 @@ export {
   notificationRoutes,
   proverRoutes,
   eventsRoutes,
+  findMissingRoutes,
+  matchesRouteProfile,
+  profileName,
+  registeredPaths,
+  RouteValidationError,
+  validateRouteRequirements,
 };
 
-/** API variants the registry can mount. */
-export type RouteVariant = "unversioned" | "v1" | "v2";
+export type {
+  RouteVariant,
+  RouteDefinition as RouteMetadataDefinition,
+} from "./registry.js";
 
-/** Mountable routers, keyed by the registry entries below. */
-const ROUTERS = {
+/** A registry entry with its mounted Express handler attached. */
+export interface RouteDefinition extends RouteMetadata {
+  router: Router | RequestHandler;
+}
+
+const ROUTERS: Readonly<Record<string, Router | RequestHandler>> = {
   metrics: metricsRoutes,
   health: healthRoutes,
   analytics: analyticsRoutes,
   remediation: remediationRoutes,
+  admin: adminRoutes,
   voting: votingRoutes,
   daos: daoRoutes,
   ipfs: ipfsRoutes,
@@ -95,7 +121,7 @@ const ROUTERS = {
   transactions: transactionRoutes,
   auth: authRoutes,
   quadratic: quadraticRoutes,
-  admin: adminRoutes,
+  nova: novaRoutes,
   threshold: thresholdRoutes,
   audit: auditRoutes,
   randomness: randomnessRoutes,
@@ -107,117 +133,62 @@ const ROUTERS = {
   notifications: notificationRoutes,
   prover: proverRoutes,
   events: eventsRoutes,
-  nova: novaRoutes,
-} as const;
+};
 
-type RouterKey = keyof typeof ROUTERS;
+/** Ordered route registry — mirrored by all three API mounts. */
+export const routeRegistry: ReadonlyArray<RouteDefinition> = routeDefinitions.map(
+  (definition) => {
+    const router = ROUTERS[definition.routerKey];
+    if (!router) throw new Error(`No router registered for key "${definition.routerKey}"`);
+    return { ...definition, router };
+  },
+);
 
-/** Services the registry can require before mounting. */
-export interface RouteServices {
-  stellar: StellarContext;
-}
-
-/** One declarative mount entry. */
-export interface RouteRegistryEntry {
-  /** Router to mount. */
-  router: RouterKey;
-  /** Mount path (relative to the variant prefix). */
-  path?: string;
-  /** Apply `Cache-Control: no-store` ahead of this router (mutable data). */
-  noStore?: boolean;
-  /** AppServices keys that must be present before anything is mounted. */
-  requires?: ReadonlyArray<keyof RouteServices>;
-  /** Variants this router is mounted under; omitted means every variant. */
-  variants?: ReadonlyArray<RouteVariant>;
-}
-
-/**
- * The mount order. Mirrors the historical hand-written list exactly, so route
- * resolution precedence is unchanged; `noStore` and `variants` preserve the
- * per-router cache headers and the v1/v2 availability that the duplicated
- * mount blocks used to encode.
- */
-export const ROUTE_REGISTRY: ReadonlyArray<RouteRegistryEntry> = [
-  // Metrics and health mount before CSRF/auth middleware concerns in the
-  // historical order; they carry no no-store header.
-  { router: "metrics" },
-  { router: "health", requires: ["stellar"] },
-  { router: "analytics" },
-  { router: "remediation" },
-  { router: "voting", noStore: true },
-  { router: "daos" },
-  { router: "ipfs", variants: ["unversioned", "v1"] },
-  { router: "comments", variants: ["unversioned", "v1"] },
-  { router: "claim", variants: ["unversioned", "v1"] },
-  { router: "indexer", variants: ["unversioned", "v1"] },
-  { router: "bridge" },
-  { router: "circuits" },
-  { router: "transactions" },
-  { router: "auth" },
-  { router: "quadratic" },
-  // Nova is mounted at its own explicit /api/v1/nova prefix and only on the
-  // unversioned app, exactly as before, so it is never duplicated under
-  // /api/v1/api/v1/nova.
-  { router: "nova", path: "/api/v1/nova", variants: ["unversioned"] },
-  { router: "admin", noStore: true },
-  { router: "threshold", noStore: true },
-  { router: "audit" },
-  { router: "randomness", noStore: true },
-  { router: "factory", noStore: true },
-  { router: "pay" },
-  { router: "swap" },
-  { router: "ramp" },
-  { router: "onboarding", variants: ["unversioned", "v1"] },
-  { router: "notifications", noStore: true, variants: ["unversioned", "v1"] },
-  { router: "prover", variants: ["unversioned", "v1"] },
-  { router: "events", variants: ["unversioned", "v1"] },
-];
-
-/** Per-route `Cache-Control: no-store` (mutable responses must not be cached). */
-function noStoreMiddleware(
-  _req: unknown,
-  res: { setHeader(name: string, value: string): unknown },
-  next: () => void,
-): void {
-  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+function noStoreMiddleware(_req: Request, res: Response, next: NextFunction): void {
+  res.setHeader("Cache-Control", "no-store");
   next();
 }
 
 export interface MountRoutesOptions {
-  /** Which API variant to mount (`unversioned`, `v1` or `v2`). */
-  variant: RouteVariant;
+  variant?: RouteVariant;
+}
+
+/** The subset of Express/Router used for mounting. */
+export interface RouteMountTarget {
+  use(...handlers: RequestHandler[]): unknown;
+  use(path: string, ...handlers: RequestHandler[]): unknown;
 }
 
 /**
- * Mount every registry entry onto `target` (the Express app or a version
- * router). Required services are validated **before** anything is mounted, so
- * a mis-wired composition root fails the routes startup phase instead of
- * serving half an API. Each router is mounted exactly once per target (#1071).
+ * Validate every selected route first (all-or-nothing), then mount them in
+ * registry order. `target` may be the main Express app or a versioned Router.
  */
 export function mountRoutes(
-  target: Express | Router,
-  services: RouteServices,
-  _profile: string,
-  options: MountRoutesOptions,
-): void {
-  const variant: RouteVariant = options.variant;
+  target: RouteMountTarget,
+  services: AppServices,
+  profile: StartupProfile | ResolvedStartupProfile,
+  options: MountRoutesOptions = {},
+): ReadonlyArray<RouteDefinition> {
+  const variant = options.variant ?? "unversioned";
+  const selected = routeRegistry.filter(
+    (definition) =>
+      matchesRouteProfile(definition, profile) &&
+      (definition.variants === undefined || definition.variants.includes(variant)),
+  );
 
-  for (const entry of ROUTE_REGISTRY) {
-    if (entry.variants && !entry.variants.includes(variant)) continue;
-    for (const required of entry.requires ?? []) {
-      if (!services[required]) {
-        throw new Error(
-          `Route registry requires service "${required}" before mounting router "${entry.router}" (${variant})`,
-        );
-      }
-    }
-    const router = ROUTERS[entry.router];
-    const mountPath = entry.path ?? "/";
-    if (entry.noStore) {
-      target.use(mountPath, noStoreMiddleware, router);
+  for (const definition of selected) validateRouteRequirements(definition, services);
+
+  for (const definition of selected) {
+    const router = definition.router as RequestHandler;
+    if (definition.mountPath) {
+      if (definition.noStore) target.use(definition.mountPath, noStoreMiddleware, router);
+      else target.use(definition.mountPath, router);
+    } else if (definition.noStore) {
+      target.use(noStoreMiddleware, router);
     } else {
-      target.use(mountPath, router);
+      target.use(router);
     }
   }
-}
 
+  return selected;
+}
