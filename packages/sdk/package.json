@@ -14,7 +14,6 @@
   },
   "files": [
     "dist",
-    "workers",
     "manifests",
     "README.md",
     "LICENSE"
@@ -46,7 +45,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ZK-VOTE/ZK-VOTE.git",
+    "url": "git+https://github.com/ZK-VOTE/ZK-VOTE.git",
     "directory": "packages/sdk"
   },
   "dependencies": {
