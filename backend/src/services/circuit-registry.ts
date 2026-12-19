@@ -497,6 +497,30 @@ async function simulateContractCall(
   }
 }
 
+async function prepareContractCallXdr(
+  method: string,
+  args: StellarSdk.xdr.ScVal[],
+  callerAddress: string,
+): Promise<{ unsignedXdr: string; simulation: StellarSdk.rpc.Api.SimulateTransactionSuccessResponse }> {
+  const { server, callWithTimeout, circuitRegistryContractId, networkPassphrase, logger } = getDeps();
+  const rpcServer = server as unknown as StellarSdk.rpc.Server;
+  const contractId = circuitRegistryContractId;
+  if (!contractId) throw new Error("Circuit registry contract not configured");
+  const sourceAccount = await rpcServer.getAccount(callerAddress);
+  const contract = new StellarSdk.Contract(contractId);
+  const tx = new StellarSdk.TransactionBuilder(sourceAccount, { fee: "100000", networkPassphrase })
+    .addOperation(contract.call(method, ...args))
+    .setTimeout(30)
+    .build();
+  const simulation = await callWithTimeout(() => rpcServer.simulateTransaction(tx), `circuit_registry_${method}`);
+  if (StellarSdk.rpc.Api.isSimulationError(simulation)) {
+    logger.error("circuit_registry_sim_error", { method, error: simulation.error });
+    throw new Error(simulation.error || "Simulation failed");
+  }
+  const prepared = await rpcServer.prepareTransaction(tx);
+  return { unsignedXdr: prepared.toXDR(), simulation: simulation as StellarSdk.rpc.Api.SimulateTransactionSuccessResponse };
+}
+
 /** Parse a Groth16 VerificationKey ScVal map into hex strings. */
 function parseVkScVal(vkVal: StellarSdk.xdr.ScVal): CircuitVKResult["vk"] {
   const vkMap = vkVal.map() ?? [];
@@ -804,91 +828,49 @@ export async function proposeVkUpgrade(args: {
   requiredApprovals: number;
   daoId?: number;
   proposer: string;
-}): Promise<number> {
-  const {
-    circuitId,
-    circuitType,
-    newVk,
-    newWasmHash,
-    timelockDuration,
-    requiredApprovals,
-    daoId,
-    proposer,
-  } = args;
-
+}): Promise<{ unsignedXdr: string; proposalIdEstimate: number | null }> {
+  const { circuitId, circuitType, newVk, newWasmHash, timelockDuration, requiredApprovals, daoId, proposer } = args;
   const vkArgs = [
     StellarSdk.nativeToScVal(circuitId, { type: "string" }),
     StellarSdk.nativeToScVal(circuitType, { type: "symbol" }),
-    StellarSdk.nativeToScVal(
-      {
-        alpha: newVk.alpha,
-        beta: newVk.beta,
-        gamma: newVk.gamma,
-        delta: newVk.delta,
-        ic: newVk.ic,
-      },
-      { type: "map" },
-    ),
+    StellarSdk.nativeToScVal({ alpha: newVk.alpha, beta: newVk.beta, gamma: newVk.gamma, delta: newVk.delta, ic: newVk.ic }, { type: "map" }),
     StellarSdk.nativeToScVal(Buffer.from(newWasmHash, "hex"), { type: "bytes" }),
     StellarSdk.nativeToScVal(timelockDuration, { type: "u64" }),
     StellarSdk.nativeToScVal(requiredApprovals, { type: "u32" }),
     StellarSdk.nativeToScVal(daoId ?? null, { type: "u64" }),
     StellarSdk.nativeToScVal(proposer, { type: "address" }),
   ];
-
-  const response = await simulateContractCall("propose_vk_upgrade", vkArgs);
-  if (!response?.result) {
-    throw new Error("Failed to propose VK upgrade");
-  }
-  return Number(response.result.retval.u32?.toString() ?? response.result.retval.i32?.toString() ?? 0);
+  const { unsignedXdr, simulation } = await prepareContractCallXdr("propose_vk_upgrade", vkArgs, proposer);
+  let proposalIdEstimate: number | null = null;
+  try { proposalIdEstimate = Number(simulation.result?.retval?.u32?.().toString() ?? simulation.result?.retval?.i32?.().toString() ?? 0); } catch { proposalIdEstimate = null; }
+  return { unsignedXdr, proposalIdEstimate };
 }
 
-export async function approveVkUpgrade(proposalId: number, approver: string): Promise<void> {
+export async function approveVkUpgrade(proposalId: number, approver: string): Promise<{ unsignedXdr: string }> {
   const args = [
     StellarSdk.nativeToScVal(proposalId, { type: "u32" }),
     StellarSdk.nativeToScVal(approver, { type: "address" }),
   ];
-
-  const response = await simulateContractCall("approve_vk_upgrade", args);
-  if (StellarSdk.rpc.Api.isSimulationError(response)) {
-    throw new Error(response.error);
-  }
+  const { unsignedXdr } = await prepareContractCallXdr("approve_vk_upgrade", args, approver);
+  return { unsignedXdr };
 }
 
-export async function executeVkUpgrade(proposalId: number, executor: string): Promise<void> {
-  const proposal = await getVkProposal(proposalId);
+export async function executeVkUpgrade(proposalId: number, executor: string): Promise<{ unsignedXdr: string; proposalId: number }> {
   const args = [
     StellarSdk.nativeToScVal(proposalId, { type: "u32" }),
     StellarSdk.nativeToScVal(executor, { type: "address" }),
   ];
-
-  const response = await simulateContractCall("execute_vk_upgrade", args);
-  if (!response?.result || StellarSdk.rpc.Api.isSimulationError(response)) {
-    circuitRegistryOperationsTotal.inc({ operation: "execute_vk_upgrade", result: "failed" });
-    throw new Error("Failed to execute VK upgrade on-chain");
-  }
-  // Rotation is live: every replica must stop serving the old VK immediately.
-  if (proposal) {
-    invalidateCircuitVkCache(
-      proposal.circuitId,
-      proposal.circuitType,
-      undefined,
-      `vk_proposal_${proposalId}_executed`,
-    );
-  }
-  circuitRegistryOperationsTotal.inc({ operation: "execute_vk_upgrade", result: "executed" });
+  const { unsignedXdr } = await prepareContractCallXdr("execute_vk_upgrade", args, executor);
+  return { unsignedXdr, proposalId };
 }
 
-export async function cancelVkUpgrade(proposalId: number, canceller: string): Promise<void> {
+export async function cancelVkUpgrade(proposalId: number, canceller: string): Promise<{ unsignedXdr: string }> {
   const args = [
     StellarSdk.nativeToScVal(proposalId, { type: "u32" }),
     StellarSdk.nativeToScVal(canceller, { type: "address" }),
   ];
-
-  const response = await simulateContractCall("cancel_vk_upgrade", args);
-  if (StellarSdk.rpc.Api.isSimulationError(response)) {
-    throw new Error(response.error);
-  }
+  const { unsignedXdr } = await prepareContractCallXdr("cancel_vk_upgrade", args, canceller);
+  return { unsignedXdr };
 }
 
 export async function getVkProposal(proposalId: number): Promise<{
