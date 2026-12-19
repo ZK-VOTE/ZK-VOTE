@@ -31,6 +31,39 @@ export enum AbusePattern {
 /**
  * Abuse detection thresholds (configurable per deployment)
  */
+/**
+ * Single source of truth for `ConversionResult` fixtures. When the type gains a
+ * required field, add its default here and every test keeps compiling.
+ */
+function makeConversionResult(
+  overrides: Partial<ConversionResult> = {},
+): ConversionResult {
+  return {
+    displayText: '100 XLM ≈ $12.40 USD',
+    originalAmount: 100,
+    originalCurrency: 'XLM',
+    fiatAmount: 12.4,
+    fiatCurrency: 'USD',
+    isLoading: false,
+    hasError: false,
+    isStale: false,
+    forceRefresh: vi.fn().mockResolvedValue(undefined),
+    ...overrides,
+  };
+}
+
+// Mock the hook
+vi.mock('@/hooks/useCurrencyConversion', () => ({
+  useCurrencyConversion: vi.fn(
+    (amount: number | null | undefined, asset = 'XLM'): ConversionResult =>
+      makeConversionResult({
+        displayText: amount ? `${amount} ${asset} ≈ $12.40 USD` : '',
+        originalAmount: amount ?? 0,
+        originalCurrency: asset,
+      }),
+  ),
+}));
+
 export const ABUSE_THRESHOLDS = {
   // Structuring: multiple payments just below threshold within time window
   STRUCTURING_AMOUNT: BigInt(10000 * 1e7), // 10,000 XLM equivalent
