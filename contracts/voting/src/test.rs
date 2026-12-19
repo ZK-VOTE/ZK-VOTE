@@ -182,6 +182,16 @@ mod mock_registry {
 
     #[contractimpl]
     impl MockRegistry {
+        pub fn record_storage_footprint(
+            _env: Env,
+            _dao_id: u64,
+            _category: u32,
+            _entries: u32,
+            _bytes: u64,
+            _writer: Address,
+        ) {
+        }
+
         pub fn set_admin(env: Env, dao_id: u64, admin: Address) {
             env.storage()
                 .persistent()

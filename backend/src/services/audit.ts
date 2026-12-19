@@ -160,9 +160,13 @@ export interface AuditChainVerification {
  * produce. Any past edit, deletion-without-archival, or reordering surfaces
  * here as the first mismatched id.
  */
-export function verifyAuditChain(): AuditChainVerification {
-  const rows = getAllAuditLogsOrdered();
-  let prevHash = "genesis";
+export function verifyAuditChain(
+  rows: AuditLogRow[] = getAllAuditLogsOrdered(),
+): AuditChainVerification {
+  // Rotation removes the oldest rows, so the chain then starts from the hash
+  // of the last archived one. That link is checked against external anchors
+  // (audit-anchor.ts).
+  let prevHash = rows[0] && rows[0].id > 1 ? rows[0].prev_hash : "genesis";
 
   for (const row of rows) {
     if (row.prev_hash !== prevHash) {

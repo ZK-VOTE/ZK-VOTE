@@ -17,6 +17,9 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { config } from "../config.js";
 import { log } from "../services/logger.js";
 import { getAllTierStatus } from "../services/haltStatus.js";
+import { createHaltControl } from "../services/haltControl.js";
+import { recordAuditLog } from "../services/audit.js";
+import { createHaltRouter } from "./halt.js";
 import {
   server,
   rpcPoolManager,
@@ -78,6 +81,7 @@ import {
   getVoteJobById,
   updateVoteJobStatus,
   getVoteQueueDepth,
+  listPendingVoteJobs,
 } from "../services/db.js";
 import {
   calculateProofHash,
@@ -588,9 +592,7 @@ router.get("/relayer/pubkey", (_req: Request, res: Response) => {
  * is halted is exactly the kind of thing voters/UI need to know, not
  * privileged operator data, so this intentionally does not live under
  * /admin (which requires the relayer auth token browser clients must not
- * hold, #647). Activating/ratifying/resuming a halt is a guardian/quorum
- * contract call made directly against the voting contract, not exposed
- * here or anywhere else in this backend.
+ * hold, #647). Activating/ratifying/resuming is in ./halt.ts (#1100).
  */
 router.get("/voting/halt/status", queryLimiter, (async (
   _req: Request,
@@ -604,6 +606,21 @@ router.get("/voting/halt/status", queryLimiter, (async (
     res.status(500).json({ error: "Failed to fetch halt status" });
   }
 }) as AsyncHandler);
+
+// Guardian halt control plane (#1100). Signing happens in the guardian's wallet.
+router.use(
+  createHaltRouter({
+    control: createHaltControl({
+      server,
+      votingContractId: config.votingContractId,
+      networkPassphrase: config.networkPassphrase,
+      callWithTimeout,
+    }),
+    waitForTransaction,
+    audit: recordAuditLog,
+    guards: [bodyLimit("20kb"), queryLimiter],
+  }),
+);
 
 /**
  * POST /vote/commit - Commit to a proof hash before revealing
@@ -1988,5 +2005,28 @@ router.post(
     }
   }) as AsyncHandler,
 );
+
+
+export function recoverQueuedVoteJobs(): number {
+  const pending = listPendingVoteJobs(500);
+  let recovered = 0;
+  for (const row of pending) {
+    if (voteQueue.some((j) => j.id === row.id)) continue;
+    try {
+      const payload = JSON.parse(row.payload) as VoteQueuedPayload;
+      voteQueue.push({ id: row.id, payload, attempts: row.attempts || 0 });
+      recovered++;
+    } catch {
+      updateVoteJobStatus(row.id, "FAILED", { errorMessage: "Invalid queued payload on recovery" });
+    }
+  }
+  if (recovered > 0 && !voteQueueWorkerRunning) {
+    voteQueueWorkerRunning = true;
+    void processVoteQueue();
+  }
+  recordAsyncQueueDepth(voteQueue.length);
+  voteQueueDepthGauge.set(voteQueue.length);
+  return recovered;
+}
 
 export default router;

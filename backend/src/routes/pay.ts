@@ -1,5 +1,5 @@
 // @ts-nocheck
-import { Router } from "express";
+import { Router, type Request } from "express";
 import {
   sendPayment,
   sendBatch,
@@ -21,6 +21,7 @@ import { log } from "../services/logger.js";
 import { config } from "../config.js";
 import { timingSafeEqual } from "node:crypto";
 import { extractAuthToken } from "../middleware/auth.js";
+import { recordAuditLog, hashAuthToken, hashClientIp } from "../services/audit.js";
 import { relayerKeypair } from "../services/stellar.js";
 import { submitSponsoredVote } from "../services/payments.js";
 import {
@@ -84,6 +85,26 @@ router.get("/pay/trustline", queryLimiter, async (req, res) => {
   }
 });
 
+/**
+ * Every op that waives the memo denylist is written to the audit log. The
+ * memo text itself is not stored (it is public on-chain, and a hash of short
+ * PII is guessable); only its byte length and the stated reason are kept.
+ */
+function auditMemoOverrides(req: Request, ops: Array<{ memo?: string; memoPolicyOverride?: { reason: string } }>): void {
+  for (const op of ops) {
+    if (!op.memoPolicyOverride) continue;
+    recordAuditLog({
+      action: "memo_policy_override",
+      endpoint: req.path,
+      authTokenId: hashAuthToken(extractAuthToken(req)),
+      ipHash: hashClientIp(req.ip),
+      requestId: req.get("x-request-id") ?? null,
+      statusCode: 200,
+      params: { memoBytes: Buffer.byteLength(op.memo ?? "", "utf8"), reason: op.memoPolicyOverride.reason },
+    });
+  }
+}
+
 router.post("/pay", masterKeyGuard, csrfOriginGuard, bodyLimit("5kb"), async (req, res) => {
   log("info", "pay_hit", {});
   
@@ -104,8 +125,9 @@ router.post("/pay", masterKeyGuard, csrfOriginGuard, bodyLimit("5kb"), async (re
         .status(400)
         .json({ error: parsed.error.issues[0]?.message ?? "Invalid payment request" });
     }
-    const { asset, destination, amount, memo } = parsed.data;
-    const r = await sendPayment({ asset, destination, amount, memo });
+    const { asset, destination, amount, memo, memoHash } = parsed.data;
+    auditMemoOverrides(req, [parsed.data]);
+    const r = await sendPayment({ asset, destination, amount, memo, memoHash });
     
     // Store idempotency result
     if (idempotencyKey) {
@@ -150,6 +172,7 @@ router.post("/pay/batch", csrfOriginGuard, bodyLimit("256kb"), async (req, res) 
       return res.status(400).json({ error: parsed.error.issues[0]?.message ?? "ops array required" });
     }
     const { ops } = parsed.data;
+    auditMemoOverrides(req, ops);
 
     // Record ops per minute metric
     paymentOpsPerMinute.observe(ops.length);

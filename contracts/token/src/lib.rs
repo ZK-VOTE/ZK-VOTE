@@ -31,6 +31,11 @@ const CLAWBACK_PERIOD_LEDGERS: u32 = 5_184_000;
 // mainnet resource limits rather than guessed.
 const MAX_BATCH_SIZE: u32 = 50;
 
+/// Wire schema version stamped on every event of this contract (#1097).
+/// Raise it whenever an event's fields change. Events without the field are
+/// version 1. See docs/EVENTS.md.
+pub const EVENT_SCHEMA_VERSION: u32 = 2;
+
 #[contracterror]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TokenError {
@@ -105,6 +110,7 @@ pub struct ShieldEvent {
     pub from: Address,
     pub amount: i128,
     pub commitment: BytesN<32>,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -112,6 +118,7 @@ pub struct ShieldEvent {
 pub struct ShieldedTransferEvent {
     pub commitment_count: u32,
     pub public_fee: i128,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -121,6 +128,7 @@ pub struct UnshieldEvent {
     pub to: Address,
     pub amount: i128,
     pub nullifier: BytesN<32>,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -132,6 +140,7 @@ pub struct ApproveEvent {
     pub spender: Address,
     pub amount: i128,
     pub expiration_ledger: u32,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -142,6 +151,7 @@ pub struct TransferEvent {
     #[topic]
     pub to: Address,
     pub amount: i128,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -155,6 +165,7 @@ pub struct MintEvent {
     #[topic]
     pub to: Address,
     pub amount: i128,
+    pub schema_version: u32,
 }
 
 // Issue #101 (phase 1): pure delegation registry. Emitted whenever a holder
@@ -167,6 +178,7 @@ pub struct DelegateChanged {
     pub delegator: Address,
     pub from_delegatee: Option<Address>,
     pub to_delegatee: Option<Address>,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -176,6 +188,7 @@ pub struct BurnEvent {
     pub from: Address,
     pub amount: i128,
     pub new_supply: i128,
+    pub schema_version: u32,
 }
 
 #[contracttype]
@@ -193,6 +206,7 @@ pub struct BurnRecord {
 pub struct ContractUpgraded {
     pub from: u32,
     pub to: u32,
+    pub schema_version: u32,
 }
 
 // ── Clawback types (Issue #102) ────────────────────────────────────────────
@@ -229,6 +243,7 @@ pub struct ClawbackExecuted {
     pub reason: String,
     pub executor: Address,
     pub new_supply: i128,
+    pub schema_version: u32,
 }
 
 #[contract]
@@ -254,6 +269,7 @@ impl Token {
         }
         env.storage().instance().set(&VERSION_KEY, &VERSION);
         ContractUpgraded {
+            schema_version: EVENT_SCHEMA_VERSION,
             from: 0,
             to: VERSION,
         }
@@ -633,6 +649,7 @@ impl Token {
         );
 
         ApproveEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from,
             spender,
             amount,
@@ -663,6 +680,7 @@ impl Token {
         write_allowance(&env, from.clone(), spender.clone(), new, expiration_ledger);
 
         ApproveEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from,
             spender,
             amount: new,
@@ -695,6 +713,7 @@ impl Token {
         write_allowance(&env, from.clone(), spender.clone(), new, expiration_ledger);
 
         ApproveEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from,
             spender,
             amount: new,
@@ -715,7 +734,7 @@ impl Token {
 
         Self::xfer(&env, &from, &to, amount);
 
-        TransferEvent { from, to, amount }.publish(&env);
+        TransferEvent { schema_version: EVENT_SCHEMA_VERSION, from, to, amount }.publish(&env);
     }
 
     pub fn transfer_from(env: Env, spender: Address, from: Address, to: Address, amount: i128) {
@@ -729,7 +748,7 @@ impl Token {
         Self::spend_allowance(&env, &from, &spender, amount);
         Self::xfer(&env, &from, &to, amount);
 
-        TransferEvent { from, to, amount }.publish(&env);
+        TransferEvent { schema_version: EVENT_SCHEMA_VERSION, from, to, amount }.publish(&env);
     }
 
     // ── Token Interface: Burn (Issue #103) ─────────────────────────────────
@@ -747,6 +766,7 @@ impl Token {
         Self::store_burn_record(&env, &from, amount, new_supply);
 
         BurnEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from,
             amount,
             new_supply,
@@ -768,6 +788,7 @@ impl Token {
         Self::store_burn_record(&env, &from, amount, new_supply);
 
         BurnEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from,
             amount,
             new_supply,
@@ -824,7 +845,7 @@ impl Token {
         Self::receive_balance(&env, &to, amount);
         Self::increment_supply(&env, amount);
 
-        MintEvent { admin, to, amount }.publish(&env);
+        MintEvent { schema_version: EVENT_SCHEMA_VERSION, admin, to, amount }.publish(&env);
     }
 
     pub fn version(env: Env) -> u32 {
@@ -1056,6 +1077,7 @@ impl Token {
         );
 
         ClawbackExecuted {
+            schema_version: EVENT_SCHEMA_VERSION,
             target: proposal.target,
             amount: proposal.amount,
             reason: proposal.reason,
@@ -1272,6 +1294,7 @@ impl Token {
         write_allowance(&env, owner.clone(), spender.clone(), amount, 0);
 
         ApproveEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from: owner,
             spender,
             amount,
@@ -1302,6 +1325,7 @@ impl Token {
         Self::xfer(&env, &owner, &to, amount);
 
         TransferEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from: owner,
             to,
             amount,
@@ -1358,6 +1382,7 @@ impl Token {
         Self::bump_persistent(&env, &key);
 
         DelegateChanged {
+            schema_version: EVENT_SCHEMA_VERSION,
             delegator,
             from_delegatee: previous,
             to_delegatee: Some(delegatee),
@@ -1377,6 +1402,7 @@ impl Token {
         env.storage().persistent().remove(&key);
 
         DelegateChanged {
+            schema_version: EVENT_SCHEMA_VERSION,
             delegator,
             from_delegatee: previous,
             to_delegatee: None,
@@ -1439,6 +1465,7 @@ impl Token {
         for (to, amount) in transfers.iter() {
             Self::xfer(&env, &from, &to, amount);
             TransferEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
                 from: from.clone(),
                 to: to.clone(),
                 amount,
@@ -1489,6 +1516,7 @@ impl Token {
             Self::receive_balance(&env, &to, amount);
             Self::increment_supply(&env, amount);
             MintEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
                 admin: admin.clone(),
                 to: to.clone(),
                 amount,
@@ -1536,6 +1564,7 @@ impl Token {
                 expiration_ledger,
             );
             ApproveEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
                 from: from.clone(),
                 spender: spender.clone(),
                 amount,
@@ -1589,6 +1618,7 @@ impl Token {
             .set(&DataKey::ShieldedCommitmentCount, &(count + 1));
 
         ShieldEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from,
             amount,
             commitment: note_commitment,
@@ -1650,6 +1680,7 @@ impl Token {
         }
 
         ShieldedTransferEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             commitment_count: commitments.len(),
             public_fee,
         }
@@ -1706,6 +1737,7 @@ impl Token {
         Self::receive_balance(&env, &to, amount);
 
         UnshieldEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             to,
             amount,
             nullifier,

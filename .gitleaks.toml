@@ -1,0 +1,14 @@
+title = "ZK-VOTE gitleaks baseline"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Documented test/placeholder values only; review new allowlist entries."
+paths = [
+  '''backend/\.env\.example$''',
+  '''frontend/\.env\.example$''',
+]
+regexes = [
+  '''ci-test-token-placeholder-32-chars-min''',
+]
