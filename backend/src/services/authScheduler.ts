@@ -11,6 +11,7 @@
 import { config } from "../config.js";
 import { createLogger } from "./logger.js";
 import { runMaintenanceTasks, migrateLegacyToken } from "./authTokens.js";
+import { executeDsrRequest, retryFailedDsrRequests } from "./dataErasure.js";
 
 const logger = createLogger("auth-scheduler");
 
@@ -40,6 +41,7 @@ function runScheduledMaintenance(): void {
     ensureLegacyTokenMigrated();
 
     const result = runMaintenanceTasks();
+    void retryDsrRequests();
 
     if (
       result.expiredCount > 0 ||
@@ -55,6 +57,26 @@ function runScheduledMaintenance(): void {
     logger.error("auth_maintenance_failed", {
       error: (err as Error).message,
       stack: (err as Error).stack,
+    });
+  }
+}
+
+async function retryDsrRequests(): Promise<void> {
+  try {
+    const { retried } = retryFailedDsrRequests(20);
+    for (const requestId of retried) {
+      try {
+        await executeDsrRequest(requestId);
+      } catch (err) {
+        logger.error("dsr_retry_failed", {
+          requestId,
+          error: (err as Error).message,
+        });
+      }
+    }
+  } catch (err) {
+    logger.error("dsr_retry_sweep_failed", {
+      error: (err as Error).message,
     });
   }
 }
