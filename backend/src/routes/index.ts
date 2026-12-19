@@ -20,7 +20,7 @@ import votingRoutes from "./voting.js";
 import daoRoutes from "./daos.js";
 import ipfsRoutes from "./ipfs.js";
 import commentsRoutes from "./comments.js";
-import claimRoutes from "./claim.js";
+import claimRoutes, { initClaimRoutes } from "./claim.js";
 import indexerRoutes, { initIndexerRoutes } from "./indexer.js";
 import bridgeRoutes from "./bridge.js";
 import circuitRoutes from "./circuits.js";
@@ -63,6 +63,7 @@ export {
   ipfsRoutes,
   commentsRoutes,
   claimRoutes,
+  initClaimRoutes,
   indexerRoutes,
   initIndexerRoutes,
   bridgeRoutes,

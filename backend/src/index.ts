@@ -1,40 +1,34 @@
-// @ts-nocheck
 /**
  * ZKVote Backend - Main Entry Point
  *
  * TypeScript backend relayer for anonymous voting on Stellar/Soroban.
  * Provides vote submission, IPFS integration, event indexing, and DAO caching.
  * Supports backend process clustering for multi-core utilization.
+ *
+ * Boot order is the startup-phase sequence (#358 follow-up):
+ *   config -> infrastructure -> services -> routes -> workers -> ready
+ * Every service dependency is constructed by the composition root
+ * (`composition-root.ts`); this module wires the Express app, mounts the
+ * declarative route registry for the unversioned + v1 + v2 surfaces exactly
+ * once each (#1071), and owns process lifecycle (cluster, workers, shutdown).
  */
 
 import { startArchivalTask, stopArchivalTask } from "./services/archival.js";
 import { startRestoreDrillTask, stopRestoreDrillTask } from "./services/archive-restore-drill.js";
 import cluster from "node:cluster";
-import express, {
-  type Express,
-  type Request,
-  type Response,
-  type NextFunction,
-} from "express";
+import express, { type Express } from "express";
 import cors from "cors";
 import helmet from "helmet";
+import swaggerUi from "swagger-ui-express";
 
-import {
-  config,
-  validateEnv,
-  validateStartupConfig,
-} from "./config.js";
+import { config, validateEnv, validateStartupConfig } from "./config.js";
 // Composition root (#358) — explicit construction/wiring of service deps.
-import {
-  buildAppServices,
-  setMemoryThresholdHandler,
-} from "./composition-root.js";
+import { buildAppServices } from "./composition-root.js";
 // Startup phases and declarative routes (#358 follow-up).
 import { createStartupPhases } from "./startup-phases.js";
 import { mountRoutes } from "./routes/index.js";
 import { recoverQueuedVoteJobs } from "./routes/voting.js";
 import { initializeTelemetry } from "./services/tracing.js";
-import swaggerUi from "swagger-ui-express";
 import { ServiceSupervisor } from "./services/supervisor.js";
 import { closeDb } from "./services/db.js";
 import { buildOpenApiDocument } from "./openapi.js";
@@ -49,11 +43,10 @@ import {
 } from "./services/cluster.js";
 
 import { log, logger } from "./services/logger.js";
-import {
-  getPendingSequenceLockOps,
-  waitForSequenceLockIdle,
-  stopCoverTraffic,
-} from "./services/stellar.js";
+// #1071: sequence-lock draining, cover-traffic teardown and the relayer
+// rotation ticker all run through the injected StellarContext / container
+// from the composition root — this module no longer imports
+// services/stellar.js.
 import {
   startConfirmationWorker,
   stopConfirmationWorker,
@@ -67,20 +60,15 @@ import {
   closeConfirmationHub,
 } from "./services/confirmation-hub.js";
 import {
-  startDaoSync,
   stopDaoSync,
-  startMembershipSync,
   stopMembershipSync,
   triggerDaoMembershipSync,
 } from "./services/sync.js";
-import { startIndexer, stopIndexer } from "./services/indexer.js";
+import { stopIndexer } from "./services/indexer.js";
 import { startNotificationWorker } from "./services/notifications/index.js";
 import { startRelay, stopRelay } from "./services/bridge.js";
-import { startTTLRenewal, stopTTLRenewal } from "./services/ttl.js";
-import {
-  startSbtTransferWatch,
-  stopSbtTransferWatch,
-} from "./services/sbt-guard.js";
+import { stopTTLRenewal } from "./services/ttl.js";
+import { stopSbtTransferWatch } from "./services/sbt-guard.js";
 import {
   startAuthScheduler,
   stopAuthScheduler,
@@ -90,6 +78,10 @@ import {
   startMemoryMonitor,
   stopMemoryMonitor,
 } from "./services/memory-monitor.js";
+import {
+  stopMonitor as stopPinMonitor,
+} from "./services/ipfs-monitor.js";
+import { stopScheduledBackups } from "./services/backup.js";
 
 // Middleware
 import {
@@ -105,9 +97,9 @@ import {
 } from "./middleware/index.js";
 
 import {
+  initClaimRoutes,
   initHealthRoutes,
   initIndexerRoutes,
-  mountRoutes,
 } from "./routes/index.js";
 import { registerShutdownHandler } from "./routes/admin.js";
 
@@ -117,8 +109,6 @@ let stopNotificationWorker: (() => void) | null = null;
 // ============================================
 // STARTUP PHASES
 // ============================================
-// config -> infrastructure -> services -> routes -> workers -> ready
-// A failed phase is terminal: no later phase may be entered.
 
 const startupPhases = createStartupPhases();
 
@@ -146,7 +136,7 @@ function parseCorsOrigins(value: string | string[]): string[] {
 const allowedCorsOrigins = parseCorsOrigins(
   config.corsOrigins as unknown as string | string[],
 );
-const isProduction = process.env.NODE_ENV === "production";
+const isProduction = config.NODE_ENV === "production";
 
 if (allowedCorsOrigins.length === 0) {
   throw new Error("CORS_ORIGIN must specify at least one origin");
@@ -202,9 +192,7 @@ app.use(
       preload: true,
     },
     // helmet.noSniff() (X-Content-Type-Options: nosniff) and
-    // helmet.frameguard() (X-Frame-Options: DENY) are both on by default;
-    // kept implicit here but verified via the header-presence test added
-    // alongside this change.
+    // helmet.frameguard() (X-Frame-Options: DENY) are both on by default.
   }),
 );
 
@@ -219,34 +207,24 @@ app.use((_req, res, next) => {
   next();
 });
 
-// CRITICAL (#661): Cross-origin isolation headers for timing-masking to be effective.
-// Timing masking in proof generation only works when the page is crossOriginIsolated,
-// which requires COOP + COEP headers from the server (dev/preview server has these
-// in vite.config.ts, but production must send them too).
+// CRITICAL (#661): Cross-origin isolation headers for timing-masking to be
+// effective. Timing masking in proof generation only works when the page is
+// crossOriginIsolated, which requires COOP + COEP headers from the server.
 app.use((_req, res, next) => {
   res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
   res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
   next();
 });
 
-// Per-route `Cache-Control: no-store` is applied by mountRoutes() in the
-// declarative route registry (see routes/index.ts).
-
 // Metrics middleware (before other middleware to capture all requests)
 app.use(metricsMiddleware);
 
 // Reserve per-tier capacity (vote, admin/dispute, payment, comment) before
-// global throttling or any route mount (ZV-110). The classifier normalizes
-// /, /api/v1, and /api/v2 so every public mount gets the same scheduling
-// guarantee, and each tier has its own worker pool: a payment burst can
-// fill the NORMAL pool but can never occupy an admin/dispute (HIGH) worker
-// or a vote (CRITICAL) worker, regardless of arrival order.
+// global throttling or any route mount (ZV-110).
 app.use(priorityMiddleware());
 
 // Request-scoped degradation tracking (#204)
 app.use(degradationContext);
-
-const allowAllCors = !isProduction && allowedCorsOrigins.includes("*");
 
 const corsOptions: cors.CorsOptions = {
   origin: (origin, callback) => {
@@ -284,10 +262,6 @@ const corsOptions: cors.CorsOptions = {
 };
 app.use(cors(corsOptions));
 
-// Security: request body size limits are applied per-route (#69) via the
-// `bodyLimit` middleware in each router, sized to that endpoint's actual
-// payload instead of one global cap shared by every endpoint.
-
 // Logging middleware
 app.use(requestLogger);
 
@@ -295,7 +269,6 @@ app.use(requestLogger);
 app.use(graduatedSlowDown);
 
 // Shared, cross-replica bucket for privileged auth/admin key endpoints (#511).
-// Keyed by signed membership token / client id with IP as a weak fallback.
 const authBucketLimiter = sharedRateLimiter("auth");
 app.use((req, res, next) => {
   if (/^\/(api\/v[12]\/)?(auth|admin|factory)(\/|$)/.test(req.path)) {
@@ -305,7 +278,6 @@ app.use((req, res, next) => {
 });
 
 // Audit middleware - must be after body parsing and requestLogger, before routes
-// Audits every mutating route (POST/PUT/PATCH/DELETE) with PII redaction, append-only
 app.use(auditMiddleware);
 
 // CSRF token generation for safe methods (GET, HEAD, OPTIONS)
@@ -314,17 +286,9 @@ app.use(csrfTokenMiddleware);
 // CSRF protection (applied globally for write methods)
 app.use(csrfGuard);
 
-// ============================================
-// CSRF TOKEN ENDPOINT
-// ============================================
-
-// Dedicated endpoint for CSRF token issuance.
-// The SPA calls GET /csrf-token on startup and stores the X-CSRF-Token
-// response header value.  The csrfTokenMiddleware (applied globally above)
-// handles the actual token generation for all GET requests; this route
-// just provides a predictable, documented URL for the frontend to target.
+// Dedicated endpoint for CSRF token issuance. The SPA calls GET /csrf-token on
+// startup and stores the X-CSRF-Token response header value.
 app.get("/csrf-token", (_req, res) => {
-  // Token is already set in the response header by csrfTokenMiddleware.
   res.json({ ok: true });
 });
 
@@ -337,49 +301,48 @@ startupPhases.checkpoint("infrastructure");
 // Build and wire every service's dependencies explicitly. Consumer services
 // get their deps from this container, not from module-level globals.
 
-const services = await startupPhases.run("services", () => buildAppServices());
-
-// The memory-monitor worker triggers the entry point's shutdown through the
-// composition-root hook instead of importing this module (avoids a cycle).
-setMemoryThresholdHandler(() => {
-  void gracefulShutdown("memory_threshold");
-});
+const services = buildAppServices();
+startupPhases.checkpoint("services");
 
 // ============================================
-// ROUTES PHASE — DECLARATIVE REGISTRY
+// ROUTES PHASE — DECLARATIVE REGISTRY (ZV-065)
 // ============================================
+// Route modules that need injected services are initialized here, then the
+// registry mounts every router exactly once per surface: unversioned app,
+// /api/v1 and /api/v2. Duplicate hand-written mount blocks are gone (#1071).
 
-await startupPhases.run("routes", () => {
-  initHealthRoutes(
-    services.stellar.server,
-    services.stellar.relayerKeypair.publicKey(),
-  );
-  initIndexerRoutes(triggerDaoMembershipSync);
+initHealthRoutes(
+  services.stellar.server,
+  services.stellar.relayerKeypair.publicKey(),
+);
+initIndexerRoutes(triggerDaoMembershipSync);
+initClaimRoutes(services.stellar);
 
-  // One registry, three mounts. All variants share the same order and policy.
-  mountRoutes(app, services, services.profile, { variant: "unversioned" });
+mountRoutes(app, services, services.profile, { variant: "unversioned" });
 
-  app.use((_req, res, next) => {
-    res.setHeader("API-Version", "v1");
-    next();
-  });
-
-  const v1Router = express.Router();
-  v1Router.use((_req, res, next) => {
-    res.setHeader("API-Version", "v1");
-    next();
-  });
-  mountRoutes(v1Router, services, services.profile, { variant: "v1" });
-  app.use("/api/v1", v1Router);
-
-  const v2Router = express.Router();
-  v2Router.use((_req, res, next) => {
-    res.setHeader("API-Version", "v2");
-    next();
-  });
-  mountRoutes(v2Router, services, services.profile, { variant: "v2" });
-  app.use("/api/v2", v2Router);
+// Response header advertising the default (unversioned) API version (#139).
+app.use((_req, res, next) => {
+  res.setHeader("API-Version", "v1");
+  next();
 });
+
+// API v1 surface: identical registry, mounted under /api/v1.
+const v1Router = express.Router();
+v1Router.use((_req, res, next) => {
+  res.setHeader("API-Version", "v1");
+  next();
+});
+mountRoutes(v1Router, services, services.profile, { variant: "v1" });
+app.use("/api/v1", v1Router);
+
+// API v2 surface with explicit multi-tenant isolation (#307).
+const v2Router = express.Router();
+v2Router.use((_req, res, next) => {
+  res.setHeader("API-Version", "v2");
+  next();
+});
+mountRoutes(v2Router, services, services.profile, { variant: "v2" });
+app.use("/api/v2", v2Router);
 
 // OpenAPI spec + interactive docs
 // Single spec source: buildOpenApiDocument() drives /openapi.json, the
@@ -406,6 +369,8 @@ app.use(
 // Global error handler (must be last)
 app.use(errorHandler);
 
+startupPhases.checkpoint("routes");
+
 // ============================================
 // BACKGROUND SERVICES MANAGEMENT
 // ============================================
@@ -427,7 +392,7 @@ const supervisor = new ServiceSupervisor();
 async function gracefulShutdown(reason: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
-  stopCoverTraffic();
+  services.stopCoverTraffic();
 
   const DRAIN_TIMEOUT_MS = config.shutdownDrainTimeoutMs;
   log("info", "shutdown_start", {
@@ -476,17 +441,19 @@ async function gracefulShutdown(reason: string): Promise<void> {
 
   // Drain in-flight sequence-locked chain submissions before closing the DB,
   // so a proof is never accepted but left unsubmitted.
-  const pendingSequenceOps = getPendingSequenceLockOps();
+  const pendingSequenceOps = services.stellar.getPendingSequenceLockOps();
   if (pendingSequenceOps > 0) {
     log("info", "shutdown_draining_sequence_lock", {
       pending: pendingSequenceOps,
       pid: process.pid,
     });
   }
-  const drained = await waitForSequenceLockIdle(DRAIN_TIMEOUT_MS);
+  const drained = await services.stellar.waitForSequenceLockIdle(
+    DRAIN_TIMEOUT_MS,
+  );
   log(drained ? "info" : "warn", "shutdown_sequence_lock_drained", {
     drained,
-    remaining: getPendingSequenceLockOps(),
+    remaining: services.stellar.getPendingSequenceLockOps(),
     pid: process.pid,
   });
 
@@ -538,8 +505,6 @@ async function startBackgroundServices(): Promise<void> {
     console.log("  POST /daos/sync           - Trigger DAO sync (admin)");
   }
 
-  startTTLRenewal();
-
   ensureLegacyTokenMigrated();
   startAuthScheduler();
   services.scheduler.start();
@@ -563,8 +528,12 @@ async function startBackgroundServices(): Promise<void> {
   }
 
   // Triggers a graceful restart if usage crosses the critical threshold (#191).
-  // Shutdown is wired via setMemoryThresholdHandler() at startup.
-  startMemoryMonitor();
+  startMemoryMonitor(() => {
+    log("warn", "memory_threshold_exceeded_triggering_shutdown", {
+      pid: process.pid,
+    });
+    void gracefulShutdown("memory_threshold");
+  });
 
   // Dedicated confirmation worker (#172): single poller for all outstanding
   // transaction-confirmation waits, with exponential backoff + jitter.
@@ -582,16 +551,16 @@ async function startBackgroundServices(): Promise<void> {
     startEndpointHealthMonitor(config.endpointHealthIntervalMs);
   }
   // Closes relayer drain windows on time even when no admin call polls (#746).
-  relayerRotation.startTicker();
+  services.relayerRotation.startTicker();
 }
 
 /**
  * Stop every background loop.
  *
- * Awaits the indexer specifically: its scheduler cancels an in-flight poll
- * cycle and closes the database only once that cycle has unwound (#323), so a
- * shutdown that did not await it could close the HTTP server while a poll was
- * still writing.
+ * Awaits the worker registry drain specifically: the indexer scheduler cancels
+ * an in-flight poll cycle and closes the database only once that cycle has
+ * unwound (#323), so a shutdown that did not drain it could close the HTTP
+ * server while a poll was still writing.
  */
 async function stopBackgroundServices(): Promise<void> {
   log("info", "stopping_background_services", {
@@ -603,6 +572,7 @@ async function stopBackgroundServices(): Promise<void> {
   // Stop supervised services first, then drain every worker in reverse order
   // with a bounded timeout (WorkerRegistry handles both).
   void supervisor.stopAll();
+  void services.workers.stopAll();
 
   // Legacy stop calls (kept for services not yet fully migrated to supervisor)
   stopIndexer();
@@ -621,7 +591,7 @@ async function stopBackgroundServices(): Promise<void> {
 
   // Drain any outstanding confirmation waits so callers never hang on exit.
   void stopConfirmationWorker();
-  relayerRotation.stopTicker();
+  services.relayerRotation.stopTicker();
 }
 
 /**

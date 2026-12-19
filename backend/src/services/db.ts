@@ -24,7 +24,7 @@ import {
 import { migrateUp } from "./migrate.js";
 import { ensureDurableSchema } from "./durable-schema.js";
 import { assertBackendConfigured } from "./dbDialect.js";
-import { kysely } from "./kysely.js";
+import { kysely, setSqliteDatabaseProvider } from "./kysely.js";
 import { sql } from "kysely";
 import {
   initWalResilience,
@@ -39,6 +39,7 @@ import {
   type WriteExecutor,
 } from "./repository.js";
 import { mirrorWrite } from "./dualWrite.js";
+import type { DbPort } from "./interfaces.js";
 
 /** Optional Prometheus sink — wired from boot so db.ts stays testable without prom-client. */
 export interface DbMetricsSink {
@@ -89,6 +90,28 @@ function repositoryForWrites() {
 export function setDbMetricsSink(sink: DbMetricsSink | null): void {
   metricsState.sink = sink;
 }
+
+// ── Kysely dependency inversion (#1072) ────────────────────────────────────
+// kysely.ts no longer imports this module (breaking the historical import
+// cycle); instead it consumes the write handle through the provider wired
+// right here, where the connection lifecycle is owned. The closure resolves
+// lazily on first query, after initDb()/getWriteDb() has opened the handle.
+setSqliteDatabaseProvider(() => getDb());
+
+// ── DbPort: the injected database surface (#1072) ─────────────────────────
+// Consumers migrate off the db.ts module singleton and onto this structural
+// port (services/interfaces.ts). The object simply forwards to the functions
+// declared in this module, so wiring the port changes no behaviour.
+export const dbPort: DbPort = {
+  getDb: () => getDb(),
+  getWriteDb: () => getWriteDb(),
+  getReadDb: () => getReadDb(),
+  initDb: (dbPath?: string) => initDb(dbPath),
+  isDbInitialized: () => isDbInitialized(),
+  closeDb: () => closeDb(),
+  getMetadata: (key: string) => getMetadata(key),
+  setMetadata: (key: string, value: unknown) => setMetadata(key, value),
+};
 
 function metricsSink(): DbMetricsSink | null {
   return metricsState.sink;
@@ -855,35 +878,85 @@ function isConnectionError(err: unknown): boolean {
   );
 }
 
-function openWriteConnection(dbFile: string): DatabaseType {
-  const database = new Database(dbFile);
-  database.pragma("journal_mode = WAL");
+/**
+ * Options for constructing one event-database connection (#1072).
+ *
+ * `createEventDb` is the single construction path for better-sqlite3 handles:
+ * every pragma and open mode lives here instead of being duplicated at each
+ * call site. `metrics`/config knobs are injected so construction is testable
+ * without module-level singletons.
+ */
+export interface CreateEventDbOptions {
+  /** File the connection opens. */
+  dbFile: string;
+  /** Open read-only (API query path). */
+  readonly?: boolean;
+  /** Fail when the file does not exist (read path guard). */
+  fileMustExist?: boolean;
+  /** busy_timeout pragma in ms (write path). */
+  busyTimeoutMs?: number;
+  /** Reject writes on this connection (read path hardening). */
+  queryOnly?: boolean;
+  /** Enable SQLite STRICT tables when the build supports them. */
+  strict?: boolean;
+}
+
+/**
+ * Construct and harden one event-database connection. Both the write and the
+ * readonly handles are produced by this factory — nothing else in the module
+ * calls `new Database(...)` directly.
+ */
+export function createEventDb(options: CreateEventDbOptions): DatabaseType {
+  const database: DatabaseType = options.readonly
+    ? new Database(options.dbFile, {
+        readonly: true,
+        fileMustExist: options.fileMustExist ?? true,
+      })
+    : new Database(options.dbFile);
+
+  if (!options.readonly) {
+    database.pragma("journal_mode = WAL");
+  }
   database.pragma("foreign_keys = ON");
-  database.pragma("busy_timeout = 5000");
-  try {
-    database.pragma("strict = ON");
-    log("info", "sqlite_strict_mode_enabled");
-  } catch (err) {
-    log("warn", "sqlite_strict_mode_unavailable", {
-      error: (err as Error).message,
-    });
+  database.pragma(`busy_timeout = ${options.busyTimeoutMs ?? 5000}`);
+  if (options.queryOnly) {
+    try {
+      database.pragma("query_only = ON");
+    } catch {
+      // query_only may be unavailable on older SQLite builds
+    }
+  }
+  if (options.strict) {
+    try {
+      database.pragma("strict = ON");
+      log("info", "sqlite_strict_mode_enabled");
+    } catch (err) {
+      log("warn", "sqlite_strict_mode_unavailable", {
+        error: (err as Error).message,
+      });
+    }
   }
   return database;
 }
 
+/** Open the write connection via the single construction path. */
+function openWriteConnection(dbFile: string): DatabaseType {
+  return createEventDb({
+    dbFile,
+    busyTimeoutMs: config.dbBusyTimeoutMs,
+    strict: true,
+  });
+}
+
+/** Open the readonly connection via the single construction path. */
 function openReadConnection(dbFile: string): DatabaseType {
-  const database = new Database(dbFile, {
+  return createEventDb({
+    dbFile,
     readonly: true,
     fileMustExist: true,
+    busyTimeoutMs: config.dbBusyTimeoutMs,
+    queryOnly: true,
   });
-  database.pragma("foreign_keys = ON");
-  database.pragma("busy_timeout = 5000");
-  try {
-    database.pragma("query_only = ON");
-  } catch {
-    // query_only may be unavailable on older SQLite builds
-  }
-  return database;
 }
 
 /**
@@ -1184,13 +1257,19 @@ export function initDb(dbPath?: string): DatabaseType {
   }
 
   activeDbFile = dbFile;
-  let database = new Database(dbFile);
 
-  // SECURITY: Enable WAL mode and foreign key constraints
-  database.pragma("journal_mode = WAL");
-  database.pragma("foreign_keys = ON");
+  // Single construction path (#1072): the write handle is produced by
+  // createEventDb (WAL + foreign keys + busy timeout + STRICT), not by an
+  // inline `new Database(...)` here.
+  let database: DatabaseType;
+  try {
+    database = openWriteConnection(dbFile);
+  } catch (err) {
+    markWriteFailure(err);
+    throw err;
+  }
 
-  // WAL Resilience: configure and initialize
+  // WAL Resilience: configure and initialize on the freshly opened handle.
   configureWalResilience({
     busyTimeoutMs: config.dbBusyTimeoutMs,
     checkpointIntervalMs: config.dbCheckpointIntervalMs,
@@ -1202,14 +1281,6 @@ export function initDb(dbPath?: string): DatabaseType {
     retryMaxDelayMs: config.dbRetryMaxDelayMs,
   });
   initWalResilience(database, dbFile);
-
-  // SECURITY: Enable strict mode if available (better-sqlite3 v8+)
-  try {
-    database = openWriteConnection(dbFile);
-  } catch (err) {
-    markWriteFailure(err);
-    throw err;
-  }
 
   // Create system tables (daos, metadata, partition_registry)
   database.exec(`
@@ -4091,13 +4162,20 @@ export function getProofCommitment(
  */
 export function getProofCommitmentByCanonicalHash(
   canonicalHash: string,
+  scope?: { daoId: number; proposalId: number; nullifierHash?: string },
 ): ProofCommitmentRecord | null {
-  const database = initDb();
-  const row = database
-    .prepare(
-      "SELECT * FROM proof_commitments WHERE canonical_proof_hash = ? LIMIT 1",
-    )
-    .get(canonicalHash) as Record<string, unknown> | undefined;
+  const database = getReadDb();
+  const row = scope
+    ? database
+        .prepare(
+          "SELECT * FROM proof_commitments WHERE canonical_proof_hash = ? AND dao_id = ? AND proposal_id = ? LIMIT 1",
+        )
+        .get(canonicalHash, scope.daoId, scope.proposalId) as Record<string, unknown> | undefined
+    : (database
+        .prepare(
+          "SELECT * FROM proof_commitments WHERE canonical_proof_hash = ? LIMIT 1",
+        )
+        .get(canonicalHash) as Record<string, unknown> | undefined);
 
   if (!row) return null;
 
