@@ -196,7 +196,12 @@ if [ -f "$ZKEY_FILE" ] && command -v snarkjs &> /dev/null; then
     echo "  public inputs: $VK_NPUB (matches the compiled r1cs)"
 
     if [ -f "$CIRCUITS_DIR/convert_vkey_to_soroban_be.js" ]; then
-        node "$CIRCUITS_DIR/convert_vkey_to_soroban_be.js" "$BUILD_DIR/verification_key.json" > "$BUILD_DIR/verification_key_soroban.json" || true
+        # The converter writes the JSON itself; redirecting stdout here used to
+        # overwrite it with log banners. Fail loudly instead of masking errors.
+        node "$CIRCUITS_DIR/convert_vkey_to_soroban_be.js" \
+            "$BUILD_DIR/verification_key.json" \
+            "$BUILD_DIR/verification_key_soroban.json" \
+            --single-writer
     fi
 elif [ -f "$ZKEY_FILE" ]; then
     echo "WARNING: snarkjs not found; skipping verification key export."
