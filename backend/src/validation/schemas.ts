@@ -590,6 +590,10 @@ export const commitSchema = z.object({
   nullifier: bn254Field,
   commitmentHash: commitmentHash,
   timestamp: z.number().int().positive("timestamp must be a positive integer"),
+  // Optional proof allows the relayer to compute/store a canonical proof hash
+  // at commit time for anti-malleability replay protection (#1080). Backward
+  // compatible: older clients may omit it.
+  proof: z.unknown().optional(),
   // walletAddress intentionally omitted — client-supplied wallets were never
   // verified against the proof and created nullifier→wallet linkage (#644).
 });
