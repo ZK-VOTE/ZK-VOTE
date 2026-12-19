@@ -37,6 +37,18 @@ export const PUBLIC_SIGNALS = {
     "voteChoice",
     "numCandidates"
   ],
+  "vote_v2": [
+    "root",
+    "nullifier",
+    "familyNullifier",
+    "daoId",
+    "proposalId",
+    "voteChoice",
+    "numCandidates",
+    "chainId",
+    "nonce",
+    "relayerAddress"
+  ],
   "quadratic_vote": [
     "root",
     "daoId",
@@ -47,12 +59,12 @@ export const PUBLIC_SIGNALS = {
   ],
   "comment_v2": [
     "root",
-    "commentHash",
-    "authorNullifier",
+    "nullifier",
     "daoId",
     "proposalId",
-    "timestamp",
-    "reputationRoot"
+    "commentNonce",
+    "commitment",
+    "parentCommentId"
   ],
   "delegation_vote": [
     "root",
@@ -85,6 +97,7 @@ export type CommentSignals = typeof PUBLIC_SIGNALS.comment_v2;
 
 export const NUM_PUBLIC_SIGNALS_BY_CIRCUIT = {
   "vote_v1": 6,
+  "vote_v2": 10,
   "quadratic_vote": 6,
   "comment_v2": 7,
   "delegation_vote": 6,

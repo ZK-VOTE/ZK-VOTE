@@ -39,6 +39,21 @@
       "rustConst": "NUM_PUBLIC_SIGNALS",
       "tsConst": "NUM_PUBLIC_SIGNALS"
     },
+    "vote_v2": {
+      "circom": "circuits/vote_v2.circom",
+      "publicSignals": [
+        "root",
+        "nullifier",
+        "familyNullifier",
+        "daoId",
+        "proposalId",
+        "voteChoice",
+        "numCandidates",
+        "chainId",
+        "nonce",
+        "relayerAddress"
+      ]
+    },
     "quadratic_vote": {
       "circom": "circuits/quadratic_vote.circom",
       "publicSignals": [
@@ -54,12 +69,12 @@
       "circom": "circuits/comment_v2.circom",
       "publicSignals": [
         "root",
-        "commentHash",
-        "authorNullifier",
+        "nullifier",
         "daoId",
         "proposalId",
-        "timestamp",
-        "reputationRoot"
+        "commentNonce",
+        "commitment",
+        "parentCommentId"
       ]
     },
     "delegation_vote": {

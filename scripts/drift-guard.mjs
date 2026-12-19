@@ -220,6 +220,41 @@ function checkSignals(ctx, manifest) {
     }
   }
 
+  // v2 circuits are not deployed behind the v1 contract constant, but their
+  // public signal order is part of the protocol manifest and must stay aligned
+  // with the circom sources (and with the known-answer tests that exercise
+  // them). This is the drift that left circuits CI red in #1074.
+  for (const id of ["vote_v2", "comment_v2"]) {
+    const entry = manifest.circuits[id];
+    if (!entry) continue;
+    const source = ctx.read(entry.circom);
+    if (source === null) {
+      findings.push(finding("public_signal_drift", `${entry.circom} is missing.`, entry.circom));
+      continue;
+    }
+    const parsed = circomPublicSignals(source);
+    if (!parsed || parsed.join(",") !== entry.publicSignals.join(",")) {
+      findings.push(
+        finding("public_signal_drift", `${entry.circom} declares [${(parsed ?? []).join(", ")}] but the manifest requires [${entry.publicSignals.join(", ")}].`, entry.circom),
+      );
+    }
+  }
+
+  const domainTag =
+    "19666041591797403834655481403982443037438503980743793537655983658411276515161";
+  for (const testFile of ["circuits/vote_v2.test.js", "circuits/comment_v2.test.js"]) {
+    const source = ctx.read(testFile) ?? "";
+    if (!source.includes(domainTag)) {
+      findings.push(finding("public_signal_drift", `${testFile} does not pin the canonical DOMAIN_TAG.`, testFile));
+    }
+    if (!/hash\(\[DOMAIN_TAG, secret, salt, blindingFactor\]\)/.test(source)) {
+      findings.push(finding("public_signal_drift", `${testFile} must build commitments with Poseidon(DOMAIN_TAG, secret, salt, blindingFactor).`, testFile));
+    }
+    if (/hash\(\[secret, salt\]\)/.test(source)) {
+      findings.push(finding("public_signal_drift", `${testFile} still uses the legacy 2-input Poseidon(secret, salt) commitment.`, testFile));
+    }
+  }
+
   const rust = ctx.read("contracts/voting/src/lib.rs") ?? "";
   // Anchor on the plain constant; variants such as ENCRYPTED_NUM_PUBLIC_SIGNALS
   // must not satisfy the check.
