@@ -1393,6 +1393,23 @@ export const adminAuditLogQuerySchema = z.object({
   verify: z.enum(["true", "false"]).optional(),
 });
 
+
+export const adminDsrCreateSchema = z.object({
+  nonPiiRef: z.string().trim().min(1).max(256),
+  requestId: z.string().trim().min(1).max(128).optional(),
+});
+
+export const adminDsrListQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(500).default(50),
+});
+
+export const adminDsrIdParamSchema = z.object({
+  requestId: z.string().trim().min(1).max(128),
+});
+
+export const adminDsrExecuteSchema = z.object({
+  retryFailedOnly: z.boolean().optional().default(false),
+});
 export const adminSbtTransferAttemptsQuerySchema = z.object({
   daoId: z.coerce
     .number()
