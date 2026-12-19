@@ -245,6 +245,10 @@ jobs:
         run: npx prettier --check "src/**/*.ts"
       - name: Validate environment profiles
         run: npm run validate-profiles
+      - name: Validate OpenAPI JSON artifact (parse + schema structure)
+        run: npm run docs:validate
+      - name: Route/OpenAPI parity (all three mounts)
+        run: npx tsx --test --test-force-exit test/route-openapi-parity.test.ts
       - name: Check OpenAPI spec and API.md are up to date
         run: npm run docs:check
         env:

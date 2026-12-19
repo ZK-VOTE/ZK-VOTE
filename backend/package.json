@@ -51,6 +51,7 @@
     "origins:check": "node scripts/sync-message-origin-policy.mjs --check",
     "docs:generate": "RELAXER_TEST_MODE=true tsx scripts/generate-openapi.ts && npm run docs:types",
     "docs:check": "RELAYER_TEST_MODE=true tsx scripts/generate-openapi.ts --check",
+    "docs:validate": "node scripts/validate-openapi.mjs",
     "docs:types": "openapi-typescript openapi.json -o src/generated/api-types.ts",
     "config:generate": "tsx scripts/generate-env-example.ts",
     "config:check": "tsx scripts/generate-env-example.ts --check 2>&1 || (echo \"\n.env.example is out of sync! Run: npm run config:generate\" && exit 1)",

@@ -183,7 +183,7 @@ router.post("/remediation/action", bodyLimit("100kb"), authGuard, (async (req: R
  */
 router.get("/remediation/log", authGuard, queryLimiter, (req: Request, res: Response) => {
   const { action, target, from, to, limit, offset } = req.query as any;
-  const { rows, total } = listRemediationActions({ action: action as string|undefined, target: target as string|undefined, limit: limit ? Number(limit) : 100, offset: offset ? Number(offset) : 0 });
+  const { rows } = listRemediationActions({ action: action as string|undefined, target: target as string|undefined, limit: limit ? Number(limit) : 100, offset: offset ? Number(offset) : 0 });
   let filtered = rows.map((r:any)=>({ id:r.id,timestamp:r.timestamp,action:r.action,target:r.target,reason:r.reason,actor:r.actor,actorIpHash:r.actor_ip_hash,idempotencyKey:r.idempotency_key,metadata:r.metadata_json?JSON.parse(r.metadata_json):undefined,txHash:r.tx_hash??null,immutable:true }));
 
   if (action) filtered = filtered.filter((r) => r.action === String(action));

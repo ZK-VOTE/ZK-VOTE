@@ -107,32 +107,12 @@ import {
 import {
   initHealthRoutes,
   initIndexerRoutes,
-  bridgeRoutes,
-  circuitRoutes,
-  transactionRoutes,
-  authRoutes,
-  quadraticRoutes,
-  metricsRoutes,
-  remediationRoutes,
-  novaRoutes,
-  adminRoutes,
-  thresholdRoutes,
-  auditRoutes,
-  randomnessRoutes,
-  factoryRoutes,
-  payRoutes,
-  swapRoutes,
-  rampRoutes,
-  onboardingRoutes,
-  notificationRoutes,
-  proverRoutes,
-  eventsRoutes,
+  mountRoutes,
 } from "./routes/index.js";
 import { registerShutdownHandler } from "./routes/admin.js";
 
 /** Set once the notification worker starts; called on shutdown. */
 let stopNotificationWorker: (() => void) | null = null;
-import openApiSpec from "./openapi.js";
 
 // ============================================
 // STARTUP PHASES
@@ -189,37 +169,6 @@ for (const origin of allowedCorsOrigins) {
 const allowAllCors = !isProduction && allowedCorsOrigins.includes("*");
 
 const app: Express = express();
-
-const isProduction = process.env.NODE_ENV === "production";
-
-// Security: CORS configuration
-function parseCorsOrigins(value: string | string[]): string[] {
-  if (Array.isArray(value)) return value;
-  return value
-    .split(",")
-    .map((origin) => origin.trim())
-    .filter(Boolean);
-}
-
-const allowedCorsOrigins = parseCorsOrigins(config.corsOrigins as unknown as string | string[]);
-
-if (allowedCorsOrigins.length === 0) {
-  throw new Error("CORS_ORIGIN must specify at least one origin");
-}
-
-if (isProduction && allowedCorsOrigins.includes("*")) {
-  throw new Error(
-    "CORS_ORIGIN must not be '*' in production; configure exact origins",
-  );
-}
-
-for (const origin of allowedCorsOrigins) {
-  if (origin !== "*" && /[*?]/.test(origin)) {
-    throw new Error(
-      "CORS_ORIGIN origins must be exact URLs, not wildcard patterns",
-    );
-  }
-}
 
 // Security: HTTP headers with CSP
 // This is a pure JSON API (no HTML is served outside /api-docs), so the CSP
@@ -388,114 +337,41 @@ startupPhases.checkpoint("infrastructure");
 // Build and wire every service's dependencies explicitly. Consumer services
 // get their deps from this container, not from module-level globals.
 
-// Initialize routes that need dependencies
-initHealthRoutes(
-  services.stellar.server,
-  services.stellar.relayerKeypair.publicKey(),
-);
-initIndexerRoutes(triggerDaoMembershipSync);
+const services = await startupPhases.run("services", () => buildAppServices());
 
-// Mount route handlers (metrics first, before CSRF/auth middleware)
-app.use(metricsRoutes);
-app.use(healthRoutes);
-app.use(analyticsRoutes);
-app.use(remediationRoutes);
-app.use(adminRoutes);
-app.use(noStore, votingRoutes);
-app.use(daoRoutes);
-app.use(ipfsRoutes);
-app.use(commentsRoutes);
-app.use(claimRoutes);
-app.use(indexerRoutes);
-app.use(bridgeRoutes);
-app.use(circuitRoutes);
-app.use(transactionRoutes);
-app.use(authRoutes);
-app.use(quadraticRoutes);
-app.use("/api/v1/nova", novaRoutes);
-app.use(noStore, adminRoutes);
-app.use(noStore, thresholdRoutes);
-app.use(auditRoutes);
-app.use(noStore, randomnessRoutes);
-app.use(noStore, factoryRoutes);
-app.use(payRoutes);
-app.use(swapRoutes);
-app.use(rampRoutes);
-app.use(onboardingRoutes);
-app.use(noStore, notificationRoutes);
-app.use(proverRoutes);
-app.use(eventsRoutes);
+// The memory-monitor worker triggers the entry point's shutdown through the
+// composition-root hook instead of importing this module (avoids a cycle).
+setMemoryThresholdHandler(() => {
+  void gracefulShutdown("memory_threshold");
+});
 
 // ============================================
 // ROUTES PHASE — DECLARATIVE REGISTRY
 // ============================================
 
-const v1Router = express.Router();
+await startupPhases.run("routes", () => {
+  initHealthRoutes(
+    services.stellar.server,
+    services.stellar.relayerKeypair.publicKey(),
+  );
+  initIndexerRoutes(triggerDaoMembershipSync);
 
-function mountV1(): void {
-  v1Router.use(metricsRoutes);
-  v1Router.use(healthRoutes);
-  v1Router.use(analyticsRoutes);
-  v1Router.use(remediationRoutes);
-  v1Router.use(noStore, votingRoutes);
-  v1Router.use(daoRoutes);
-  v1Router.use(ipfsRoutes);
-  v1Router.use(commentsRoutes);
-  v1Router.use(claimRoutes);
-  v1Router.use(indexerRoutes);
-  v1Router.use(bridgeRoutes);
-  v1Router.use(circuitRoutes);
-  v1Router.use(transactionRoutes);
-  v1Router.use(authRoutes);
-  v1Router.use(quadraticRoutes);
-  v1Router.use(noStore, adminRoutes);
-  v1Router.use(noStore, thresholdRoutes);
-  v1Router.use(auditRoutes);
-  v1Router.use(noStore, randomnessRoutes);
-  v1Router.use(noStore, factoryRoutes);
-  v1Router.use(payRoutes);
-  v1Router.use(swapRoutes);
-  v1Router.use(rampRoutes);
-  v1Router.use(onboardingRoutes);
-  v1Router.use(noStore, notificationRoutes);
-}
-
-  // The registry validates required services before mounting anything.
+  // One registry, three mounts. All variants share the same order and policy.
   mountRoutes(app, services, services.profile, { variant: "unversioned" });
 
-  // Response header advertising the default (unversioned) API version (#139).
   app.use((_req, res, next) => {
     res.setHeader("API-Version", "v1");
     next();
   });
 
-function mountV2(): void {
-  v2Router.use(metricsRoutes);
-  v2Router.use(healthRoutes);
-  v2Router.use(analyticsRoutes);
-  v2Router.use(remediationRoutes);
-  v2Router.use(noStore, votingRoutes);
-  v2Router.use(daoRoutes);
-  v2Router.use(ipfsRoutes);
-  v2Router.use(commentsRoutes);
-  v2Router.use(claimRoutes);
-  v2Router.use(indexerRoutes);
-  v2Router.use(bridgeRoutes);
-  v2Router.use(circuitRoutes);
-  v2Router.use(transactionRoutes);
-  v2Router.use(authRoutes);
-  v2Router.use(quadraticRoutes);
-  v2Router.use(noStore, adminRoutes);
-  v2Router.use(noStore, thresholdRoutes);
-  v2Router.use(auditRoutes);
-  v2Router.use(noStore, randomnessRoutes);
-  v2Router.use(noStore, factoryRoutes);
-  v2Router.use(payRoutes);
-  v2Router.use(swapRoutes);
-  v2Router.use(rampRoutes);
-}
+  const v1Router = express.Router();
+  v1Router.use((_req, res, next) => {
+    res.setHeader("API-Version", "v1");
+    next();
+  });
+  mountRoutes(v1Router, services, services.profile, { variant: "v1" });
+  app.use("/api/v1", v1Router);
 
-  // API v2 Router with explicit multi-tenant isolation (#307)
   const v2Router = express.Router();
   v2Router.use((_req, res, next) => {
     res.setHeader("API-Version", "v2");
@@ -506,8 +382,10 @@ function mountV2(): void {
 });
 
 // OpenAPI spec + interactive docs
+// Single spec source: buildOpenApiDocument() drives /openapi.json, the
+// /api-docs UI and the committed openapi.json artifact (via docs:generate).
 const openApiDocument = buildOpenApiDocument();
-app.get("/openapi.json", (_req, res) => res.json(openApiSpec));
+app.get("/openapi.json", (_req, res) => res.json(openApiDocument));
 app.get("/api-docs/openapi.json", (_req, res) => res.json(openApiDocument));
 app.use(
   "/api-docs",
@@ -685,12 +563,8 @@ async function startBackgroundServices(): Promise<void> {
   }
 
   // Triggers a graceful restart if usage crosses the critical threshold (#191).
-  startMemoryMonitor(() => {
-    log("warn", "memory_threshold_exceeded_triggering_shutdown", {
-      pid: process.pid,
-    });
-    void gracefulShutdown("memory_threshold");
-  });
+  // Shutdown is wired via setMemoryThresholdHandler() at startup.
+  startMemoryMonitor();
 
   // Dedicated confirmation worker (#172): single poller for all outstanding
   // transaction-confirmation waits, with exponential backoff + jitter.

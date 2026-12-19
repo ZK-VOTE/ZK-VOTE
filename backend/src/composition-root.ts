@@ -159,6 +159,17 @@ export interface AppServices {
   scheduler: JobScheduler;
   /** Double-entry ledger. Uses the shared Kysely handle; previously unwired. */
   ledger: LedgerService;
+  /** Resolved startup profile (role flags). */
+  startup: ResolvedStartupProfile;
+  /** Alias for `startup.profile`, convenient for route/worker gating. */
+  profile: StartupProfile;
+  enableRelayer: boolean;
+  enableIndexer: boolean;
+  enableApi: boolean;
+  /** Names of DI services initialized by this root instance. */
+  initializedServices: readonly InitializedServiceName[];
+  /** All background workers, wired but NOT started. */
+  workers: WorkerRegistry;
 }
 
 /**
@@ -394,6 +405,7 @@ export function buildAppServices(): AppServices {
   // The ledger is Kysely-native; routing it through the shared handle makes
   // its writes use the same dialect as every other repository-backed path.
   const ledger = new LedgerService(kysely as unknown as ConstructorParameters<typeof LedgerService>[0]);
+  services.ledger = ledger;
 
-  return { config, logger, stellar, scheduler: defaultJobScheduler, ledger };
+  return services;
 }
