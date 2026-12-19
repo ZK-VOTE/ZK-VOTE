@@ -110,6 +110,24 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit
 
+  circuit-budgets:
+    name: Circuit Budgets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+      - name: Circuit constraint/artifact budget gate (ZV-1088 / #1088)
+        run: node scripts/ci/check-circuit-budgets.mjs --check --report-json circuit-budget-report.json
+      - name: Upload circuit budget report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: circuit-budget-report
+          path: circuit-budget-report.json
+          retention-days: 30
+
   frontend:
     name: Frontend
     runs-on: ubuntu-latest
@@ -213,6 +231,9 @@ jobs:
           COMMENTS_CONTRACT_ID: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
       - name: SDK circuit-compatibility matrix check (ZV-113 / #953)
         run: npx tsx ../scripts/ci/verify-sdk-compatibility-matrix.mjs
+      - name: Release/compatibility manifest validation (#1083)
+        working-directory: .
+        run: node scripts/ci/validate-release-manifests.mjs
       - name: Property-based tests — ZKV1 proof serialization (ZV-047 / #896)
         # Runs fast-check suites with a fixed seed for reproducibility.
         # Each suite exercises ≥1,000 generated cases; failures print the
