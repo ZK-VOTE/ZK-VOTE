@@ -7,6 +7,8 @@
  * Supports backend process clustering for multi-core utilization.
  */
 
+import { startArchivalTask, stopArchivalTask } from "./services/archival.js";
+import { startRestoreDrillTask, stopRestoreDrillTask } from "./services/archive-restore-drill.js";
 import cluster from "node:cluster";
 import express, {
   type Express,
@@ -30,6 +32,7 @@ import {
 // Startup phases and declarative routes (#358 follow-up).
 import { createStartupPhases } from "./startup-phases.js";
 import { mountRoutes } from "./routes/index.js";
+import { recoverQueuedVoteJobs } from "./routes/voting.js";
 import { initializeTelemetry } from "./services/tracing.js";
 import swaggerUi from "swagger-ui-express";
 import { ServiceSupervisor } from "./services/supervisor.js";
@@ -609,6 +612,10 @@ async function gracefulShutdown(reason: string): Promise<void> {
     pid: process.pid,
   });
 
+  // Stop archival before the database closes so no archive write is in flight.
+  await stopRestoreDrillTask();
+  await stopArchivalTask();
+
   // Close the SQLite connection cleanly (checkpoints WAL, avoids corruption
   // on restart).
   try {
@@ -658,6 +665,12 @@ async function startBackgroundServices(): Promise<void> {
   ensureLegacyTokenMigrated();
   startAuthScheduler();
   services.scheduler.start();
+  // Event archival and its restore drill (#1090). Skipped in test mode so
+  // tests never write archive files.
+  if (!config.testMode) {
+    startArchivalTask(config.archivalIntervalMs);
+    startRestoreDrillTask();
+  }
   // Drains the notification outbox (#886); independent of SSE connections.
   stopNotificationWorker = startNotificationWorker();
   // EVM → Soroban vote relay (#887); a no-op unless Bridge.sol is configured.
@@ -682,6 +695,12 @@ async function startBackgroundServices(): Promise<void> {
   // Dedicated confirmation worker (#172): single poller for all outstanding
   // transaction-confirmation waits, with exponential backoff + jitter.
   startConfirmationWorker();
+  try {
+    const recoveredVotes = recoverQueuedVoteJobs();
+    if (recoveredVotes > 0) log('info', 'Recovered queued vote jobs', { recoveredVotes });
+  } catch (err) {
+    log('warn', 'Vote queue recovery skipped', { error: (err as Error).message });
+  }
 
   // Probe Horizon, Soroban RPC and anchor pools on one cadence so routing,
   // finality-lag bounds and /health reflect live endpoint state (#745).

@@ -111,3 +111,25 @@ groups:
           summary: "ZK-VOTE DAO reconciliation has not run in over 1 hour"
           description: "The last successful DAO reconciliation is more than 1 hour old. Stale governance state possible."
           runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/rotation-under-congestion.md"
+
+      - alert: ZKVoteAuditChainBroken
+        expr: zkvote_audit_chain_valid == 0
+        labels:
+          severity: critical
+          service: zkvote-relayer
+        annotations:
+          summary: "ZK-VOTE audit log failed verification"
+          description: "The audit hash chain is broken or no longer matches its external anchor. Treat as tampering until proven otherwise."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/AUDIT_LOG_ANCHORING.md"
+
+      - alert: ZKVoteAuditAnchorStale
+        expr: |
+          time() - zkvote_audit_anchor_last_success_timestamp_seconds > 3 * 3600
+        for: 10m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: "ZK-VOTE audit log has not been confirmed against its anchor"
+          description: "No successful anchor cycle for over 3 hours (or anchoring is not configured)."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/AUDIT_LOG_ANCHORING.md"

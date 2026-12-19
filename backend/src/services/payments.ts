@@ -384,7 +384,20 @@ export interface PaymentOp {
   destination: string; // G... or M...
   asset: PaymentAsset;
   amount: string; // "10.0000000" 7 decimals
-  memo?: string;
+  memo?: string; // public text memo, validated by memo-policy
+  memoHash?: string; // 64 hex chars, published as a 32-byte MEMO_HASH
+}
+
+/**
+ * Builds the transaction memo for a batch or single payment. Memos are
+ * validated at the API boundary; this only converts the validated value.
+ */
+function toStellarMemo(fields: { memo?: string; memoHash?: string }): StellarSdk.Memo | null {
+  if (fields.memoHash !== undefined) {
+    return StellarSdk.Memo.hash(Buffer.from(fields.memoHash, "hex"));
+  }
+  if (fields.memo) return StellarSdk.Memo.text(fields.memo);
+  return null;
 }
 
 export interface BatchResult {
@@ -410,16 +423,16 @@ export async function sendPayment(op: PaymentOp): Promise<{ hash: string }> {
   // key rotation cannot interleave on the relayer's sequence number.
   return withPaymentSequenceLock(async () => {
     const account = await loadAccount(relayerKeypair.publicKey(), "consistent_read");
-    const tx = new StellarSdk.TransactionBuilder(account, {
+    const builder = new StellarSdk.TransactionBuilder(account, {
       fee: "10000",
       networkPassphrase: config.networkPassphrase,
-    })
-      .addOperation(
-        StellarSdk.Operation.payment({ destination: dest, asset, amount }),
-      )
-      .setTimeout(30)
-      .build();
-    if (op.memo) (tx as any).addMemo?.(StellarSdk.Memo.text(op.memo));
+    }).addOperation(
+      StellarSdk.Operation.payment({ destination: dest, asset, amount }),
+    );
+    // A memo must be set before build(): it is part of the signed payload.
+    const memo = toStellarMemo(op);
+    if (memo) builder.addMemo(memo);
+    const tx = builder.setTimeout(30).build();
     await relayerKeyManager.signTransaction(tx);
     try {
       const res: any = await submitToHorizon(tx);
@@ -569,6 +582,9 @@ export async function sendBatch(
         }),
       );
     }
+    // The batch validator guarantees every op carries the same memo.
+    const batchMemo = toStellarMemo(ops[0]);
+    if (batchMemo) builder.addMemo(batchMemo);
     const tx = builder.setTimeout(30).build();
     await relayerKeyManager.signTransaction(tx);
     const res: any = await submitToHorizon(tx);

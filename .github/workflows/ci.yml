@@ -173,6 +173,9 @@ jobs:
         env:
           ZK_VOTE_ALLOW_MISSING_VKEY: "1"
         run: npm run drift:check
+      - name: Contract event schema drift
+        working-directory: .
+        run: node scripts/generate-event-types.mjs --check
       - name: Drift guard self-tests
         working-directory: .
         run: npm run test:drift
@@ -181,6 +184,9 @@ jobs:
         run: npm run test:upgrade-drill
       - name: Lint (includes JSDoc validation)
         run: npm run lint
+      - name: Contract entrypoint security matrix guard (ZV-1101)
+        working-directory: .
+        run: node scripts/check-contract-entrypoint-matrix.mjs
       - name: Format check
         run: npx prettier --check "src/**/*.{ts,tsx}"
       - name: Tests with coverage
