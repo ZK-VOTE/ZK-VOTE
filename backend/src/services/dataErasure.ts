@@ -12,12 +12,7 @@
 
 import crypto from "crypto";
 import { log } from "./logger.js";
-import {
-  deleteAuditLogs,
-  getAuditLogs as dbGetAuditLogs,
-  getAllAuditLogsOrdered,
-} from "./db.js";
-import { archiveOldAuditLogs } from "./audit.js";
+import { getDb } from "./db.js";
 
 // ─── Data inventory ───────────────────────────────────────────────────────────
 
@@ -108,6 +103,21 @@ export interface DeletionRequest {
   requestedBy: string;
 }
 
+export type DsrStatus = "pending" | "processing" | "completed" | "failed";
+
+export interface DsrRequestRecord {
+  requestId: string;
+  nonPiiRef: string;
+  requestedBy: string;
+  status: DsrStatus;
+  requestedAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  attempts: number;
+  lastError: string | null;
+  report: CompletenessReport | null;
+}
+
 export interface CompletenessReport {
   requestId: string;
   nonPiiRef: string;
@@ -120,9 +130,146 @@ export interface CompletenessReport {
 }
 
 function hashReport(results: StoreResult[]): string {
-  const payload = JSON.stringify(results.map((r) => ({ store: r.store, outcome: r.outcome, rowsAffected: r.rowsAffected })));
+  const payload = JSON.stringify(results.map((r) => ({ store: r.store, field: r.field, outcome: r.outcome, rowsAffected: r.rowsAffected, action: r.action })));
   return crypto.createHash("sha256").update(payload).digest("hex").slice(0, 16);
 }
+
+function db(): any {
+  return getDb();
+}
+
+function ensureDsrTables(): void {
+  const database = db();
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS dsr_requests (
+      request_id TEXT PRIMARY KEY,
+      non_pii_ref TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      status TEXT NOT NULL,
+      requested_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_dsr_requests_status ON dsr_requests(status, updated_at);
+    CREATE TABLE IF NOT EXISTS dsr_reports (
+      request_id TEXT PRIMARY KEY,
+      report_json TEXT NOT NULL,
+      verification_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY(request_id) REFERENCES dsr_requests(request_id)
+    );
+  `);
+}
+
+function rowToRecord(row: any): DsrRequestRecord {
+  const reportRow = db().prepare("SELECT report_json FROM dsr_reports WHERE request_id = ?").get(row.request_id) as { report_json: string } | undefined;
+  return {
+    requestId: row.request_id,
+    nonPiiRef: row.non_pii_ref,
+    requestedBy: row.requested_by,
+    status: row.status,
+    requestedAt: row.requested_at,
+    updatedAt: row.updated_at,
+    completedAt: row.completed_at ?? null,
+    attempts: Number(row.attempts ?? 0),
+    lastError: row.last_error ?? null,
+    report: reportRow ? JSON.parse(reportRow.report_json) : null,
+  };
+}
+
+export function createDsrRequest(input: { requestId?: string; nonPiiRef: string; requestedBy: string }): DsrRequestRecord {
+  ensureDsrTables();
+  const requestId = input.requestId || crypto.randomUUID();
+  const now = new Date().toISOString();
+  db().prepare(`
+    INSERT INTO dsr_requests (request_id, non_pii_ref, requested_by, status, requested_at, updated_at, attempts)
+    VALUES (?, ?, ?, 'pending', ?, ?, 0)
+  `).run(requestId, input.nonPiiRef, input.requestedBy, now, now);
+  log("info", "dsr_request_created", { requestId, nonPiiRef: input.nonPiiRef, requestedBy: input.requestedBy });
+  return getDsrRequest(requestId)!;
+}
+
+export function getDsrRequest(requestId: string): DsrRequestRecord | null {
+  ensureDsrTables();
+  const row = db().prepare("SELECT * FROM dsr_requests WHERE request_id = ?").get(requestId);
+  return row ? rowToRecord(row) : null;
+}
+
+export function listDsrRequests(limit = 50): DsrRequestRecord[] {
+  ensureDsrTables();
+  const rows = db().prepare("SELECT * FROM dsr_requests ORDER BY requested_at DESC LIMIT ?").all(limit) as any[];
+  return rows.map(rowToRecord);
+}
+
+function persistReport(report: CompletenessReport): void {
+  ensureDsrTables();
+  db().prepare(`
+    INSERT INTO dsr_reports (request_id, report_json, verification_hash, created_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(request_id) DO UPDATE SET report_json=excluded.report_json, verification_hash=excluded.verification_hash, created_at=excluded.created_at
+  `).run(report.requestId, JSON.stringify(report), report.verificationHash, report.completedAt);
+}
+
+function updateRequestStatus(requestId: string, patch: Partial<{ status: DsrStatus; completedAt: string | null; lastError: string | null; attempts: number }>): void {
+  ensureDsrTables();
+  const current = getDsrRequest(requestId);
+  if (!current) throw new Error("DSR request not found");
+  const next = {
+    status: patch.status ?? current.status,
+    completedAt: patch.completedAt !== undefined ? patch.completedAt : current.completedAt,
+    lastError: patch.lastError !== undefined ? patch.lastError : current.lastError,
+    attempts: patch.attempts ?? current.attempts,
+    updatedAt: new Date().toISOString(),
+  };
+  db().prepare(`
+    UPDATE dsr_requests SET status=?, completed_at=?, last_error=?, attempts=?, updated_at=? WHERE request_id=?
+  `).run(next.status, next.completedAt, next.lastError, next.attempts, next.updatedAt, requestId);
+}
+
+export async function executeDsrRequest(requestId: string): Promise<CompletenessReport> {
+  ensureDsrTables();
+  const record = getDsrRequest(requestId);
+  if (!record) throw new Error("DSR request not found");
+  updateRequestStatus(requestId, { status: "processing", attempts: record.attempts + 1, lastError: null });
+  log("info", "dsr_request_execute_started", { requestId, attempt: record.attempts + 1 });
+  try {
+    const report = await processDeletionRequest({
+      requestId: record.requestId,
+      nonPiiRef: record.nonPiiRef,
+      requestedAt: record.requestedAt,
+      requestedBy: record.requestedBy,
+    }, db());
+    persistReport(report);
+    const failed = report.results.filter((r) => r.outcome === "error");
+    if (failed.length > 0) {
+      updateRequestStatus(requestId, { status: "failed", lastError: `${failed.length} store(s) failed`, completedAt: report.completedAt });
+      log("warn", "dsr_request_completed_with_errors", { requestId, failedStores: failed.map((f) => f.store) });
+    } else {
+      updateRequestStatus(requestId, { status: "completed", completedAt: report.completedAt, lastError: null });
+    }
+    return report;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    updateRequestStatus(requestId, { status: "failed", lastError: message });
+    log("error", "dsr_request_execute_failed", { requestId, error: message });
+    throw err;
+  }
+}
+
+export function getDsrReport(requestId: string): CompletenessReport | null {
+  ensureDsrTables();
+  const row = db().prepare("SELECT report_json FROM dsr_reports WHERE request_id = ?").get(requestId) as { report_json: string } | undefined;
+  return row ? JSON.parse(row.report_json) : null;
+}
+
+export function retryFailedDsrRequests(limit = 20): { retried: string[] } {
+  ensureDsrTables();
+  const rows = db().prepare("SELECT request_id FROM dsr_requests WHERE status = 'failed' AND attempts < 5 ORDER BY updated_at ASC LIMIT ?").all(limit) as Array<{ request_id: string }>;
+  return { retried: rows.map((r) => r.request_id) };
+}
+
 
 /**
  * Process a data erasure request across all mutable stores.

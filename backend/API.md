@@ -2010,6 +2010,50 @@ Configuration (environment variables): `VOTE_NETWORK_FEE_STROOPS` (default
 `VOTE_AUTH_CHAIN_ID` (overrides `NETWORK_PASSPHRASE` as the expected chain tag),
 `SPONSORED_VOTE_FUNCTION` (contract method, default `vote_with_auth`).
 
+### POST /pay
+
+Requires the relayer auth token. Sends one XLM/USDC/EURC payment from the
+relayer account. `destination` may be a `G...` base account or an `M...` muxed
+sub-account (they are not interchangeable). Use at most one of `memo` (UTF-8,
+max 28 bytes) and `memoHash` (32-byte hash reference, 64 hex chars).
+`memoPolicyOverride.reason` is audited when a denylisted memo must be allowed.
+An `Idempotency-Key` header makes retries return the original result.
+
+```json
+{ "destination": "GABCDEF234567...", "asset": "XLM", "amount": "10.0000000" }
+```
+
+```json
+{ "hash": "a1b2c3...64hex" }
+```
+
+Returns `400` for invalid input, `401` for missing auth, `429` when rate
+limited, and `500` on submission failure.
+
+### POST /pay/batch
+
+Requires the relayer auth token. Accepts 1–100 payment operations from
+`POST /pay` in a single `withSequenceLock` transaction. Every op in a batch
+must share the same memo because Stellar permits one memo per transaction.
+Body: `{ "ops": [ … ] }`. Returns `{ "hash": "…", "ops": 3 }`, or `400`,
+`401`, `429`, `500` as above.
+
+### GET /swap/quote
+
+Public, rate limited. Query parameters `from`, `to` (`XLM`, `USDC`, `EURC`)
+and `amount` (decimal string, up to 7 decimals). Quotes a strict-send path
+through Horizon, falling back to Soroswap for non-strict pairs. The response
+includes `destAmount`, `path`, `source`, and an `executable` flag; executable
+Horizon quotes also carry a short-lived `quoteToken` for `POST /swap/submit`.
+Returns `400` for invalid pairs/amounts.
+
+### POST /swap/submit
+
+Requires the relayer auth token. Executes a quoted path payment: `from`, `to`,
+`amount`, optional `destMin`, and optional `destination` (defaults to the
+relayer account). Returns `{ "hash": "a1b2c3...64hex" }`, or `400`, `401`,
+`429`, `500`.
+
 ### GET /pay/metrics
 
 Requires the relayer auth token (same as `GET /metrics`). Returns the
@@ -2202,3 +2246,59 @@ Endpoints using Zod schema validation return structured errors on validation fai
 ```
 
 **Status:** `400 Bad Request`
+
+### GET /metrics
+
+Prometheus text-format metrics scrape. Public by design; contains no voter
+identifiers or proof material.
+
+### GET /analytics/:daoId
+
+Aggregated participation counters for a DAO. Returns `400` for an invalid DAO
+id, `404` when the DAO is unknown, and `500` on storage failure.
+
+### GET /claim/treasury/:daoId
+
+Reports treasury claim eligibility for a DAO. Returns `404` when the DAO is
+unknown.
+
+### GET /auth/config
+
+Master-key-only view of the relayer's auth configuration. Returns `401`
+without the master key.
+
+### POST /qv/tally
+
+Tallies quadratic voting voice credits for a proposal. Rate limited by
+`voteLimiter`; returns `400` for malformed input, `429` when rate limited.
+
+### GET /threshold/status
+
+Reports whether the threshold cryptography service is ready.
+
+### POST /factory/create
+
+Starts asynchronous DAO creation through the factory pipeline and returns a
+`tickets` id for `GET /factory/status/:ticketId`. Rate limited.
+
+### GET /ramp/deposit
+
+Returns the current deposit address/instructions for the fiat on-ramp. Requires
+the relayer auth token.
+
+### POST /onboarding/funnel
+
+Records a single onboarding funnel event. No authentication; rate limited.
+
+### GET /notifications/channels
+
+Lists supported notification channels. No authentication.
+
+### GET /prover/health
+
+Health and queue depth of the distributed prover service. No authentication.
+
+### POST /api/v1/nova/aggregate
+
+Aggregates Nova recursive proofs. Rate limited by `voteLimiter`; returns a
+hex-encoded aggregate proof or `400`/`429`.

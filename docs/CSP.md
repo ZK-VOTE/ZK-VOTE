@@ -31,6 +31,14 @@ Content-Security-Policy:
 
 The backend uses Helmet's CSP middleware with the same directives for API endpoints.
 
+### Production cross-origin isolation
+
+The production nginx server also sends `Cross-Origin-Opener-Policy: same-origin`,
+`Cross-Origin-Embedder-Policy: require-corp`, and
+`Cross-Origin-Resource-Policy: same-origin`. These headers make the frontend
+cross-origin isolated for browser proof generation and SharedArrayBuffer use.
+Resources loaded from another origin must use CORS or an appropriate CORP policy.
+
 ## Directive Explanations
 
 | Directive | Value | Purpose |

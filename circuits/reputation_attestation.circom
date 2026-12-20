@@ -30,9 +30,12 @@ template ReputationAttestation() {
     signal input sourceDaoId;
     signal input targetDaoId;
     signal input attesterKeyHash;
+    signal input expectedAttesterKeyHash;
+    signal input revocationEpoch;
     signal input minScore;
     signal input attestationCommitment;
     signal input reputationNullifier;
+    signal output revocationBinding;
 
     signal input subjectSecret;
     signal input score;
@@ -46,6 +49,9 @@ template ReputationAttestation() {
     attesterHasher.inputs[1] <== attesterPubKey[1];
     attesterKeyHash === attesterHasher.out;
 
+    // Enforce per-election issuer allowlist match
+    attesterKeyHash === expectedAttesterKeyHash;
+
     component commitmentHasher = Poseidon(5);
     commitmentHasher.inputs[0] <== sourceDaoId;
     commitmentHasher.inputs[1] <== attesterKeyHash;
@@ -54,13 +60,18 @@ template ReputationAttestation() {
     commitmentHasher.inputs[4] <== attestationSalt;
     attestationCommitment === commitmentHasher.out;
 
-    // Scoped nullifier without free revocationNonce so a prover cannot grind
-    // unlimited nullifiers for the same (targetDaoId, attestationCommitment).
-    component nullifierHasher = Poseidon(3);
+    component nullifierHasher = Poseidon(5);
     nullifierHasher.inputs[0] <== targetDaoId;
     nullifierHasher.inputs[1] <== attestationCommitment;
     nullifierHasher.inputs[2] <== subjectSecret;
+    nullifierHasher.inputs[3] <== revocationNonce;
+    nullifierHasher.inputs[4] <== revocationEpoch;
     reputationNullifier === nullifierHasher.out;
+
+    component revocationHasher = Poseidon(2);
+    revocationHasher.inputs[0] <== attestationCommitment;
+    revocationHasher.inputs[1] <== revocationEpoch;
+    revocationBinding <== revocationHasher.out;
 
     component threshold = LessThan(64);
     threshold.in[0] <== minScore;
@@ -68,4 +79,4 @@ template ReputationAttestation() {
     threshold.out === 1;
 }
 
-component main {public [sourceDaoId, targetDaoId, attesterKeyHash, minScore, attestationCommitment, reputationNullifier]} = ReputationAttestation();
+component main {public [sourceDaoId, targetDaoId, attesterKeyHash, expectedAttesterKeyHash, revocationEpoch, minScore, attestationCommitment, reputationNullifier]} = ReputationAttestation();

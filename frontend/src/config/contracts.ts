@@ -33,8 +33,12 @@ export const NETWORK_CONFIG = {
 } as const;
 
 // Deployment version - changes on each deployment
-// Used for cache invalidation in frontend
-export const DEPLOY_VERSION = "1775173273";
+// Used for cache invalidation in frontend. Injected at build time; falls back
+// to a build-stamp constant when not provided.
+export const DEPLOY_VERSION =
+  (import.meta.env.VITE_DEPLOY_VERSION as string | undefined) ||
+  (import.meta.env.VITE_APP_VERSION as string | undefined) ||
+  "dev";
 
 // Contract method names for type safety
 export const CONTRACT_METHODS = {

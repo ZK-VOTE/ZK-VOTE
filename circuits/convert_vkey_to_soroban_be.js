@@ -12,26 +12,32 @@
 // The actual conversion lives in conversion-utils.js (shared with the parity
 // test suite) so the tested code path is byte-for-byte the one used here.
 
-const fs = require('fs');
-const { convertVKeyToSoroban } = require('./conversion-utils');
+const fs = require("fs");
+const path = require("path");
+const { convertVKeyToSoroban } = require("./conversion-utils.js");
 
-// Read verification key
-const vkeyFile = process.argv[2] || 'build/verification_key.json';
-const vkey = JSON.parse(fs.readFileSync(vkeyFile, 'utf8'));
+const args = process.argv.slice(2);
+const singleWriter = args.includes("--single-writer");
+const copyDirIndex = args.indexOf("--copy-dir");
+const copyDir =
+    copyDirIndex >= 0 ? args[copyDirIndex + 1] : path.join(__dirname, "..");
+const positional = args.filter(
+    (arg, index) =>
+        !arg.startsWith("--") &&
+        !(copyDirIndex >= 0 && index === copyDirIndex + 1),
+);
 
-console.log('Converting verification key to Soroban format (BIG-ENDIAN per PR #1614)...\n');
+const vkeyFile = positional[0] || "build/verification_key.json";
+const vkey = JSON.parse(fs.readFileSync(vkeyFile, "utf8"));
 
-// Convert alpha (G1): X || Y
-// Convert beta (G2): X.c1 || X.c0 || Y.c1 || Y.c0
-// snarkjs output: [[x.c0, x.c1], [y.c0, y.c1]]
-// Soroban expects: c1 || c0 for each coordinate pair
-// Convert gamma (G2)
-// Convert delta (G2)
-// Convert IC points (G1 array): X || Y for each
+console.log(
+    "Converting verification key to Soroban format (BIG-ENDIAN per PR #1614)...\n",
+);
+
 const sorobanVK = convertVKeyToSoroban(vkey);
 const { alpha, beta, gamma, delta, ic } = sorobanVK;
 
-console.log('=== Verification Key (Hex, BIG-ENDIAN) ===');
+console.log("=== Verification Key (Hex, BIG-ENDIAN) ===");
 console.log(`Alpha (G1, 64 bytes): ${alpha}`);
 console.log(`Beta  (G2, 128 bytes): ${beta}`);
 console.log(`Gamma (G2, 128 bytes): ${gamma}`);
@@ -40,28 +46,46 @@ console.log(`IC (${ic.length} G1 points):`);
 ic.forEach((point, i) => {
     console.log(`  IC[${i}]: ${point}`);
 });
-console.log('');
+console.log("");
 
-// Save to file
-// Optional argv[3] lets the parity CLI tests direct output to a temp dir;
-// when omitted, the historical default paths are used (backwards compatible).
-const outputFile = process.argv[3] || 'build/verification_key_soroban.json';
-fs.writeFileSync(outputFile, JSON.stringify(sorobanVK, null, 2));
+// One payload, written by this script only. Every copy is byte-identical.
+const payload = JSON.stringify(sorobanVK, null, 2) + "\n";
+const outputFile =
+    positional[1] || path.join(__dirname, "build", "verification_key_soroban.json");
 
-console.log(`Saved to ${outputFile}`);
-
-// Also save to frontend (only when running with the default output path)
-if (!process.argv[3]) {
-    const frontendOutputFile = '../frontend/src/lib/verification_key_soroban.json';
-    fs.writeFileSync(frontendOutputFile, JSON.stringify(sorobanVK, null, 2));
-    console.log(`Saved to ${frontendOutputFile}\n`);
-} else {
-    console.log('');
+function writeCopy(target) {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, payload);
+    console.log(`Saved to ${target}`);
 }
 
-console.log('=== Encoding Notes ===');
-console.log('- G1 points: X || Y (big-endian, 64 bytes total)');
-console.log('- G2 points: X.c1 || X.c0 || Y.c1 || Y.c0 (big-endian, 128 bytes total)');
-console.log('- Extension field: c1 (imaginary) before c0 (real) per CAP-74');
-console.log('');
+writeCopy(outputFile);
 
+if (singleWriter) {
+    const copies = [
+        path.join(copyDir, "build", "verification_key_soroban.json"),
+        path.join(
+            copyDir,
+            "frontend",
+            "public",
+            "circuits",
+            "verification_key_soroban.json",
+        ),
+        path.join(
+            copyDir,
+            "frontend",
+            "src",
+            "lib",
+            "verification_key_soroban.json",
+        ),
+    ];
+    for (const target of copies) {
+        if (path.resolve(target) !== path.resolve(outputFile)) writeCopy(target);
+    }
+}
+
+console.log("\n=== Encoding Notes ===");
+console.log("- G1 points: X || Y (big-endian, 64 bytes total)");
+console.log("- G2 points: X.c1 || X.c0 || Y.c1 || Y.c0 (big-endian, 128 bytes total)");
+console.log("- Extension field: c1 (imaginary) before c0 (real) per CAP-74");
+console.log("");

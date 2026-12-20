@@ -89,7 +89,11 @@ describe("startup profiles", () => {
 
   it("retains legacy behaviour for the `all` profile", () => {
     const { services, enabled } = enabledWorkers("all");
-    assert.deepEqual(services.startup, resolveStartupProfile("all"));
+    assert.deepEqual(
+      { profile: services.profile, enableRelayer: services.enableRelayer,
+        enableIndexer: services.enableIndexer, enableApi: services.enableApi },
+      resolveStartupProfile("all"),
+    );
     assert.ok(enabled.includes("indexer"));
     assert.ok(enabled.includes("ttl-renewal"));
     assert.ok(enabled.includes("auth-scheduler"));

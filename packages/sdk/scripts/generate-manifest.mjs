@@ -55,10 +55,22 @@ let circuitCompatibility = {
 }
 try {
   const versionTs = fs.readFileSync(path.join(pkgRoot, 'src/version.ts'), 'utf8')
-  const match = versionTs.match(/CIRCUIT_COMPATIBILITY\s*=\s*({[\s\S]*?}\s*as\s*const|{[\s\S]*?})/m)
-  if (match) {
-    // Basic parser for compatibility mapping
-    const cleaned = match[1].replace(/as\s+const/g, '').replace(/'/g, '"')
+  const start = versionTs.indexOf('CIRCUIT_COMPATIBILITY')
+  const open = versionTs.indexOf('{', start)
+  let depth = 0
+  let end = -1
+  for (let i = open; i < versionTs.length; i++) {
+    if (versionTs[i] === '{') depth++
+    if (versionTs[i] === '}') depth--
+    if (depth === 0 && end === -1 && open !== -1) end = i
+    if (end !== -1) break
+  }
+  if (open !== -1 && end !== -1) {
+    const cleaned = versionTs
+      .slice(open, end + 1)
+      .replace(/as\s+const/g, '')
+      .replace(/'/g, '"')
+      .replace(/,\s*([}\]])/g, '$1')
     circuitCompatibility = JSON.parse(cleaned)
   }
 } catch {

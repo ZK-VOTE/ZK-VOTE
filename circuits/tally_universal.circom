@@ -179,6 +179,8 @@ template TallyWeighted(n, SEMANTICS_VERSION) {
     weightedTally === weightAcc[n];
 }
 
+component main {public [semanticsId, semanticsVersion, nullifierRoot, numActive, yesCount, noCount]} = TallyYesNo(16, 1);
+
 // Still needed before any of these are production artifacts (mirrors the
 // honesty convention in docs/spikes/698-701-protocol-boundary-findings.md):
 //   - Actual compilation against the pinned circom 2.1.8 toolchain and a
