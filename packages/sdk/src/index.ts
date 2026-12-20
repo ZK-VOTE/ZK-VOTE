@@ -3,6 +3,7 @@
  * Zero-knowledge proof generation and verification for anonymous voting
  */
 
+export * from './ballot-package'
 export * from './prove'
 export * from './verify'
 export * from './derive'
