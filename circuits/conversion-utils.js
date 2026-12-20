@@ -98,6 +98,24 @@ function reverseHexBytes(hex) {
     return bytes.reverse().join('');
 }
 
+/**
+ * Decode a hex string to a byte array. Shared by the legacy byte-array
+ * wrappers so no call site reimplements endianness or limb ordering.
+ *
+ * @param {string} hex - Even-length hex string
+ * @returns {number[]} Bytes in the same order as the hex string
+ */
+function hexToBytes(hex) {
+    if (typeof hex !== 'string' || hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
+        throw new Error(`hexToBytes: expected an even-length hex string, got ${JSON.stringify(hex)}`);
+    }
+    const bytes = [];
+    for (let i = 0; i < hex.length; i += 2) {
+        bytes.push(parseInt(hex.slice(i, i + 2), 16));
+    }
+    return bytes;
+}
+
 // ---------------------------------------------------------------------------
 // Reverse conversions (Soroban big-endian -> snarkjs decimal) so round-trip
 // parity tests can decode a Soroban byte string back to the exact snarkjs
@@ -205,6 +223,7 @@ module.exports = {
     convertProofToSoroban,
     convertVKeyToSoroban,
     reverseHexBytes,
+    hexToBytes,
     beHexToBigInt,
     sorobanG1ToSnarkjs,
     sorobanG2ToSnarkjs,

@@ -11,7 +11,7 @@ import {
   type Response,
   type NextFunction,
 } from "express";
-import { randomUUID } from "node:crypto";
+import crypto, { randomUUID } from "node:crypto";
 import * as StellarSdk from "@stellar/stellar-sdk";
 
 import { config } from "../config.js";
@@ -42,6 +42,7 @@ import {
   validateSponsoredFeeRequest,
   canonicalizeProof,
 } from "../services/stellar.js";
+
 import {
   EndpointDisagreementError,
   StaleReadError,
@@ -70,6 +71,7 @@ import {
   updateTransactionLogStatus,
   recordProofCommitment,
   getProofCommitment,
+  getProofCommitmentByCanonicalHash,
   updateProofCommitmentStatus,
   getVoteSubmission,
   insertVoteSubmission,
@@ -108,6 +110,14 @@ import voteSessionRoutes from "./voteSession.js";
 import type { Groth16Proof } from "../types/index.js";
 
 const router = Router();
+
+/** Privacy-preserving rejection — never disclose which check failed. */
+function voteRejected(res: Response, status = 400) {
+  return res.status(status).json({
+    error: "VOTE_REJECTED",
+    code: "VOTE_REJECTED",
+  });
+}
 
 // Wallet-session binding for /vote (#750)
 router.use(voteSessionRoutes);
@@ -668,6 +678,25 @@ router.post(
         .json({ error: "Proof commitment already revealed" });
     }
 
+    // Compute canonical proof hash for anti-malleability dedup (#1080).
+    // A negated-but-equivalent Groth16 proof (A,B,C) -> (-A,-B,C) must map to
+    // the same commitment key so it cannot bypass replay detection.
+    let canonicalProofHash: string | null = null;
+    if (proof) {
+      try {
+        canonicalProofHash = crypto
+          .createHash("sha256")
+          .update(canonicalProofFingerprint(proof as Groth16Proof))
+          .digest("hex");
+      } catch {
+        return voteRejected(res);
+      }
+      const existingCanonical = getProofCommitmentByCanonicalHash(canonicalProofHash, { daoId, proposalId });
+      if (existingCanonical && existingCanonical.status === "REVEALED") {
+        return voteRejected(res);
+      }
+    }
+
     // Do not store client-supplied wallet addresses or plaintext nullifiers (#644)
     recordProofCommitment(
       commitmentHash,
@@ -675,6 +704,8 @@ router.post(
       daoId,
       proposalId,
       timestamp,
+      null,
+      canonicalProofHash,
     );
 
     log("info", "proof_committed", {
@@ -793,6 +824,27 @@ router.post(
         }
       }
 
+      // Canonical proof hash (anti-malleability / replay defense, #1080).
+      // Groth16 proofs are malleable: (A,B,C) and (-A,-B,C) both verify. We
+      // fingerprint the canonical (lower-half-y A, negated B when needed) form
+      // so the negated variant cannot bypass dedup or commitment checks.
+      let canonicalProofHash: string | undefined;
+      try {
+        canonicalProofHash = crypto
+          .createHash("sha256")
+          .update(canonicalProofFingerprint(proof as Groth16Proof))
+          .digest("hex");
+      } catch {
+        return voteRejected(res);
+      }
+
+      // Reject a proof whose canonical hash was already used (cross-replay of a
+      // negated-but-equivalent proof for the same DAO/proposal/nullifier).
+      const existingCanonical = getProofCommitmentByCanonicalHash(canonicalProofHash, { daoId, proposalId });
+      if (existingCanonical && existingCanonical.status === "REVEALED") {
+        return voteRejected(res);
+      }
+
       // Proof commitment validation
       let commitmentHash: string | undefined;
       if (proof && nullifier && timestamp) {
@@ -803,6 +855,26 @@ router.post(
             return res
               .status(400)
               .json({ error: "Proof commitment already revealed" });
+          }
+          // Bind commitment to the canonical proof hash on reveal.
+          // A reveal carrying a different (malleated) proof than committed is rejected.
+          if (
+            commitmentRecord.canonicalProofHash &&
+            commitmentRecord.canonicalProofHash !== canonicalProofHash
+          ) {
+            return voteRejected(res);
+          }
+          if (!commitmentRecord.canonicalProofHash) {
+            // Backfill legacy commitment rows that predate canonical hash storage.
+            recordProofCommitment(
+              commitmentHash,
+              nullifier,
+              daoId,
+              proposalId,
+              timestamp,
+              null,
+              canonicalProofHash,
+            );
           }
           updateProofCommitmentStatus(commitmentHash, "REVEALED");
         }

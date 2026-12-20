@@ -13,6 +13,7 @@ import {
 
 export interface WebhookSubscription {
   id: string;
+  tenantId: string;
   url: string;
   secret: string;
   eventTypes: Set<EventType>;
@@ -269,6 +270,7 @@ export class PersistentWebhookService {
   // Register subscription in persistent SQLite storage
   public async registerWebhook(
     url: string,
+    tenantId: string,
     eventTypes?: EventType[],
     daoIds?: string[],
     secret?: string,
@@ -284,6 +286,7 @@ export class PersistentWebhookService {
 
     const sub: WebhookSubscription = {
       id,
+      tenantId,
       url,
       secret: generatedSecret,
       eventTypes: new Set(eventTypes || []),
@@ -298,39 +301,74 @@ export class PersistentWebhookService {
       try {
         const db = getWriteDb();
         db.prepare(
-          `INSERT INTO webhook_subscriptions (id, url, secret, event_types, dao_ids, active, rate_limit_per_minute, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-        ).run(id, url, generatedSecret, eventTypesStr, daoIdsStr, rateLimitPerMinute, now, now);
+          `INSERT INTO webhook_subscriptions (id, tenant_id, url, secret, event_types, dao_ids, active, rate_limit_per_minute, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+        ).run(id, tenantId, url, generatedSecret, eventTypesStr, daoIdsStr, rateLimitPerMinute, now, now);
       } catch (err: any) {
         log("error", "webhook_register_db_error", { error: err.message });
       }
     }
 
-    log("info", "webhook_registered", { id, url });
+    log("info", "webhook_registered", { id, url, tenantId });
     return sub;
   }
 
-  public removeWebhook(id: string): boolean {
+  public removeWebhook(id: string, tenantId: string): boolean {
     if (isDbInitialized()) {
       try {
         const db = getWriteDb();
-        db.prepare("DELETE FROM webhook_subscriptions WHERE id = ?").run(id);
+        // Only delete if the row belongs to the requesting tenant.
+        const result = db
+          .prepare("DELETE FROM webhook_subscriptions WHERE id = ? AND tenant_id = ?")
+          .run(id, tenantId);
+        if (result.changes === 0) {
+          // Row does not exist or belongs to a different tenant — treat as not found.
+          return false;
+        }
       } catch (err: any) {
         log("error", "webhook_delete_db_error", { error: err.message });
         return false;
       }
     }
-    log("info", "webhook_removed", { id });
+    log("info", "webhook_removed", { id, tenantId });
     return true;
   }
 
-  public listSubscriptions(): WebhookSubscription[] {
+  public listSubscriptions(tenantId: string): WebhookSubscription[] {
+    if (!isDbInitialized()) return [];
+    try {
+      const db = getReadDb();
+      const rows = db
+        .prepare("SELECT * FROM webhook_subscriptions WHERE active = 1 AND tenant_id = ?")
+        .all(tenantId) as any[];
+      return rows.map((r) => ({
+        id: r.id,
+        tenantId: r.tenant_id,
+        url: r.url,
+        secret: r.secret,
+        eventTypes: new Set(r.event_types ? r.event_types.split(",").filter(Boolean) : []),
+        daoIds: new Set(r.dao_ids ? r.dao_ids.split(",").filter(Boolean) : []),
+        active: Boolean(r.active),
+        rateLimitPerMinute: r.rate_limit_per_minute || 60,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      }));
+    } catch (err: any) {
+      log("error", "webhook_list_db_error", { error: err.message });
+      return [];
+    }
+  }
+
+  // Internal method used by the outbox delivery worker — reads all active
+  // subscriptions across tenants (needed for event fan-out).
+  public listAllSubscriptions(): WebhookSubscription[] {
     if (!isDbInitialized()) return [];
     try {
       const db = getReadDb();
       const rows = db.prepare("SELECT * FROM webhook_subscriptions WHERE active = 1").all() as any[];
       return rows.map((r) => ({
         id: r.id,
+        tenantId: r.tenant_id ?? "",
         url: r.url,
         secret: r.secret,
         eventTypes: new Set(r.event_types ? r.event_types.split(",").filter(Boolean) : []),
@@ -397,7 +435,7 @@ export class PersistentWebhookService {
         return;
       }
 
-      const subscriptions = this.listSubscriptions();
+      const subscriptions = this.listAllSubscriptions();
 
       for (const item of items) {
         let matchingSubscriptions = subscriptions.filter((sub) => {
@@ -543,13 +581,22 @@ export class PersistentWebhookService {
     } catch {}
   }
 
-  // DLQ Replay: re-queues dead letters
-  public replayDeadLetters(options: { daoId?: string; eventType?: string; limit?: number } = {}): number {
+  // DLQ Replay: re-queues dead letters scoped to the requesting tenant.
+  public replayDeadLetters(options: { tenantId: string; daoId?: string; eventType?: string; limit?: number }): number {
     if (!isDbInitialized()) return 0;
     try {
       const db = getWriteDb();
-      let query = "UPDATE webhook_outbox SET status = 'pending', retry_count = 0, next_attempt_at = 0 WHERE status = 'dead_letter'";
-      const params: any[] = [];
+      // Scope replay to the tenant's own subscriptions via a subquery join.
+      let query = `UPDATE webhook_outbox SET status = 'pending', retry_count = 0, next_attempt_at = 0
+                   WHERE status = 'dead_letter'
+                   AND id IN (
+                     SELECT wo.id FROM webhook_outbox wo
+                     INNER JOIN webhook_subscriptions ws
+                       ON (ws.dao_ids = '' OR wo.dao_id IS NULL OR instr(',' || ws.dao_ids || ',', ',' || wo.dao_id || ',') > 0)
+                       AND (ws.event_types = '' OR instr(',' || ws.event_types || ',', ',' || wo.event_type || ',') > 0)
+                     WHERE ws.tenant_id = ? AND wo.status = 'dead_letter'
+                   )`;
+      const params: any[] = [options.tenantId];
 
       if (options.daoId) {
         query += " AND dao_id = ?";

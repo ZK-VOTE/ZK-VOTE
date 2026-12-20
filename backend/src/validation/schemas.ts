@@ -590,6 +590,10 @@ export const commitSchema = z.object({
   nullifier: bn254Field,
   commitmentHash: commitmentHash,
   timestamp: z.number().int().positive("timestamp must be a positive integer"),
+  // Optional proof allows the relayer to compute/store a canonical proof hash
+  // at commit time for anti-malleability replay protection (#1080). Backward
+  // compatible: older clients may omit it.
+  proof: z.unknown().optional(),
   // walletAddress intentionally omitted — client-supplied wallets were never
   // verified against the proof and created nullifier→wallet linkage (#644).
 });
@@ -1389,6 +1393,23 @@ export const adminAuditLogQuerySchema = z.object({
   verify: z.enum(["true", "false"]).optional(),
 });
 
+
+export const adminDsrCreateSchema = z.object({
+  nonPiiRef: z.string().trim().min(1).max(256),
+  requestId: z.string().trim().min(1).max(128).optional(),
+});
+
+export const adminDsrListQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(500).default(50),
+});
+
+export const adminDsrIdParamSchema = z.object({
+  requestId: z.string().trim().min(1).max(128),
+});
+
+export const adminDsrExecuteSchema = z.object({
+  retryFailedOnly: z.boolean().optional().default(false),
+});
 export const adminSbtTransferAttemptsQuerySchema = z.object({
   daoId: z.coerce
     .number()
