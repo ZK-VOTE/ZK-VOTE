@@ -631,6 +631,15 @@ export const swapContractRejectedTotal = new Counter({
   registers: [register],
 });
 
+// #517: front-running detection — incremented when a fresh quote at submit time
+// falls below the signed quote's destMin, forcing a quote-refresh rejection.
+export const swapFrontRunDetectedTotal = new Counter({
+  name: "zkvote_swap_front_run_detected_total",
+  help: "Swap submits rejected because the live Horizon quote fell below the signed destMin (potential front-run detected)",
+  labelNames: ["pair"] as const,
+  registers: [register],
+});
+
 export const trustlinePreflightFailureTotal = new Counter({
   name: "zkvote_trustline_preflight_failure_total",
   help: "Payment or swap operations rejected before submission because a required Stellar trustline was missing or unauthorized",
