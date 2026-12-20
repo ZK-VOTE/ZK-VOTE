@@ -55,10 +55,8 @@ mod sybil;
 // VDF-gated vote commit–reveal (issue #302)
 mod commit_reveal;
 
-// Anonymous vote delegation / liquid democracy (issue #304) is declared in the
-// tracker but has no implementation in this tree: `delegation.rs` has never
-// existed on any branch and nothing references `delegation::`. The module
-// declaration is left out until the implementation lands, so the crate builds.
+// Anonymous vote delegation / liquid democracy (issue #304 / #854 / ZV-002).
+mod delegation;
 
 const TREE_CONTRACT: Symbol = symbol_short!("tree");
 const REGISTRY: Symbol = symbol_short!("registry");
@@ -410,6 +408,24 @@ pub enum VotingError {
     UpgradeManifestMismatch = 129,
     /// Vote submission is paused by an in-progress protocol migration.
     MigrationInProgress = 130,
+
+    // ── Anonymous delegation errors (issue #854 / ZV-002) ───────────────────
+    /// A delegation commitment is already registered for this (dao_id, proposal_id, commitment).
+    DelegationAlreadyRegistered = 131,
+    /// No delegation VK has been pinned for this DAO.
+    DelegationVkNotSet = 132,
+    /// The delegation circuit proof did not verify.
+    DelegationProofInvalid = 133,
+    /// No delegation record found for this commitment.
+    DelegationNotFound = 134,
+    /// The delegation commitment has already been revoked.
+    DelegationAlreadyRevoked = 135,
+    /// The delegation commitment has already been used to cast a vote.
+    DelegationAlreadyUsed = 136,
+    /// The delegation commitment was revoked before this vote was cast.
+    DelegationRevoked = 137,
+    /// The delegation nullifier was already spent (replay protection).
+    DelegationNullifierAlreadyUsed = 138,
 }
 
 impl VotingError {
@@ -834,6 +850,17 @@ pub enum DataKey {
     UpgradeVerified(u32),
     /// Whether vote submission is paused for a migration window.
     MigrationWindow,
+
+    // ── Anonymous delegation (issue #854 / ZV-002) ──────────────────────────
+    // Appended last so all pre-existing storage discriminants are untouched.
+    /// Registered delegation commitment.
+    /// Key: `(dao_id, proposal_id, commitment)` → `DelegationRecord`.
+    DelegationRecord(u64, u64, U256),
+    /// Spent delegation nullifier (replay guard).
+    /// Key: `(dao_id, proposal_id, nullifier)` → `bool`.
+    DelegationNullifier(u64, u64, U256),
+    /// DAO-level delegation verification key (Groth16/Plonk).
+    DelegationVk(u64),
 }
 
 /// A single quadratic-voting ballot as stored on-chain.
@@ -7116,6 +7143,96 @@ impl Voting {
     /// The finalized candidate seed (32 bytes)
     pub fn finalize_with_vdf(env: Env, dao_id: u64, proposal_id: u64) -> BytesN<32> {
         crate::encrypted_tally::finalize_with_vdf(env, dao_id, proposal_id)
+    }
+
+    // ── Anonymous delegation (issue #854 / ZV-002) ───────────────────────────
+
+    /// Register a delegation commitment for `(dao_id, proposal_id)`.
+    ///
+    /// The `delegation_commitment` is an opaque Poseidon commitment binding the
+    /// delegator's identity to the delegation secret; it is stored without
+    /// revealing the delegator's address. `delegate_tag` is
+    /// `Poseidon(tag_domain, delegate_secret, dao_id)`.
+    ///
+    /// # Errors
+    /// [`VotingError::DelegationAlreadyRegistered`] if the commitment already
+    /// exists for this election scope.
+    pub fn register_delegation(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        delegation_commitment: U256,
+        delegate_tag: U256,
+    ) -> Result<(), VotingError> {
+        delegation::register_delegation(
+            &env,
+            dao_id,
+            proposal_id,
+            delegation_commitment,
+            delegate_tag,
+        )
+    }
+
+    /// Revoke a registered delegation commitment.
+    ///
+    /// Once revoked, the commitment can never be used to cast a vote.
+    /// `reclaim_nullifier` is emitted in the event for indexers.
+    ///
+    /// # Errors
+    /// [`VotingError::DelegationNotFound`], [`VotingError::DelegationAlreadyRevoked`],
+    /// [`VotingError::DelegationAlreadyUsed`].
+    pub fn revoke_delegation(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        delegation_commitment: U256,
+        reclaim_nullifier: U256,
+    ) -> Result<(), VotingError> {
+        delegation::revoke_delegation(
+            &env,
+            dao_id,
+            proposal_id,
+            delegation_commitment,
+            reclaim_nullifier,
+        )
+    }
+
+    /// Cast a vote as a delegate against a registered, unrevoked commitment.
+    ///
+    /// `delegation_nullifier` must be unique to `(dao_id, proposal_id)` and is
+    /// derived from the delegation secret so it cannot be linked back to the
+    /// delegator's on-chain commitment.
+    ///
+    /// # Errors
+    /// [`VotingError::DelegationNotFound`], [`VotingError::DelegationRevoked`],
+    /// [`VotingError::DelegationAlreadyUsed`],
+    /// [`VotingError::DelegationNullifierAlreadyUsed`].
+    pub fn vote_as_delegate(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        delegation_commitment: U256,
+        delegation_nullifier: U256,
+        choice: bool,
+    ) -> Result<(), VotingError> {
+        delegation::vote_as_delegate(
+            &env,
+            dao_id,
+            proposal_id,
+            delegation_commitment,
+            delegation_nullifier,
+            choice,
+        )
+    }
+
+    /// Read the stored [`DelegationRecord`] for a commitment, if it exists.
+    pub fn get_delegation_record(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        delegation_commitment: U256,
+    ) -> Option<DelegationRecord> {
+        delegation::get_delegation_record(&env, dao_id, proposal_id, delegation_commitment)
     }
 
 }
