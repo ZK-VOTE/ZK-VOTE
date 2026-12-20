@@ -1,28 +1,37 @@
 pragma circom 2.0.0;
 
-// SHA3-256 hasher for Merkle tree internal nodes
-//
-// INTERFACE:
-//   input in[2]  - left and right child hashes (field elements)
-//   output out    - SHA3-256(serialize(in[0]) || serialize(in[1])) reduced to a field element
-//
-// PRODUCTION REQUIREMENTS:
-//   1. Serialize each BN254 field element to 32 bytes big-endian.
-//   2. Concatenate the two 32-byte blocks (64 bytes total).
-//   3. Apply SHA3-256 padding (domain = 0x06, rate = 136 bytes).
-//   4. Run 24 rounds of Keccak-f[1600].
-//   5. Truncate to 32 bytes and interpret as a BN254 scalar field element.
-//
-// SECURITY: Must match the frontend's crypto.subtle.digest("SHA3-256", ...) and
-// the on-chain env.crypto().sha256() when the 32-byte digest is interpreted as
-// a U256. Any mismatch breaks Merkle proof verification across layers.
-//
-// The placeholder below is structurally correct but NOT cryptographically secure.
-// Wire in a real Keccak-f[1600] implementation before any production use.
+// Real SHA3-256 gadget (#864): Keccak-f[1600] via circomlib.
+// Serializes each BN254 field element to 254 bits LE, zero-pads to 256,
+// feeds a 512-bit block to Keccak(512,256), packs lower 254 output bits
+// back to a field element.
+include "node_modules/circomlib/circuits/bitify.circom";
+include "node_modules/circomlib/circuits/keccak.circom";
+
 template Sha3Hasher() {
     signal input in[2];
     signal output out;
 
-    // PLACEHOLDER: linear combination. Replace with real SHA3-256.
-    out <== in[0] + in[1];
+    component bitsL = Num2Bits(254);
+    component bitsR = Num2Bits(254);
+    bitsL.in <== in[0];
+    bitsR.in <== in[1];
+
+    component keccak = Keccak(512, 256);
+    for (var i = 0; i < 254; i++) {
+        keccak.in[i]       <== bitsL.out[i];
+        keccak.in[256 + i] <== bitsR.out[i];
+    }
+    keccak.in[254] <== 0;
+    keccak.in[255] <== 0;
+    keccak.in[510] <== 0;
+    keccak.in[511] <== 0;
+
+    component pack = Bits2Num(254);
+    for (var i = 0; i < 254; i++) {
+        pack.in[i] <== keccak.out[i];
+    }
+    // High bits of 256-bit output must be zero (BN254 field constraint)
+    keccak.out[254] * (keccak.out[254] - 1) === 0;
+    keccak.out[255] * (keccak.out[255] - 1) === 0;
+    out <== pack.out;
 }

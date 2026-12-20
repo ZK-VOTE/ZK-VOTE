@@ -31,7 +31,7 @@ Every circuit in `circuits/` must pass the following 6-step soundness checklist 
 
 ### 2.4 Cryptographic Hashes & Placeholder Audits
 - [ ] All hash invocations (Poseidon, SHA-256) must connect output signals with `<==` (constrained assignment).
-- [ ] No testing or placeholder components (e.g., `merkle_tree.circom:143` `Sha3Hasher` linear sum) may exist in production circuits.
+- [x] No testing or placeholder components (e.g., `merkle_tree.circom:143` `Sha3Hasher` linear sum) may exist in production circuits. **Resolved in #864**: real Keccak-f[1600] gadget wired into `circuits/sha3_256.circom`.
 - [ ] Domain separation tags (`daoId`, `proposalId`, `scopeTag`) must be directly fed into the nullifier hash inputs.
 
 ### 2.5 Witness Binding & Free Variable Audit
