@@ -753,4 +753,21 @@ router.get("/sequence/health", async (req: Request, res: Response) => {
   }
 });
 
+router.post("/api/performance/vitals", (req, res) => {
+  if (req.headers.dnt === "1" || req.headers["sec-gpc"] === "1") {
+    return res.status(204).end();
+  }
+  const { name, value, rating, viewport } = req.body ?? {};
+  if (typeof name !== "string" || typeof value !== "number" || !Number.isFinite(value)) {
+    return res.status(400).json({ error: "Invalid web-vital payload" });
+  }
+  log("info", "web_vital_recorded", {
+    name,
+    value,
+    rating: typeof rating === "string" ? rating : "unknown",
+    viewport: typeof viewport === "string" ? viewport : "unknown",
+  });
+  return res.status(202).json({ accepted: true });
+});
+
 export default router;

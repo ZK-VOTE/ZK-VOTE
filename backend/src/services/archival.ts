@@ -23,7 +23,11 @@ import { getDb } from "./db.js";
 import { log } from "./logger.js";
 import { config } from "../config.js";
 import { WatermarkScheduler } from "./indexer-scheduler.js";
-import { archivalRunsTotal, archivalDuration } from "./metrics.js";
+import {
+  archivalRunsTotal,
+  archivalDuration,
+  archivalLastSuccessTimestamp,
+} from "./metrics.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,6 +50,8 @@ export interface ArchiveRecord {
   checksum: string;
   commitment: string; // Cryptographic Merkle / canonical state commitment
   status: "archived" | "restored" | "recommitted";
+  /** Earliest date the archive file may be removed (retention policy). */
+  retain_until?: string | null;
   recommitted_at?: string;
   created_at?: string;
 }
@@ -131,6 +137,7 @@ export function initArchiveRegistry(db: DatabaseType): void {
       commitment TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'archived',
       recommitted_at TEXT,
+      retain_until TEXT,
       created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
     CREATE INDEX IF NOT EXISTS idx_archive_records_dao ON archive_records(dao_id);
@@ -150,11 +157,90 @@ export function initArchiveRegistry(db: DatabaseType): void {
     if (!existingCols.has("status")) {
       db.exec("ALTER TABLE archive_records ADD COLUMN status TEXT NOT NULL DEFAULT 'archived'");
     }
+    if (!existingCols.has("retain_until")) {
+      db.exec("ALTER TABLE archive_records ADD COLUMN retain_until TEXT");
+    }
     if (!existingCols.has("recommitted_at")) {
       db.exec("ALTER TABLE archive_records ADD COLUMN recommitted_at TEXT");
     }
   } catch (_) {
     // Ignore migration pragma errors if already present
+  }
+}
+
+/** Sidecar describing one archive file; written next to it. */
+export interface ArchiveManifest {
+  schemaVersion: 1;
+  archiveId: string;
+  daoId: number;
+  fileName: string;
+  eventCount: number;
+  fromLedger: number | null;
+  toLedger: number | null;
+  checksum: string;
+  commitment: string;
+  createdAt: string;
+  retainUntil: string;
+}
+
+export const manifestPathFor = (archivePath: string): string =>
+  `${archivePath}.manifest.json`;
+
+/** Write through a temp file and fsync so a crash never leaves a partial file. */
+function writeFileDurably(filePath: string, data: Buffer | string): void {
+  const tmp = `${filePath}.tmp`;
+  const fd = fs.openSync(tmp, "w", 0o600);
+  try {
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, filePath);
+}
+
+/**
+ * Re-read an archive from disk and confirm it matches what was selected from
+ * the indexer. Live rows are only deleted after this passes.
+ */
+function assertArchiveMatches(
+  filePath: string,
+  checksum: string,
+  commitment: string,
+  eventCount: number,
+): void {
+  const bytes = fs.readFileSync(filePath);
+  const events = zlib
+    .gunzipSync(bytes)
+    .toString("utf-8")
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  if (
+    crypto.createHash("sha256").update(bytes).digest("hex") !== checksum ||
+    events.length !== eventCount ||
+    computeStateCommitment(events) !== commitment
+  ) {
+    throw new Error(`archive verification failed for ${path.basename(filePath)}`);
+  }
+}
+
+/**
+ * Insert archived rows into an existing event table, using only the columns the
+ * table has. Used by live restore and by the scratch-database drill.
+ */
+export function insertArchivedRows(
+  db: DatabaseType,
+  tableName: string,
+  events: any[],
+): void {
+  const columns = (db.pragma(`table_info(${tableName})`) as Array<{ name: string }>).map(
+    (c) => c.name,
+  );
+  const insert = db.prepare(
+    `INSERT OR IGNORE INTO ${tableName} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+  );
+  for (const ev of events) {
+    insert.run(...columns.map((c) => ev[c] ?? null));
   }
 }
 
@@ -166,6 +252,7 @@ export async function runArchivalJob(
     ageDays?: number;
     archiveDir?: string;
     batchSize?: number;
+    retentionDays?: number;
     /**
      * Aborts the job between DAO partitions and between delete batches (#323).
      * Archival can run for minutes over a large database; without this a
@@ -201,6 +288,7 @@ export async function runArchivalJob(
   const targetDir = options.archiveDir || ensureArchiveDir();
   const batchSize = options.batchSize || 100;
   const signal = options.signal;
+  const retentionDays = options.retentionDays ?? config.archivalRetentionDays ?? 365;
 
   /** Abort at a point where the database is in a consistent state. */
   const throwIfAborted = (): void => {
@@ -277,7 +365,7 @@ export async function runArchivalJob(
         .map((ev) => JSON.stringify(ev))
         .join("\n");
       const compressedBuffer = zlib.gzipSync(Buffer.from(jsonlLines, "utf-8"));
-      fs.writeFileSync(filePath, compressedBuffer);
+      writeFileDurably(filePath, compressedBuffer);
 
       const checksum = crypto
         .createHash("sha256")
@@ -286,6 +374,17 @@ export async function runArchivalJob(
       const sizeBytes = compressedBuffer.length;
       const commitment = computeStateCommitment(eventsToArchive);
 
+      try {
+        assertArchiveMatches(filePath, checksum, commitment, eventsToArchive.length);
+      } catch (err) {
+        fs.rmSync(filePath, { force: true });
+        throw err;
+      }
+
+      const createdAt = new Date();
+      const retainUntil = new Date(
+        createdAt.getTime() + retentionDays * 24 * 60 * 60 * 1000,
+      ).toISOString();
       const timestamps = eventsToArchive.map((e) => e.timestamp).sort();
       const ledgers = eventsToArchive
         .map((e) => e.ledger)
@@ -307,7 +406,23 @@ export async function runArchivalJob(
         checksum,
         commitment,
         status: "archived",
+        retain_until: retainUntil,
       };
+
+      const manifest: ArchiveManifest = {
+        schemaVersion: 1,
+        archiveId,
+        daoId,
+        fileName,
+        eventCount: record.event_count,
+        fromLedger: record.min_ledger,
+        toLedger: record.max_ledger,
+        checksum,
+        commitment,
+        createdAt: createdAt.toISOString(),
+        retainUntil,
+      };
+      writeFileDurably(manifestPathFor(filePath), JSON.stringify(manifest, null, 2));
 
       // Register archive record in index
       db.prepare(
@@ -315,9 +430,10 @@ export async function runArchivalJob(
         INSERT INTO archive_records (
           archive_id, dao_id, proposal_id, storage_category,
           file_name, file_path, event_count, min_timestamp, max_timestamp,
-          min_ledger, max_ledger, size_bytes, checksum, commitment, status
+          min_ledger, max_ledger, size_bytes, checksum, commitment, status,
+          retain_until
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       ).run(
         record.archive_id,
@@ -335,6 +451,7 @@ export async function runArchivalJob(
         record.checksum,
         record.commitment,
         record.status,
+        record.retain_until,
       );
 
       createdRecords.push(record);
@@ -355,6 +472,7 @@ export async function runArchivalJob(
 
     // Run optimize / checkpoint
     db.pragma("wal_checkpoint(TRUNCATE)");
+    archivalLastSuccessTimestamp.set(Date.now() / 1000);
 
     const dbSizeBytesAfter = fs.existsSync(dbFilePath)
       ? fs.statSync(dbFilePath).size
@@ -598,32 +716,13 @@ export async function restoreArchivedState(
 
   // 2. Transactional restoration
   const restoreTx = db.transaction(() => {
-    db.prepare(`
-      CREATE TABLE IF NOT EXISTS ${tableName} (
-        id INTEGER PRIMARY KEY,
-        dao_id INTEGER,
-        type TEXT,
-        data TEXT,
-        timestamp TEXT,
-        ledger INTEGER
-      )
-    `).run();
-
-    const insertStmt = db.prepare(`
-      INSERT OR IGNORE INTO ${tableName} (id, dao_id, type, data, timestamp, ledger)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-
-    for (const ev of events) {
-      insertStmt.run(
-        ev.id,
-        ev.dao_id ?? record.dao_id,
-        ev.type,
-        typeof ev.data === "string" ? ev.data : JSON.stringify(ev.data),
-        ev.timestamp,
-        ev.ledger,
-      );
-    }
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS ${tableName} (
+        id INTEGER PRIMARY KEY, type TEXT, data TEXT, ledger INTEGER,
+        tx_hash TEXT, timestamp TEXT, verified INTEGER, created_at TEXT
+      )`,
+    ).run();
+    insertArchivedRows(db, tableName, events);
 
     const newStatus = options.recommit ? "recommitted" : "restored";
     const recommittedAt = options.recommit
@@ -693,7 +792,7 @@ export function startArchivalTask(
       try {
         const result = await runArchivalJob({ signal });
         archivalRunsTotal.inc({
-          result: result.success
+          status: result.success
             ? "success"
             : signal.aborted
               ? "cancelled"
@@ -707,7 +806,7 @@ export function startArchivalTask(
       log("warn", "archival_run_skipped", { skippedRuns, reason });
     },
     onError: (error) => {
-      archivalRunsTotal.inc({ result: "failed" });
+      archivalRunsTotal.inc({ status: "failed" });
       log("error", "periodic_archival_failed", { error: error.message });
     },
   });

@@ -3,11 +3,14 @@
  */
 import type { RegistryClient } from './registry'
 
-export const VERSION = '1.0.0'
+export const VERSION = '2.0.0'
 
 /**
  * Circuit compatibility matrix
- * SDK version N supports circuits version N and N-1
+ * SDK version N supports circuits version N and N-1.
+ *
+ * v2 is the first release with real Groth16 proving/verification and
+ * Poseidon derivation; all placeholder ("mock") implementations were removed.
  *
  * NOTE (ZV-113 / #953): this is a static, offline declaration of what this
  * SDK build *was written* to support. It is not checked against anything
@@ -16,9 +19,13 @@ export const VERSION = '1.0.0'
  * version, which is what decides whether the SDK will refuse to prove.
  */
 export const CIRCUIT_COMPATIBILITY = {
+  '2.0.0': ['1.0', '0.9'],
   '1.0.0': ['1.0', '0.9'],
   '0.9.0': ['0.9', '0.8']
 }
+
+/** v2 removed every mock; older SDK versions were placeholder-only. */
+export const MOCKS_REMOVED_IN = '2.0.0'
 
 /**
  * Check if circuit version is compatible with current SDK, per the static
@@ -143,3 +150,28 @@ export async function checkCircuitVersion(
     usedFallback: false,
   })
 }
+
+/**
+ * Semver and circuit lifecycle policy specification (ZV-033)
+ */
+export const SEMVER_POLICY = {
+  MAJOR: 'Breaking API changes or dropping circuit version N-1 compatibility',
+  MINOR: 'Backwards-compatible features or adding support for new circuit version N+1',
+  PATCH: 'Backwards-compatible bug fixes and internal performance optimizations',
+} as const
+
+export const DEPRECATION_POLICY = {
+  SUPPORTED_WINDOW: 'Current circuit version (N) and immediately prior version (N-1)',
+  DEPRECATION_WARNING_WINDOW: 'N-1 circuit fallback with warning notification',
+  UNSUPPORTED_ACTION: 'Refuse proof generation with UnsupportedCircuitVersionError',
+  DEPRECATION_CYCLE_DAYS: 90,
+} as const
+
+/**
+ * Validates whether a given tarball hex checksum matches the expected manifest hash.
+ */
+export function verifyChecksum(actualHex: string, expectedHex: string): boolean {
+  if (!actualHex || !expectedHex) return false
+  return actualHex.toLowerCase().trim() === expectedHex.toLowerCase().trim()
+}
+

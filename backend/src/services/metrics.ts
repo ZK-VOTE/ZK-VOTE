@@ -142,6 +142,20 @@ export const membershipRegistrationLimited = new Counter({
   registers: [register],
 });
 
+export const rateLimitDecisions = new Counter({
+  name: "zkvote_rate_limit_decisions_total",
+  help: "Shared (cross-instance) rate-limit decisions per limiter",
+  labelNames: ["limiter", "decision"] as const,
+  registers: [register],
+});
+
+export const rateLimitStoreErrors = new Counter({
+  name: "zkvote_rate_limit_store_errors_total",
+  help: "Shared rate-limit store failures per limiter (each one is handled by that limiter's outage policy)",
+  labelNames: ["limiter"] as const,
+  registers: [register],
+});
+
 // ============================================
 // SOROBAN RPC METRICS
 // ============================================
@@ -637,6 +651,15 @@ export const swapContractRejectedTotal = new Counter({
   registers: [register],
 });
 
+// #517: front-running detection — incremented when a fresh quote at submit time
+// falls below the signed quote's destMin, forcing a quote-refresh rejection.
+export const swapFrontRunDetectedTotal = new Counter({
+  name: "zkvote_swap_front_run_detected_total",
+  help: "Swap submits rejected because the live Horizon quote fell below the signed destMin (potential front-run detected)",
+  labelNames: ["pair"] as const,
+  registers: [register],
+});
+
 export const trustlinePreflightFailureTotal = new Counter({
   name: "zkvote_trustline_preflight_failure_total",
   help: "Payment or swap operations rejected before submission because a required Stellar trustline was missing or unauthorized",
@@ -866,6 +889,22 @@ export const relayerSigningRefusedTotal = new Counter({
   registers: [register],
 });
 
+// Notification delivery (ZV-037 / #886). `channel` is email | webpush;
+// `result` is sent | retry | gone | skipped. No destination or token is a label.
+export const notificationDeliveriesTotal = new Counter({
+  name: "zkvote_notification_deliveries_total",
+  help: "Notification delivery attempts by channel and result",
+  labelNames: ["channel", "result"] as const,
+  registers: [register],
+});
+
+export const notificationDeadLetterTotal = new Counter({
+  name: "zkvote_notification_dead_letter_total",
+  help: "Notifications moved to the dead-letter queue after exhausting retries",
+  labelNames: ["channel"] as const,
+  registers: [register],
+});
+
 export const relayerSigningTierTotal = new Counter({
   name: "zkvote_relayer_signing_tier_total",
   help: "Relayer signatures by signing tier",
@@ -973,6 +1012,19 @@ export const archivalDuration = new Histogram({
   registers: [register],
 });
 
+export const archivalLastSuccessTimestamp = new Gauge({
+  name: "zkvote_archival_last_success_timestamp_seconds",
+  help: "Unix time of the last successful archival run; alerts on lag",
+  registers: [register],
+});
+
+export const archiveRestoreDrillTotal = new Counter({
+  name: "zkvote_archive_restore_drill_total",
+  help: "Archive restore drill sample outcomes",
+  labelNames: ["result"] as const,
+  registers: [register],
+});
+
 // ============================================
 // SECURITY, MULTI-TENANT & RECONCILIATION METRICS (#307 / Toxic Waste Audit)
 // ============================================
@@ -1027,6 +1079,65 @@ export const rate_limit_store_size = new Gauge({
   registers: [register],
 });
 
+// ── Durable state-machine metrics ────────────────────────────────────────────
+// Labels are restricted to bounded, code-defined values so they pass the
+// cardinality guard. Per-object detail goes to `metric_drilldown` logs instead.
+
+export const factorySagasTotal = new Counter({
+  name: "zkvote_factory_sagas_total",
+  help: "DAO factory sagas created",
+  labelNames: ["result"] as const,
+  registers: [register],
+});
+
+export const factorySagaStepsTotal = new Counter({
+  name: "zkvote_factory_saga_steps_total",
+  help: "Factory saga step outcomes, including idempotent replays",
+  labelNames: ["operation", "result"] as const,
+  registers: [register],
+});
+
+export const factoryCompensationsTotal = new Counter({
+  name: "zkvote_factory_compensations_total",
+  help: "Compensation actions executed or failed",
+  labelNames: ["result", "reason"] as const,
+  registers: [register],
+});
+
+export const sharedRateLimitDecisionsTotal = new Counter({
+  name: "zkvote_shared_rate_limit_decisions_total",
+  help: "Decisions made by the shared atomic token-bucket limiter",
+  labelNames: ["type", "result"] as const,
+  registers: [register],
+});
+
+export const quotaOverridesReloadedTotal = new Counter({
+  name: "zkvote_quota_overrides_reloaded_total",
+  help: "Live quota overrides reloaded from admin config into the limiter",
+  registers: [register],
+});
+
+export const randomnessOperationsTotal = new Counter({
+  name: "zkvote_randomness_operations_total",
+  help: "Randomness seed/contribute/finalize/verify outcomes",
+  labelNames: ["operation", "result"] as const,
+  registers: [register],
+});
+
+export const circuitRegistryOperationsTotal = new Counter({
+  name: "zkvote_circuit_registry_operations_total",
+  help: "On-chain circuit registry reads/writes and fail-closed rejections",
+  labelNames: ["operation", "result"] as const,
+  registers: [register],
+});
+
+export const durableRecoveriesTotal = new Counter({
+  name: "zkvote_durable_recoveries_total",
+  help: "Durable jobs resumed after a restart or stale heartbeat",
+  labelNames: ["operation", "result"] as const,
+  registers: [register],
+});
+
 export const session_store_size = new Gauge({
   name: "zkvote_session_store_size",
   help: "Current number of active authenticated relay sessions stored in memory or db",
@@ -1075,6 +1186,18 @@ export const backupKeyRotationsTotal = new Counter({
 export const backupAgeSeconds = new Gauge({
   name: "zkvote_backup_age_seconds",
   help: "Age of the most recent successful backup in seconds (staleness signal for litestream/S3 DR)",
+  registers: [register],
+});
+
+export const auditChainValid = new Gauge({
+  name: "zkvote_audit_chain_valid",
+  help: "1 if the last audit-log chain verification passed, 0 if it found a break",
+  registers: [register],
+});
+
+export const auditAnchorLastSuccess = new Gauge({
+  name: "zkvote_audit_anchor_last_success_timestamp_seconds",
+  help: "When the audit chain was last verified and confirmed against its external anchor",
   registers: [register],
 });
 
@@ -1443,6 +1566,38 @@ export interface CardinalityAuditResult {
     labels?: string[];
   }>;
 }
+
+// ============================================
+// WEBHOOK DELIVERY SUBSYSTEM METRICS (ZV-036)
+// ============================================
+
+export const webhookQueueDepth = new Gauge({
+  name: "zkvote_webhook_queue_depth",
+  help: "Current number of pending events in webhook outbox queue",
+  registers: [register],
+});
+
+export const webhookAttemptsTotal = new Counter({
+  name: "zkvote_webhook_attempts_total",
+  help: "Total webhook delivery attempts",
+  labelNames: ["status", "event_type"] as const,
+  registers: [register],
+});
+
+export const webhookDeadLetterTotal = new Counter({
+  name: "zkvote_webhook_dead_letter_total",
+  help: "Total webhook events moved to dead-letter queue",
+  labelNames: ["event_type"] as const,
+  registers: [register],
+});
+
+export const webhookDeliveryDuration = new Histogram({
+  name: "zkvote_webhook_delivery_duration_seconds",
+  help: "Webhook delivery HTTP request duration in seconds",
+  labelNames: ["status"] as const,
+  buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+  registers: [register],
+});
 
 /**
  * Audits the registry against cardinality governance rules: no prohibited

@@ -143,6 +143,7 @@ impl Voting {
         Self::bump_persistent(&env, &key);
 
         CommitRevealConfiguredEvent {
+            schema_version: crate::EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             commit_deadline,
@@ -325,6 +326,7 @@ impl Voting {
             panic_with_error!(&env, VotingError::InvalidProof);
         }
 
+        Self::record_storage(&env, dao_id, 1, crate::NULLIFIER_BYTES);
         env.storage().persistent().set(&commit_key, &commitment);
         Self::bump_persistent(&env, &commit_key);
 
@@ -339,6 +341,7 @@ impl Voting {
         Self::clear_reentrancy_lock(&env);
 
         VoteCommittedEvent {
+            schema_version: crate::EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             nullifier,
@@ -486,6 +489,7 @@ impl Voting {
         Self::clear_reentrancy_lock(&env);
 
         VoteRevealedEvent {
+            schema_version: crate::EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             nullifier,

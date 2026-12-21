@@ -15,6 +15,9 @@ import {
   validateBody,
   validateQuery,
 } from "../middleware/index.js";
+import * as StellarSdk from "@stellar/stellar-sdk";
+import { config } from "../config.js";
+import { server, relayerKeypair, callWithTimeout, simulateWithBackoff } from "../services/stellar.js";
 import {
   getAuditLogs,
   verifyAuditChain,
@@ -27,6 +30,10 @@ import {
   adminShutdownSchema,
   adminAuditLogQuerySchema,
   adminSbtTransferAttemptsQuerySchema,
+  adminDsrCreateSchema,
+  adminDsrListQuerySchema,
+  adminDsrIdParamSchema,
+  adminDsrExecuteSchema,
   adminRelayerRotateSchema,
   adminRelayerRegisterKeySchema,
   adminRelayerGenerateKeySchema,
@@ -38,9 +45,25 @@ import {
   adminAbuseHoldsQuerySchema,
   adminAbuseHoldReviewSchema,
 } from "../validation/schemas.js";
+import {
+  createDsrRequest,
+  listDsrRequests,
+  getDsrRequest,
+  executeDsrRequest,
+  getDsrReport,
+  retryFailedDsrRequests,
+} from "../services/dataErasure.js";
+import { recordAuditLog, hashAuthToken, hashClientIp } from "../services/audit.js";
+import { validateParams } from "../middleware/index.js";
 import { relayerKeyManager } from "../services/relayerKeyManager.js";
 import { server, relayerRotation } from "../services/stellar.js";
 import { listHolds, getHold, reviewHold } from "../services/abuseDetection.js";
+import {
+  approvalMessage,
+  treasuryMultisig,
+  TreasuryMultisigError,
+  type SessionStatus,
+} from "../services/treasury-multisig.js";
 
 const router = Router();
 
@@ -203,45 +226,25 @@ router.post(
   (async (req: Request, res: Response) => {
     try {
       const daoId = Number(req.params.daoId);
-      const { member, role } = req.body || {};
+      const { member, role, admin } = req.body || {};
+      if (!Number.isInteger(daoId) || daoId < 1) return res.status(400).json({ error: "Invalid daoId" });
+      if (!member || typeof member !== "string") return res.status(400).json({ error: "member address is required" });
+      if (typeof role !== "number" || ![0, 1, 2].includes(role)) return res.status(400).json({ error: "role must be 0 (Admin), 1 (Member), or 2 (Auditor)" });
+      if (!admin || typeof admin !== "string") return res.status(400).json({ error: "admin address is required" });
+      if (!config.daoRegistryContractId) return res.status(503).json({ error: "DAO registry not configured" });
 
-      if (!Number.isInteger(daoId) || daoId < 1) {
-        res.status(400).json({ error: "Invalid daoId" });
-        return;
-      }
-
-      if (!member || typeof member !== "string") {
-        res.status(400).json({ error: "member address is required" });
-        return;
-      }
-
-      if (typeof role !== "number" || ![0, 1, 2].includes(role)) {
-        res
-          .status(400)
-          .json({
-            error: "role must be 0 (Admin), 1 (Member), or 2 (Auditor)",
-          });
-        return;
-      }
-
+      const contract = new StellarSdk.Contract(config.daoRegistryContractId);
+      const account = await (server as StellarSdk.rpc.Server).getAccount(relayerKeypair.publicKey());
+      const tx = new StellarSdk.TransactionBuilder(account, { fee: "100000", networkPassphrase: config.networkPassphrase })
+        .addOperation(contract.call("assign_role", StellarSdk.nativeToScVal(daoId,{type:"u64"}), new StellarSdk.Address(member).toScVal(), StellarSdk.nativeToScVal(role,{type:"u32"}), new StellarSdk.Address(admin).toScVal()))
+        .setTimeout(30).build();
+      const sim = await callWithTimeout(() => simulateWithBackoff(() => (server as StellarSdk.rpc.Server).simulateTransaction(tx)), "simulate_assign_role");
+      if (!StellarSdk.rpc.Api.isSimulationSuccess(sim)) return res.status(400).json({ error: "assign_role simulation failed", details: JSON.stringify(sim.error ?? sim).slice(0,500) });
+      const prepared = StellarSdk.rpc.assembleTransaction(tx, sim).build();
       const roleNames = ["Admin", "Member", "Auditor"];
-      log("info", "admin_role_assignment_requested", {
-        daoId,
-        member: `${member.slice(0, 8)}...`,
-        role: roleNames[role],
-      });
-
-      res.json({
-        status: "success",
-        message: `Role assignment recorded for processing`,
-        daoId,
-        member,
-        role: roleNames[role],
-      });
+      return res.json({ success: true, prepared: true, xdr: prepared.toXDR(), daoId, member, role, roleName: roleNames[role] });
     } catch (err) {
-      log("error", "admin_role_assignment_failed", {
-        error: (err as Error).message,
-      });
+      log("error", "admin_role_assignment_failed", { error: (err as Error).message });
       res.status(500).json({ error: "Failed to assign role" });
     }
   }) as AsyncHandler,
@@ -1201,6 +1204,212 @@ router.post(
         });
         res.status(500).json({ error: (err as Error).message });
       });
+  }) as AsyncHandler,
+);
+
+// ── Treasury multisig signing sessions (ZV-039 / #888) ───────────────────────
+//
+// Coordination for on-chain treasury proposals (contracts/threshold-crypto):
+// open a session for a proposal, collect each signer's SEP-53 signature over
+// its digest, and record the execution. Every step is audit-logged.
+
+const TREASURY_ERROR_STATUS: Record<TreasuryMultisigError["code"], number> = {
+  invalid_input: 400,
+  not_found: 404,
+  expired: 410,
+  not_signer: 403,
+  already_signed: 409,
+  bad_signature: 401,
+  insufficient_signatures: 409,
+  already_executed: 409,
+  duplicate_session: 409,
+};
+
+function treasuryError(res: Response, err: unknown): Response {
+  if (err instanceof TreasuryMultisigError) {
+    return res.status(TREASURY_ERROR_STATUS[err.code]).json({ error: err.message, code: err.code });
+  }
+  log("error", "treasury_session_error", { error: (err as Error).message });
+  return res.status(500).json({ error: "Treasury session error" });
+}
+
+const auditContext = (req: Request) => ({
+  actor: (req as Request & { authTokenId?: string }).authTokenId ?? null,
+  endpoint: req.path,
+  requestId: (req.headers["x-request-id"] as string | undefined) ?? null,
+});
+
+/** POST /admin/treasury/sessions — { proposalId, digest, expiresAt, action, config } */
+router.post("/admin/treasury/sessions", authGuard, bodyLimit("20kb"), queryLimiter, ((req: Request, res: Response) => {
+  try {
+    const session = treasuryMultisig.open(req.body ?? {}, auditContext(req));
+    res.status(201).json({ session, message: approvalMessage(session.proposalId, session.digest, session.expiresAt) });
+  } catch (err) {
+    treasuryError(res, err);
+  }
+}) as AsyncHandler);
+
+/** GET /admin/treasury/sessions?status=collecting|ready|executed|expired */
+router.get("/admin/treasury/sessions", authGuard, queryLimiter, ((req: Request, res: Response) => {
+  const status = req.query.status as SessionStatus | undefined;
+  res.json({ sessions: treasuryMultisig.list(status) });
+}) as AsyncHandler);
+
+/** GET /admin/treasury/sessions/:id — the session and the exact message signers sign */
+router.get("/admin/treasury/sessions/:id", authGuard, queryLimiter, ((req: Request, res: Response) => {
+  const session = treasuryMultisig.get(req.params.id);
+  if (!session) return res.status(404).json({ error: "Signing session not found" });
+  res.json({ session, message: approvalMessage(session.proposalId, session.digest, session.expiresAt) });
+}) as AsyncHandler);
+
+/** POST /admin/treasury/sessions/:id/signatures — { signer, signature } (base64 SEP-53) */
+router.post(
+  "/admin/treasury/sessions/:id/signatures",
+  authGuard,
+  bodyLimit("10kb"),
+  queryLimiter,
+  ((req: Request, res: Response) => {
+    try {
+      const { signer, signature } = req.body ?? {};
+      res.json({ session: treasuryMultisig.sign(req.params.id, String(signer), String(signature), auditContext(req)) });
+    } catch (err) {
+      treasuryError(res, err);
+    }
+  }) as AsyncHandler,
+);
+
+/** POST /admin/treasury/sessions/:id/executed — { stellarTxHash } of the on-chain treasury_execute */
+router.post(
+  "/admin/treasury/sessions/:id/executed",
+  authGuard,
+  bodyLimit("10kb"),
+  queryLimiter,
+  ((req: Request, res: Response) => {
+    try {
+      res.json({
+        session: treasuryMultisig.markExecuted(req.params.id, String(req.body?.stellarTxHash ?? ""), auditContext(req)),
+      });
+    } catch (err) {
+      treasuryError(res, err);
+    }
+  }) as AsyncHandler,
+);
+
+
+// ============================================
+// DATA SUBJECT REQUESTS (DSR) / ERASURE
+// ============================================
+
+function authTokenId(req: Request): string | null {
+  const token = typeof req.headers.authorization === "string"
+    ? req.headers.authorization.startsWith("Bearer ") ? req.headers.authorization.slice(7) : req.headers.authorization
+    : undefined;
+  return hashAuthToken(token);
+}
+
+router.post(
+  "/admin/dsr",
+  bodyLimit("100kb"),
+  authGuard,
+  queryLimiter,
+  validateBody(adminDsrCreateSchema),
+  (async (req: Request, res: Response) => {
+    try {
+      const { nonPiiRef, requestId } = req.body as { nonPiiRef: string; requestId?: string };
+      const record = createDsrRequest({ nonPiiRef, requestId, requestedBy: authTokenId(req) ?? "admin" });
+      recordAuditLog({ action: "dsr_request_created", endpoint: req.originalUrl, authTokenId: authTokenId(req), ipHash: hashClientIp(req.ip), requestId: (req as any).requestId ?? null, params: { dsrRequestId: record.requestId, nonPiiRef }, statusCode: 201 });
+      res.status(201).json(record);
+    } catch (err) {
+      log("error", "dsr_create_failed", { error: (err as Error).message });
+      res.status(500).json({ error: "Failed to create DSR request" });
+    }
+  }) as AsyncHandler,
+);
+
+router.get(
+  "/admin/dsr",
+  authGuard,
+  queryLimiter,
+  validateQuery(adminDsrListQuerySchema),
+  (async (req: Request, res: Response) => {
+    const { limit } = (req as any).validatedQuery as { limit: number };
+    res.json({ requests: listDsrRequests(limit) });
+  }) as AsyncHandler,
+);
+
+router.get(
+  "/admin/dsr/:requestId",
+  authGuard,
+  queryLimiter,
+  validateParams(adminDsrIdParamSchema),
+  (async (req: Request, res: Response) => {
+    const { requestId } = (req as any).validatedParams as { requestId: string };
+    const record = getDsrRequest(requestId);
+    if (!record) { res.status(404).json({ error: "DSR request not found" }); return; }
+    res.json(record);
+  }) as AsyncHandler,
+);
+
+router.post(
+  "/admin/dsr/:requestId/execute",
+  bodyLimit("100kb"),
+  authGuard,
+  queryLimiter,
+  validateParams(adminDsrIdParamSchema),
+  validateBody(adminDsrExecuteSchema),
+  (async (req: Request, res: Response) => {
+    const { requestId } = (req as any).validatedParams as { requestId: string };
+    const existing = getDsrRequest(requestId);
+    if (!existing) { res.status(404).json({ error: "DSR request not found" }); return; }
+    try {
+      const report = await executeDsrRequest(requestId);
+      recordAuditLog({ action: "dsr_request_executed", endpoint: req.originalUrl, authTokenId: authTokenId(req), ipHash: hashClientIp(req.ip), requestId: (req as any).requestId ?? null, params: { dsrRequestId: requestId, mutableStoresComplete: report.mutableStoresComplete, verificationHash: report.verificationHash }, statusCode: 200 });
+      res.json({ request: getDsrRequest(requestId), report });
+    } catch (err) {
+      recordAuditLog({ action: "dsr_request_execute_failed", endpoint: req.originalUrl, authTokenId: authTokenId(req), ipHash: hashClientIp(req.ip), requestId: (req as any).requestId ?? null, params: { dsrRequestId: requestId, error: (err as Error).message }, statusCode: 500 });
+      res.status(500).json({ error: "DSR execution failed" });
+    }
+  }) as AsyncHandler,
+);
+
+router.post(
+  "/admin/dsr/retry-failed",
+  bodyLimit("10kb"),
+  authGuard,
+  queryLimiter,
+  (async (req: Request, res: Response) => {
+    const { retried } = retryFailedDsrRequests(50);
+    const results: Array<{ requestId: string; status: string; error?: string }> = [];
+    for (const requestId of retried) {
+      try {
+        await executeDsrRequest(requestId);
+        results.push({ requestId, status: "completed" });
+      } catch (err) {
+        results.push({ requestId, status: "failed", error: (err as Error).message });
+      }
+    }
+    recordAuditLog({ action: "dsr_retry_failed", endpoint: req.originalUrl, authTokenId: authTokenId(req), ipHash: hashClientIp(req.ip), requestId: (req as any).requestId ?? null, params: { attempted: retried.length }, statusCode: 200 });
+    res.json({ attempted: retried.length, results });
+  }) as AsyncHandler,
+);
+
+router.get(
+  "/admin/dsr/:requestId/report",
+  authGuard,
+  queryLimiter,
+  validateParams(adminDsrIdParamSchema),
+  (async (req: Request, res: Response) => {
+    const { requestId } = (req as any).validatedParams as { requestId: string };
+    const report = getDsrReport(requestId);
+    if (!report) { res.status(404).json({ error: "DSR report not found" }); return; }
+    const format = String(req.query.format || "json");
+    if (format === "download") {
+      res.setHeader("Content-Type", "application/json");
+      res.setHeader("Content-Disposition", `attachment; filename="dsr-report-${requestId}.json"`);
+      res.send(JSON.stringify(report, null, 2));
+      return;
+    }
+    res.json(report);
   }) as AsyncHandler,
 );
 

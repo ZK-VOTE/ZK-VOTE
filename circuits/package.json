@@ -29,6 +29,7 @@
     "verify:artifacts": "../scripts/verify-circuits.sh",
     "checksums": "sha256sum build/vote.r1cs build/vote_js/vote.wasm build/verification_key.json build/verification_key_soroban.json > checksums.sha256",
     "test": "jest",
+    "test:parity": "jest soroban_be_parity.test.js soroban_be_cli.test.js --runInBand",
     "test:watch": "jest --watch",
     "test:coverage": "jest --coverage",
     "test:depth": "jest depth-alignment.test.js --runInBand"

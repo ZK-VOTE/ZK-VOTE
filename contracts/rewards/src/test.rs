@@ -135,6 +135,7 @@ mod mock_voting {
     #[contracttype]
     pub enum DataKey {
         Nullifier(u64, u64, U256),
+        HaltedTiers,
         VoteMode(u64, u64),
         EligibleRoot(u64, u64),
         EarliestIdx(u64, u64),
@@ -143,6 +144,19 @@ mod mock_voting {
     pub struct MockVoting;
     #[contractimpl]
     impl MockVoting {
+        pub fn set_halted_tiers(env: Env, tiers: u32) {
+            env.storage()
+                .persistent()
+                .set(&DataKey::HaltedTiers, &tiers);
+        }
+        pub fn is_tier_halted(env: Env, tier: u32) -> bool {
+            let halted: u32 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::HaltedTiers)
+                .unwrap_or(0);
+            halted & tier != 0
+        }
         pub fn set_nullifier(env: Env, dao_id: u64, proposal_id: u64, nullifier: U256, used: bool) {
             env.storage()
                 .persistent()
@@ -567,4 +581,22 @@ fn test_trailing_mode_claim() {
     assert!(t
         .rewards_client()
         .is_claimed(&dao_id, &proposal_id, &claim_nullifier));
+}
+
+#[test]
+fn test_claim_rejected_while_treasury_tier_halted() {
+    let t = TestEnv::setup();
+    let one = U256::from_u32(&t.env, 1);
+    t.env.as_contract(&t.voting, || {
+        mock_voting::MockVoting::set_halted_tiers(t.env.clone(), 0x4);
+    });
+    let result = t
+        .rewards_client()
+        .try_claim(&1, &1, &one, &one, &one, &create_test_proof(&t.env));
+    assert_eq!(
+        result,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            RewardsError::TreasuryHalted as u32
+        )))
+    );
 }

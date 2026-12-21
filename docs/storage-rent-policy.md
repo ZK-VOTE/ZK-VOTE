@@ -41,6 +41,26 @@ pub struct StorageFootprint {
 - **Deallocations**: Deletions release entry and byte counters via `release_storage_footprint`.
 - **Identity Isolation**: Storage accounting is keyed strictly to `dao_id`. One DAO's writes cannot modify or consume another DAO's accounting footprint.
 
+### Sibling contract enforcement (#1103)
+
+The registry is deployed with `--admin`. That account authorizes one writer per
+category with `set_storage_writer`; it has no other authority. Until a writer is
+set, the matching contract's writes are rejected.
+
+| Category | Writer | Charged |
+|----------|--------|---------|
+| Voting (1) | `voting` | proposal 512 B; nullifier or vote commitment 32 B; ballot 256 B |
+| Membership (2) | `membership-tree` | leaf 64 B; released by `reinstate_member` |
+| Auxiliary (3) | `comments` | comment 256 B; each edit +64 B |
+
+Comment deletion is a soft delete: the entry stays on the ledger, so nothing is
+released. A category with a writer can no longer be adjusted through
+`record_external_storage_usage`.
+
+Every vote now writes the DAO's footprint entry, so votes of one DAO cannot
+apply in parallel. Nullifiers count against `max_entries`; large DAOs should
+raise their quota with `set_dao_quota`.
+
 ---
 
 ## 3. Storage Categories and Size Calculation

@@ -334,6 +334,7 @@ dependencies = [
 name = "comments"
 version = "0.1.0"
 dependencies = [
+ "dao-registry",
  "soroban-sdk",
  "zkvote-groth16",
 ]
@@ -1334,6 +1335,7 @@ dependencies = [
 name = "membership-tree"
 version = "0.1.0"
 dependencies = [
+ "dao-registry",
  "soroban-sdk",
 ]
 

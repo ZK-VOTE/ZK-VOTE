@@ -18,6 +18,12 @@ import type { Request, Response, NextFunction, RequestHandler } from "express";
 import { config } from "../config.js";
 import { log } from "../services/logger.js";
 import { ClusterRateLimitStore } from "../services/cluster.js";
+import { kysely } from "../services/kysely.js";
+import {
+  SharedRateLimitStore,
+  failClosedOnStoreError,
+  startSharedRateLimitSweeper,
+} from "../services/sharedRateLimitStore.js";
 import {
   membershipRegistrationLimited,
   rate_limit_store_size,
@@ -161,6 +167,16 @@ function getStore(name: string) {
     boundedStores.set(name, store);
   }
   return store;
+}
+
+// Security-sensitive limiters count in the shared database when RATE_LIMIT_STORE=database,
+// so every instance enforces one budget (#1096). Best-effort limiters keep getStore().
+function getSecureStore(name: string, max: number) {
+  if (config.rateLimitStore === "database") {
+    startSharedRateLimitSweeper(kysely);
+    return new SharedRateLimitStore(kysely, name, max);
+  }
+  return getStore(name);
 }
 
 // N11 hardening: RELAYER_TEST_MODE neuters auth + rate limits AND stubs the
@@ -373,17 +389,20 @@ const walletKeyGenerator = (req: Express.Request): string => {
  */
 export const walletRateLimiter = isTestMode
   ? noopMiddleware
-  : rateLimit({
-      windowMs: 60 * 1000,
-      max: 5,
-      message: {
-        error:
-          "Too many proof submissions for this wallet address, please try again later",
-      },
-      standardHeaders: true,
-      legacyHeaders: true,
-      keyGenerator: walletKeyGenerator,
-    });
+  : failClosedOnStoreError(
+      rateLimit({
+        windowMs: 60 * 1000,
+        max: 5,
+        message: {
+          error:
+            "Too many proof submissions for this wallet address, please try again later",
+        },
+        standardHeaders: true,
+        legacyHeaders: true,
+        keyGenerator: walletKeyGenerator,
+        store: getSecureStore("wallet", 5),
+      }),
+    );
 
 /**
  * Rate limiter for vote submissions
@@ -393,17 +412,19 @@ export const voteLimiter = isTestMode
   ? noopMiddleware
   : withMetrics(
       "vote",
-      rateLimit({
-        windowMs: 60 * 1000, // 1 minute
-        max: 10,
-        ...headerOptions,
-        store: getStore("vote"),
-        keyGenerator: walletKeyGenerator,
-        handler: makeHandler(
-          "vote",
-          "Too many vote requests, please try again later",
-        ),
-      }),
+      failClosedOnStoreError(
+        rateLimit({
+          windowMs: 60 * 1000, // 1 minute
+          max: 10,
+          ...headerOptions,
+          store: getSecureStore("vote", 10),
+          keyGenerator: walletKeyGenerator,
+          handler: makeHandler(
+            "vote",
+            "Too many vote requests, please try again later",
+          ),
+        }),
+      ),
     );
 
 /**
@@ -516,14 +537,17 @@ export const graduatedSlowDown = isTestMode
  */
 export const claimLimiter = isTestMode
   ? noopMiddleware
-  : rateLimit({
-      windowMs: 60 * 1000, // 1 minute
-      max: 10,
-      message: { error: "Too many claim requests, please try again later" },
-      standardHeaders: true,
-      legacyHeaders: false,
-      keyGenerator: walletKeyGenerator,
-    });
+  : failClosedOnStoreError(
+      rateLimit({
+        windowMs: 60 * 1000, // 1 minute
+        max: 10,
+        message: { error: "Too many claim requests, please try again later" },
+        standardHeaders: true,
+        legacyHeaders: false,
+        keyGenerator: walletKeyGenerator,
+        store: getSecureStore("claim", 10),
+      }),
+    );
 
 /**
  * Rate limiter for blind signature issuance (end-to-end RSA blind-signature
@@ -534,16 +558,19 @@ export const claimLimiter = isTestMode
  */
 export const blindSignLimiter = isTestMode
   ? noopMiddleware
-  : rateLimit({
-      windowMs: 60 * 1000, // 1 minute
-      max: 5,
-      message: {
-        error: "Too many blind signature requests, please try again later",
-      },
-      standardHeaders: true,
-      legacyHeaders: false,
-      keyGenerator: walletKeyGenerator,
-    });
+  : failClosedOnStoreError(
+        rateLimit({
+          windowMs: 60 * 1000, // 1 minute
+          max: 5,
+          message: {
+            error: "Too many blind signature requests, please try again later",
+          },
+          store: getSecureStore("blindSign", 5),
+          standardHeaders: true,
+          legacyHeaders: false,
+          keyGenerator: walletKeyGenerator,
+        }),
+      );
 
 // ============================================
 // PER-MEMBER RATE LIMITING (#371)
@@ -583,17 +610,19 @@ export function createPerMemberLimiter(
   const structuredHandler = makeHandler(opts.name, opts.message);
   return withMetrics(
     opts.name,
-    rateLimit({
-      windowMs: opts.windowMs,
-      max: opts.max,
-      ...headerOptions,
-      store: getStore(opts.name),
-      keyGenerator: memberKeyGenerator,
-      handler: (req, res) => {
-        opts.onBlocked?.(req, res);
-        structuredHandler(req, res);
-      },
-    }),
+    failClosedOnStoreError(
+      rateLimit({
+        windowMs: opts.windowMs,
+        max: opts.max,
+        ...headerOptions,
+        store: getSecureStore(opts.name, opts.max),
+        keyGenerator: memberKeyGenerator,
+        handler: (req, res) => {
+          opts.onBlocked?.(req, res);
+          structuredHandler(req, res);
+        },
+      }),
+    ),
   );
 }
 
@@ -624,17 +653,19 @@ export const verifyTallyProofLimiter = isTestMode
   ? noopMiddleware
   : withMetrics(
       "verifyTallyProof",
-      rateLimit({
-        windowMs: 60 * 1000, // 1 minute
-        max: 30,
-        ...headerOptions,
-        store: getStore("verifyTallyProof"),
-        keyGenerator,
-        handler: makeHandler(
-          "verifyTallyProof",
-          "Too many tally proof verification requests, please try again later",
-        ),
-      }),
+      failClosedOnStoreError(
+        rateLimit({
+          windowMs: 60 * 1000, // 1 minute
+          max: 30,
+          ...headerOptions,
+          store: getSecureStore("verifyTallyProof", 30),
+          keyGenerator,
+          handler: makeHandler(
+            "verifyTallyProof",
+            "Too many tally proof verification requests, please try again later",
+          ),
+        }),
+      ),
     );
 
 // ============================================

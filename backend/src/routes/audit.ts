@@ -6,12 +6,22 @@
  * - GET /audit/export - export audit logs (json/csv)
  * - GET /audit/stats - summary stats
  *
+ * - GET /audit/bundles/:daoId/:proposalId - election audit bundle (admin, #1092)
+ *
  * All endpoints require authentication (authGuard) to prevent leaking audit metadata.
  * Logs themselves are already redacted, but access control adds defense in depth.
  */
 
 import { Router, type Request, type Response } from "express";
-import { authGuard, queryLimiter } from "../middleware/index.js";
+import { authGuard, masterKeyGuard, queryLimiter } from "../middleware/index.js";
+import {
+  AuditBundleError,
+  buildAuditBundle,
+  rpcContractReader,
+} from "../services/audit-bundle.js";
+import { server } from "../services/stellar.js";
+import { config } from "../config.js";
+import { log } from "../services/logger.js";
 import {
   queryAuditLogs,
   exportAuditLogs,
@@ -126,6 +136,37 @@ router.get(
       oldest: logs[0]?.timestamp || null,
       newest: logs[logs.length - 1]?.timestamp || null,
     });
+  },
+);
+
+/**
+ * GET /audit/bundles/:daoId/:proposalId - verifiable evidence package for a
+ * completed proposal. Admin (master key) only.
+ */
+router.get(
+  "/audit/bundles/:daoId/:proposalId",
+  masterKeyGuard,
+  queryLimiter,
+  async (req: Request, res: Response) => {
+    const daoId = Number(req.params.daoId);
+    const proposalId = Number(req.params.proposalId);
+    if (![daoId, proposalId].every((n) => Number.isSafeInteger(n) && n > 0)) {
+      return res.status(400).json({ error: "daoId and proposalId must be positive integers" });
+    }
+    try {
+      const contractId = config.votingContractId!;
+      const bundle = await buildAuditBundle(daoId, proposalId, rpcContractReader(server as Parameters<typeof rpcContractReader>[0], contractId), {
+        contractId,
+        networkPassphrase: config.networkPassphrase,
+      });
+      return res.json(bundle);
+    } catch (err) {
+      if (err instanceof AuditBundleError) {
+        return res.status(err.status).json({ error: err.message });
+      }
+      log("error", "audit_bundle_export_failed", { daoId, proposalId, error: (err as Error).message });
+      return res.status(502).json({ error: "Audit bundle export failed" });
+    }
   },
 );
 

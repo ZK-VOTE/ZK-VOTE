@@ -110,7 +110,7 @@ template VoteEncrypted(levels) {
     epochHasher.inputs[2] <== proposalId;
     epochHasher.inputs[3] <== epoch;
     epochHasher.inputs[4] <== relayerAddress;
-    signal epochBinding;
+    signal output epochBinding;
     epochBinding <== epochHasher.out;
 }
 

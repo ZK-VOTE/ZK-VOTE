@@ -38,6 +38,22 @@ const PERSISTENT_TTL_EXTEND: u32 = 6_312_000; // ~365 days — protocol maxEntry
 /// paginate by advancing `start`.
 pub const SWEEP_MAX_DAOS: u32 = 50;
 
+/// Durable receipt for an idempotent DAO creation.
+///
+/// The backend provisioner can safely retry `create_dao_idempotent` after a
+/// crash: the key is the idempotency token, and the receipt records the DAO it
+/// produced. Later bootstrap steps still need their own idempotency (the
+/// backend saga records checkpoints), but a retried registry step can never
+/// create a duplicate DAO.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct DaoCreationReceipt {
+    pub dao_id: u64,
+    pub idempotency_key: BytesN<32>,
+    pub creator: Address,
+    pub created_at: u64,
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum RegistryError {
@@ -457,6 +473,57 @@ pub struct DaoRegistry;
 
 #[contractimpl]
 impl DaoRegistry {
+    /// `admin` may only name the sibling contracts that write storage
+    /// footprints; it has no authority over any DAO.
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage()
+            .instance()
+            .set(&symbol_short!("sw_admin"), &admin);
+    }
+
+    /// Authorize `writer` as the only contract that may record and release
+    /// footprint in `category`.
+    pub fn set_storage_writer(env: Env, category: u32, writer: Address) {
+        Self::bump_instance(&env);
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&symbol_short!("sw_admin"))
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::UnauthorizedStorageUpdate));
+        admin.require_auth();
+        let cat = Self::storage_category(&env, category);
+        env.storage()
+            .instance()
+            .set(&Self::writer_key(cat), &writer);
+    }
+
+    /// Charge `entries` new entries totalling `bytes` to a DAO. Panics with
+    /// `StorageQuotaExceeded`, reverting the caller's whole transaction.
+    /// O(1): one footprint and one quota read, one footprint write.
+    pub fn record_storage_footprint(
+        env: Env,
+        dao_id: u64,
+        category: u32,
+        entries: u32,
+        bytes: u64,
+        writer: Address,
+    ) {
+        let cat = Self::require_storage_writer(&env, category, &writer);
+        Self::apply_footprint_delta(&env, dao_id, cat, entries as i32, bytes as i64);
+    }
+
+    /// Release one entry of `bytes` after a sibling contract deletes it.
+    pub fn release_storage_footprint(
+        env: Env,
+        dao_id: u64,
+        category: u32,
+        bytes: u64,
+        writer: Address,
+    ) {
+        let cat = Self::require_storage_writer(&env, category, &writer);
+        Self::release_footprint_entry(&env, dao_id, cat, bytes);
+    }
+
     fn bump_instance(env: &Env) {
         env.storage()
             .instance()
@@ -547,7 +614,7 @@ impl DaoRegistry {
         let key = Self::member_role_key(dao_id, &member);
         if env.storage().persistent().has(&key) {
             env.storage().persistent().remove(&key);
-            Self::release_storage_footprint(&env, dao_id, StorageCategory::Membership, 64);
+            Self::release_footprint_entry(&env, dao_id, StorageCategory::Membership, 64);
 
             RoleRevokedEvent { dao_id, member }.publish(&env);
         }
@@ -1373,6 +1440,9 @@ impl DaoRegistry {
         );
 
         // Step 4: Register creator's commitment in the tree
+        // The tree cannot call back into this contract (no re-entry), so the
+        // leaf is charged here.
+        Self::charge_storage_footprint(&env, dao_id, StorageCategory::Membership, 64, None);
         let register_args = soroban_sdk::vec![
             &env,
             dao_id.into_val(&env),
@@ -1526,13 +1596,12 @@ impl DaoRegistry {
         caller.require_auth();
         Self::require_dao_admin(&env, dao_id, &caller);
 
-        let cat = match category {
-            0 => StorageCategory::Governance,
-            1 => StorageCategory::Voting,
-            2 => StorageCategory::Membership,
-            3 => StorageCategory::Auxiliary,
-            _ => panic_with_error!(&env, RegistryError::InvalidStorageCategory),
-        };
+        let cat = Self::storage_category(&env, category);
+        // Counters owned by a sibling contract are not editable by hand,
+        // otherwise an admin could decrement them to escape the quota.
+        if env.storage().instance().has(&Self::writer_key(cat)) {
+            panic_with_error!(&env, RegistryError::UnauthorizedStorageUpdate);
+        }
 
         let quota = Self::get_dao_quota(env.clone(), dao_id);
         let mut fp = Self::get_storage_footprint(env.clone(), dao_id);
@@ -1606,9 +1675,6 @@ impl DaoRegistry {
         new_bytes: u64,
         old_bytes: Option<u64>,
     ) {
-        let quota = Self::get_dao_quota(env.clone(), dao_id);
-        let mut fp = Self::get_storage_footprint(env.clone(), dao_id);
-
         let (entries_delta, bytes_delta) = match old_bytes {
             Some(old_b) => {
                 let delta = if new_bytes >= old_b {
@@ -1620,6 +1686,19 @@ impl DaoRegistry {
             }
             None => (1i32, new_bytes as i64),
         };
+
+        Self::apply_footprint_delta(env, dao_id, category, entries_delta, bytes_delta);
+    }
+
+    fn apply_footprint_delta(
+        env: &Env,
+        dao_id: u64,
+        category: StorageCategory,
+        entries_delta: i32,
+        bytes_delta: i64,
+    ) {
+        let quota = Self::get_dao_quota(env.clone(), dao_id);
+        let mut fp = Self::get_storage_footprint(env.clone(), dao_id);
 
         let new_total_entries = (fp.total_entries as i64 + entries_delta as i64) as u32;
         let new_total_bytes = if bytes_delta >= 0 {
@@ -1683,7 +1762,33 @@ impl DaoRegistry {
         .publish(env);
     }
 
-    fn release_storage_footprint(
+    fn storage_category(env: &Env, category: u32) -> StorageCategory {
+        match category {
+            0 => StorageCategory::Governance,
+            1 => StorageCategory::Voting,
+            2 => StorageCategory::Membership,
+            3 => StorageCategory::Auxiliary,
+            _ => panic_with_error!(env, RegistryError::InvalidStorageCategory),
+        }
+    }
+
+    fn writer_key(category: StorageCategory) -> (Symbol, u32) {
+        (symbol_short!("sw_writer"), category as u32)
+    }
+
+    fn require_storage_writer(env: &Env, category: u32, writer: &Address) -> StorageCategory {
+        Self::bump_instance(env);
+        let cat = Self::storage_category(env, category);
+        let authorized: Option<Address> = env.storage().instance().get(&Self::writer_key(cat));
+        if authorized.as_ref() != Some(writer) {
+            panic_with_error!(env, RegistryError::UnauthorizedStorageUpdate);
+        }
+        // Satisfied automatically when `writer` is the invoking contract.
+        writer.require_auth();
+        cat
+    }
+
+    fn release_footprint_entry(
         env: &Env,
         dao_id: u64,
         category: StorageCategory,

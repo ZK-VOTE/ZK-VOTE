@@ -7,6 +7,19 @@ export default defineConfig(({ mode }) => {
   // Load env file from frontend directory
   const env = loadEnv(mode, process.cwd(), "");
 
+  // Production builds must pin a deploy version so stale caches are flushed.
+  // The GitHub Actions build sets VITE_DEPLOY_VERSION from the commit SHA.
+  if (
+    mode === "production" &&
+    !env.VITE_DEPLOY_VERSION &&
+    !process.env.VITE_DEPLOY_VERSION &&
+    !process.env.GITHUB_SHA
+  ) {
+    throw new Error(
+      "VITE_DEPLOY_VERSION must be set for production builds (use the git commit SHA).",
+    );
+  }
+
   return {
     plugins: [react()],
     // Cross-origin isolation for in-browser proving (#92).
@@ -46,9 +59,16 @@ export default defineConfig(({ mode }) => {
     define: {
       // Add Node.js global polyfill for browser
       global: "globalThis",
+      // Commit SHA attached to error reports (#1091).
+      "import.meta.env.VITE_RELEASE": JSON.stringify(
+        env.VITE_RELEASE || env.GITHUB_SHA || "",
+      ),
       // Explicitly inject env vars for import.meta.env
       "import.meta.env.VITE_RELAYER_URL": JSON.stringify(
         env.VITE_RELAYER_URL || "http://localhost:3001",
+      ),
+      "import.meta.env.VITE_DEPLOY_VERSION": JSON.stringify(
+        env.VITE_DEPLOY_VERSION || process.env.GITHUB_SHA || `dev-${Date.now()}`,
       ),
     },
     resolve: {
@@ -68,6 +88,9 @@ export default defineConfig(({ mode }) => {
       },
     },
     build: {
+      // Off by default: any .map left in dist/ is publicly downloadable. The
+      // deploy job turns it on, uploads the maps privately, then deletes them.
+      sourcemap: env.BUILD_SOURCEMAPS === "true" ? "hidden" : false,
       rollupOptions: {
         output: {
           manualChunks: {
