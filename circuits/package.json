@@ -12,6 +12,7 @@
     "compile": "../scripts/compile-circuits.sh",
     "compile:docker": "../scripts/compile-circuits.sh --docker",
     "compile:direct": "circom vote.circom --r1cs --wasm --sym -o build",
+    "verify:vote-correspondence": "mkdir -p build/formal-vote && circom vote.circom --r1cs --wasm --sym -o build/formal-vote -l node_modules && node ../scripts/ci/check-vote-circuit-correspondence.mjs build/formal-vote/correspondence-manifest.json",
     "compile:qv": "circom quadratic_vote_main.circom --r1cs --wasm --sym -o build/quadratic_vote",
     "compile:weighted-vote": "circom weighted_vote.circom --r1cs --wasm --sym -o build/weighted_vote",
     "compile:pedersen-commitment": "circom test/pedersen_commitment_test.circom --r1cs --wasm --sym -o build/pedersen_test",

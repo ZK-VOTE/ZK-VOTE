@@ -90,6 +90,7 @@ import {
   proofVerificationDuration,
   proofValidationErrors,
   proofSubmissionsTotal,
+  voteNullifierConflictsTotal,
   relayAttemptsTotal,
   relayDuration,
   relayErrors,
@@ -544,6 +545,7 @@ function respondToVoteExecution(
     }
 
     votesProcessed.inc({ status: "success" });
+    proofSubmissionsTotal.inc({ status: "confirmed" });
     log("info", "vote_success", {
       txHash: sendResult.hash,
       daoId,
@@ -562,6 +564,7 @@ function respondToVoteExecution(
   }
 
   votesProcessed.inc({ status: "failed" });
+  proofSubmissionsTotal.inc({ status: "failed" });
   log("error", "vote_failed", {
     txHash: sendResult.hash,
     status: result.status,
@@ -731,6 +734,7 @@ router.post(
         proposalId,
       });
       offlineRetryTotal.inc({ type: "vote", status: "conflict" });
+      voteNullifierConflictsTotal.inc();
       return res.status(409).json({
         ok: false,
         error: "Nullifier already used: vote already recorded",
@@ -1003,6 +1007,11 @@ router.post(
         updateVoteSubmission(idempotencyKey, "failed");
       }
       votesProcessed.inc({ status: "error" });
+      proofSubmissionsTotal.inc({
+        status: (err as Error).message?.includes("SIMULATION_FAILED:VOTE_REJECTED")
+          ? "rejected"
+          : "error",
+      });
       log("error", "vote_exception", {
         message: (err as Error).message,
         stack: (err as Error).stack,

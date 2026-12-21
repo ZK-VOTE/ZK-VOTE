@@ -103,13 +103,38 @@ pub fn assert_in_field(env: &Env, value: &U256) {
 }
 ```
 
-**Vote Circuit Public Signals (5 total):**
+**Vote Circuit Public Signals (6 total, in verifier order):**
 
-1. `nullifier` - Must be non-zero AND < r
-2. `root` - Merkle tree root, must be < r
+1. `root` - Merkle tree root, must be < r
+2. `nullifier` - Must be non-zero AND < r
 3. `dao_id` - DAO identifier (u64, always < r)
 4. `proposal_id` - Proposal identifier (u64, always < r)
-5. `vote_choice` - Boolean encoded as 0 or 1 (always < r)
+5. `vote_choice` - Candidate index; constrained to 32 bits and `< num_candidates`
+6. `num_candidates` - Candidate count; constrained to 32 bits and bound to the election configuration
+
+The canonical public-input order is `[root, nullifier, daoId, proposalId,
+voteChoice, numCandidates]`. `voteChoice` is not generally boolean for a
+multi-candidate proposal. The circuit also constrains the 32-bit integer ranges
+of `voteChoice` and `numCandidates`; the contract independently validates the
+proof signals and election values.
+
+## Verification boundaries for circuit soundness
+
+The verification layers have distinct responsibilities:
+
+| Layer | Responsibility | Not established by this layer |
+|---|---|---|
+| TLA+ | System transitions, state invariants, protocol/liveness model | Circom arithmetic constraint soundness |
+| Coq | Explicit properties of the modeled vote relation | Equivalence to compiled R1CS, Poseidon, or Groth16 |
+| Circom/R1CS | Compiled circuit constraints and signal layout | Intended policy correctness from compilation alone |
+| Groth16 | Proof verification against a specific VK and public inputs | That the circuit relation matches policy |
+| Soroban | On-chain proof, state, and authorization enforcement | Correct deployment/VK provenance without artifact verification |
+| Integration tests | Exercised end-to-end topology and failure behavior | Unbounded mathematical correctness |
+| Monitoring | Operational detection | Prevention or formal proof |
+
+See `formal-model/VOTE-CIRCUIT-COVERAGE.md` for exact Coq coverage, source
+mapping, and limitations. Existing TLA+ results must not be described as proof
+of the vote circuit's constraints.
 
 **Backend Validation:**
 

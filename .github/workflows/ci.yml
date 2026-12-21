@@ -175,6 +175,8 @@ jobs:
         run: npm ci
       - name: Shared message-origin policy parity
         run: npm run origins:check
+      - name: Verify deployed backend route and scheduler wiring
+        run: node ../scripts/ci/check-backend-wiring.mjs
       - name: Enforce lockfile integrity
         run: npm ci --ignore-scripts --audit=false
       - name: Run tests (including .test.ts files)
@@ -240,6 +242,12 @@ jobs:
           git diff --exit-code -- openapi.json src/generated/api-types.ts || (echo '::error::OpenAPI or generated API types are stale. Run npm run docs:generate and commit both artifacts.' && exit 1)
       - name: Enforce bounded metric label catalogue
         run: npm run metrics:cardinality
+      - name: Validate Prometheus alert rules
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/monitoring/prometheus:/etc/prometheus:ro" \
+            prom/prometheus:v3.5.0 \
+            promtool check rules /etc/prometheus/zkvote-alerts.yml
       - name: Check config schema and .env.example are in sync
         run: |
           npm run config:generate && git diff --exit-code .env.example || (echo '::error::.env.example is out of sync! Run: npm run config:generate' && exit 1)
@@ -251,6 +259,8 @@ jobs:
           npm run migrate:up
           npm run db:generate-types
           git diff --exit-code src/generated/db-types.ts || (echo '::error::db-types.ts is out of sync with migrations! Run: npm run migrate:up && npm run db:generate-types' && exit 1)
+      - name: Check SQLite/Postgres migration parity
+        run: npm run migrate:parity
       - name: Security audit
         run: npm run audit:check
       - name: Build verification
@@ -290,6 +300,18 @@ jobs:
           sudo chmod +x /usr/local/bin/circom
       - name: Install dependencies
         run: npm ci
+      - name: Compile vote R1CS and enforce source correspondence guard
+        run: npm run verify:vote-correspondence
+      - name: Upload compiled vote relation artifacts and hashes
+        uses: actions/upload-artifact@v4
+        with:
+          name: vote-circuit-correspondence
+          path: |
+            circuits/build/formal-vote/vote.r1cs
+            circuits/build/formal-vote/vote_js/vote.wasm
+            circuits/build/formal-vote/vote.sym
+            circuits/build/formal-vote/correspondence-manifest.json
+          retention-days: 30
       - name: Verify exact dependency pinning
         run: |
           node -e "

@@ -20,6 +20,7 @@ import {
   daoReconciliationLastOk,
   serviceLastRunTime,
   backupAgeSeconds,
+  jobSchedulerRunsTotal,
 } from "./metrics.js";
 
 const logger = createLogger("job-scheduler");
@@ -85,6 +86,7 @@ export class JobScheduler {
   }> {
     if (this.running) {
       logger.debug("job_scheduler_skip_concurrent_tick");
+      jobSchedulerRunsTotal.inc({ outcome: "skipped" });
       return { cleanedSessions: 0, tokenMaintenance: null, rateLimitKeys: 0 };
     }
 
@@ -114,11 +116,16 @@ export class JobScheduler {
         logger.debug("durable_job_queue_unavailable", { error: (err as Error).message });
       }
 
+      jobSchedulerRunsTotal.inc({ outcome: "success" });
+
       return {
         cleanedSessions,
         tokenMaintenance,
         rateLimitKeys,
       };
+    } catch (err) {
+      jobSchedulerRunsTotal.inc({ outcome: "failure" });
+      throw err;
     } finally {
       this.running = false;
     }

@@ -21,10 +21,21 @@ import { ClusterRateLimitStore } from "../services/cluster.js";
 import {
   membershipRegistrationLimited,
   rate_limit_store_size,
+  rateLimitRejectionsTotal,
 } from "../services/metrics.js";
 import { isCriticalRequest } from "../priority/priorityConfig.js";
 
 const isTestMode = process.env.RELAYER_TEST_MODE === "true";
+const METRIC_LIMITER_LABELS = new Set([
+  "vote",
+  "query",
+  "ipfsUpload",
+  "ipfsRead",
+  "payment",
+  "claim",
+  "commitment-registration",
+  "other",
+]);
 
 // Maximum tracked keys per limiter before LRU eviction (#598). Bounded so a
 // per-IP flood cannot grow the default MemoryStore without limit and OOM the
@@ -301,6 +312,9 @@ function makeHandler(name: string, message: string) {
       : 60;
 
     recordBlocked(name);
+    rateLimitRejectionsTotal.inc({
+      limiter: METRIC_LIMITER_LABELS.has(name) ? name : "other",
+    });
     log("warn", "rate_limit_exceeded", { limiter: name, path: req.path });
 
     res.status(429).json({

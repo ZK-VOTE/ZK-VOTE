@@ -116,9 +116,24 @@ template Vote(levels) {
     // Constrain computed nullifier to match public nullifier
     nullifier === nullifierHasher.out;
 
+    // The contract rejects zero nullifiers. Enforce the same condition in
+    // the circuit so the modeled vote relation cannot admit a witness that
+    // is guaranteed to fail on-chain.
+    component nullifierIsZero = IsZero();
+    nullifierIsZero.in <== nullifier;
+    nullifierIsZero.out === 0;
+
     // 4. Verify candidate index is within bounds: voteChoice < numCandidates
-    // Uses 32-bit LessThan comparator from circomlib.
-    // This prevents a voter from proving a vote for a non-existent candidate.
+    // LessThan(32) alone does not establish that either input is a 32-bit
+    // integer in the BN254 field. Explicit decompositions prevent field-wrap
+    // witnesses (e.g. values outside the intended integer range).
+    component voteChoiceBits = Num2Bits(32);
+    voteChoiceBits.in <== voteChoice;
+    component numCandidatesBits = Num2Bits(32);
+    numCandidatesBits.in <== numCandidates;
+
+    // Uses the 32-bit LessThan comparator from circomlib. This prevents a
+    // voter from proving a vote for a non-existent candidate.
     component validChoice = LessThan(32);
     validChoice.in[0] <== voteChoice;
     validChoice.in[1] <== numCandidates;

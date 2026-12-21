@@ -338,6 +338,20 @@ export const serviceRunning = new Gauge({
   registers: [register],
 });
 
+export const jobSchedulerRunsTotal = new Counter({
+  name: "zkvote_job_scheduler_runs_total",
+  help: "Job scheduler ticks by bounded outcome",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+
+export const rateLimitRejectionsTotal = new Counter({
+  name: "zkvote_rate_limit_rejections_total",
+  help: "Requests rejected by a configured rate limiter",
+  labelNames: ["limiter"] as const,
+  registers: [register],
+});
+
 // ============================================
 // BUSINESS METRICS
 // ============================================
@@ -370,8 +384,14 @@ export const proofValidationErrors = new Counter({
 
 export const proofSubmissionsTotal = new Counter({
   name: "zkvote_proof_submissions_total",
-  help: "Total vote proof submissions, by outcome",
+  help: "Proof-backed vote submission outcomes (confirmed, failed, rejected, or error)",
   labelNames: ["status"] as const,
+  registers: [register],
+});
+
+export const voteNullifierConflictsTotal = new Counter({
+  name: "zkvote_vote_nullifier_conflicts_total",
+  help: "Vote requests rejected because the election-scoped nullifier was already recorded",
   registers: [register],
 });
 
