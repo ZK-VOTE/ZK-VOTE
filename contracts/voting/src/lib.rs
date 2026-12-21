@@ -2904,7 +2904,19 @@ impl Voting {
             .unwrap_or(CurveId::Bn254)
     }
 
-    /// Set verification key for a DAO (admin only)
+    /// Set verification key for a DAO (admin only).
+    ///
+    /// Note (#514): this is a direct, untimelocked admin call — it bypasses
+    /// the governed path in `contracts/circuit-registry` (`set_vk_upgrade_params`
+    /// plus the timelock/quorum enforced before `set_vk_from_registry` below
+    /// is reachable). A DAO admin can still call this directly to swap in a
+    /// VK with no proposal window, regardless of how the registry's timelock
+    /// is configured for that DAO. Anyone relying on the registry's timelock
+    /// as a security boundary needs the DAO to also not have a live, trusted
+    /// call path to this function — that isn't enforced at the contract
+    /// level today. (`contracts/voting/src/admin.rs` has a duplicate,
+    /// uncompiled copy of this function with no `mod admin;` declaration
+    /// anywhere in this crate — it's dead code, not a second live entrypoint.)
     pub fn set_vk(env: Env, dao_id: u64, vk: VerificationKey, admin: Address) {
         Self::bump_instance(&env);
         Self::require_not_paused(&env);
