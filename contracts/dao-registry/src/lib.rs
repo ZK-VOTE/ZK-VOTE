@@ -910,6 +910,12 @@ impl DaoRegistry {
     /// Cannot create DAOs for other people - you can only create your own DAO.
     /// - `members_can_propose`: if true, any member can create proposals; if false, only admin
     /// - `metadata_cid`: optional IPFS CID for extended metadata (description, images, links)
+    ///
+    /// Note on spam cost: unlike a free backend HTTP route, every call here
+    /// is a signed Stellar transaction requiring `creator.require_auth()`
+    /// plus real network fees and the storage-footprint charge below
+    /// (`charge_storage_footprint`) — so mass DAO creation already has a
+    /// real, per-call cost today without a separate XLM staking bond.
     pub fn create_dao(
         env: Env,
         name: String,

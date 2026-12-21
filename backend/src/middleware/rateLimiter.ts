@@ -183,7 +183,16 @@ export interface QuotaOverride {
   windowMs: number;
 }
 
-/** Admin API: write an override that the live limiter reads on every check. */
+/**
+ * Write an override that the live limiter (getOverride below, called from
+ * the token-bucket check on every request) reads on every check — there is
+ * a single `rate_quota_overrides` table, not two separate stores, so there
+ * is no split-brain between "what was configured" and "what's enforced".
+ * The only caller today is reloadQuotaOverridesFromConfig at startup/reload
+ * from QUOTA_OVERAGE_JSON; there is currently no HTTP admin route wired up
+ * to call this at runtime, so an operator who wants to change a quota still
+ * needs a config change + reload, not a live PUT.
+ */
 export function setQuotaOverride(
   subjectKey: string,
   bucket: RateLimitBucket,
