@@ -5966,3 +5966,161 @@ fn test_legacy_entrypoint_relayer_opt_in() {
     );
     assert!(voting.is_nullifier_used(&1u64, &proposal_id, &nullifier));
 }
+
+// ── Anonymous delegation tests (issue #854 / ZV-002) ─────────────────────────
+
+fn make_u256(env: &Env, v: u128) -> U256 {
+    U256::from_u128(env, v)
+}
+
+fn setup_delegation_env() -> (Env, Address) {
+    let (env, voting_id, _, _, _, _) = setup_env_with_registry();
+    (env, voting_id)
+}
+
+#[test]
+fn delegation_register_stores_record() {
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0001);
+    let delegate_tag = make_u256(&env, 0xDEAD_BEEF);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("register should succeed");
+
+    let record = voting.get_delegation_record(&1, &1, &commitment);
+    assert!(record.is_some());
+    let r = record.unwrap();
+    assert!(!r.revoked);
+    assert!(!r.used);
+    assert_eq!(r.delegate_tag, delegate_tag);
+}
+
+#[test]
+fn delegation_duplicate_registration_fails() {
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0002);
+    let delegate_tag = make_u256(&env, 0xDEAD_0001);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("first registration should succeed");
+
+    let result = voting.try_register_delegation(&1, &1, &commitment, &delegate_tag);
+    assert!(result.is_err(), "duplicate registration must be rejected");
+}
+
+#[test]
+fn delegation_revoke_blocks_vote() {
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0003);
+    let delegate_tag = make_u256(&env, 0xDEAD_0002);
+    let reclaim_nullifier = make_u256(&env, 0xBEEF_0001);
+    let vote_nullifier = make_u256(&env, 0xBEEF_0002);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("register");
+
+    voting
+        .revoke_delegation(&1, &1, &commitment, &reclaim_nullifier)
+        .expect("revoke should succeed");
+
+    let record = voting.get_delegation_record(&1, &1, &commitment).unwrap();
+    assert!(record.revoked, "record must be marked revoked");
+
+    let result = voting.try_vote_as_delegate(&1, &1, &commitment, &vote_nullifier, &true);
+    assert!(result.is_err(), "vote on revoked commitment must fail");
+}
+
+#[test]
+fn delegation_vote_marks_used_and_prevents_replay() {
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0004);
+    let delegate_tag = make_u256(&env, 0xDEAD_0003);
+    let nullifier = make_u256(&env, 0xBEEF_0010);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("register");
+
+    voting
+        .vote_as_delegate(&1, &1, &commitment, &nullifier, &true)
+        .expect("first vote should succeed");
+
+    let record = voting.get_delegation_record(&1, &1, &commitment).unwrap();
+    assert!(record.used, "commitment must be marked used after vote");
+
+    // Replay with same nullifier must fail.
+    let result = voting.try_vote_as_delegate(&1, &1, &commitment, &nullifier, &false);
+    assert!(result.is_err(), "nullifier replay must be rejected");
+}
+
+#[test]
+fn delegation_double_spend_different_nullifier_blocked() {
+    // A second vote_as_delegate call with a *different* nullifier should still
+    // fail because the commitment is already marked `used`.
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0005);
+    let delegate_tag = make_u256(&env, 0xDEAD_0004);
+    let nullifier_a = make_u256(&env, 0xBEEF_0020);
+    let nullifier_b = make_u256(&env, 0xBEEF_0021);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("register");
+    voting
+        .vote_as_delegate(&1, &1, &commitment, &nullifier_a, &true)
+        .expect("first vote");
+
+    let result = voting.try_vote_as_delegate(&1, &1, &commitment, &nullifier_b, &true);
+    assert!(result.is_err(), "double-spend with new nullifier must fail");
+}
+
+#[test]
+fn delegation_revocation_race_revoke_before_vote() {
+    // Simulate the race: delegator revokes, then delegate tries to vote.
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0006);
+    let delegate_tag = make_u256(&env, 0xDEAD_0005);
+    let reclaim = make_u256(&env, 0xBEEF_0030);
+    let vote_null = make_u256(&env, 0xBEEF_0031);
+
+    voting.register_delegation(&1, &2, &commitment, &delegate_tag).expect("register");
+    // Delegator revokes on proposal 2.
+    voting.revoke_delegation(&1, &2, &commitment, &reclaim).expect("revoke");
+    // Delegate attempt to vote on the same proposal fails.
+    assert!(voting.try_vote_as_delegate(&1, &2, &commitment, &vote_null, &true).is_err());
+}
+
+#[test]
+fn delegation_nullifier_scoped_to_proposal() {
+    // A nullifier spent on proposal 1 must not block voting on proposal 2
+    // (commitments are per-proposal, so they are independent records).
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment_p1 = make_u256(&env, 0xABCD_0010);
+    let commitment_p2 = make_u256(&env, 0xABCD_0011);
+    let tag = make_u256(&env, 0xDEAD_0010);
+    let nullifier = make_u256(&env, 0xBEEF_0040);
+
+    voting.register_delegation(&1, &1, &commitment_p1, &tag).expect("register p1");
+    voting.register_delegation(&1, &2, &commitment_p2, &tag).expect("register p2");
+
+    voting.vote_as_delegate(&1, &1, &commitment_p1, &nullifier, &true).expect("vote p1");
+    // Voting on a different proposal with its own commitment succeeds independently.
+    voting.vote_as_delegate(&1, &2, &commitment_p2, &nullifier, &false).expect("vote p2 must succeed");
+}
