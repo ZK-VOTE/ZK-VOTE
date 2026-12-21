@@ -55,7 +55,7 @@ mod sybil;
 // VDF-gated vote commit–reveal (issue #302)
 mod commit_reveal;
 
-// Anonymous vote delegation / liquid democracy (issue #304 / #854 / ZV-002).
+// Anonymous vote delegation / liquid democracy (issue #304 / #1052)
 mod delegation;
 
 const TREE_CONTRACT: Symbol = symbol_short!("tree");
