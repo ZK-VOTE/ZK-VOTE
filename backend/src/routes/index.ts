@@ -29,6 +29,7 @@ import authRoutes from "./auth.js";
 import quadraticRoutes from "./quadratic.js";
 import metricsRoutes from "./metrics.js";
 import remediationRoutes from "./remediation.js";
+import disputeRoutes from "./disputes.js";
 import novaRoutes from "./nova.js";
 import adminRoutes from "./admin.js";
 import thresholdRoutes from "./threshold.js";
@@ -73,6 +74,7 @@ export {
   quadraticRoutes,
   metricsRoutes,
   remediationRoutes,
+  disputeRoutes,
   novaRoutes,
   adminRoutes,
   thresholdRoutes,
@@ -109,6 +111,7 @@ const ROUTERS: Readonly<Record<string, Router | RequestHandler>> = {
   health: healthRoutes,
   analytics: analyticsRoutes,
   remediation: remediationRoutes,
+  disputes: disputeRoutes,
   admin: adminRoutes,
   voting: votingRoutes,
   daos: daoRoutes,
