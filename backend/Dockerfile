@@ -1,5 +1,10 @@
 # zkvote-backend — hardened multi-stage build.
 # Built ON the box from /opt/apps/zkvote/backend. Frontend is on Pages.
+#
+# Known limitation (#507): this build is pinned (package-lock.json / Cargo.lock)
+# but not yet SLSA-provenance-attested or independently verified reproducible —
+# that needs a dedicated CI pipeline (sigstore signing, SBOM generation/attestation,
+# a from-scratch rebuild-and-diff check), which is out of scope for a single PR.
 
 # ---- builder ----
 # Pinned to Node 24 to match package.json engines + .nvmrc (#599, #1078). Mixing
