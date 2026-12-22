@@ -118,9 +118,10 @@ const envSchema = z.object({
   RELAYER_BREAK_GLASS_SECRET: z.string().min(32).optional(),
   FRIENDBOT_URL: z.string().url().optional(),
   RELAYER_SIGNER_TYPE: z
-    .enum(["local", "aws_kms", "gcp_kms", "pkcs11"])
+    .enum(["local", "aws_kms", "gcp_kms", "pkcs11", "threshold"])
     .default("local"),
   RELAYER_PUBLIC_KEY: z.string().optional(),
+  RELAYER_THRESHOLD_PARTICIPANTS: z.string().optional(),
   KMS_KEY_ID: z.string().optional(),
   KMS_REGION: z.string().optional(),
   KMS_PROVIDER: z.string().optional(),
@@ -625,6 +626,7 @@ export const config = {
   friendbotUrl: validatedEnv.FRIENDBOT_URL,
   relayerSignerType: validatedEnv.RELAYER_SIGNER_TYPE,
   relayerPublicKey: validatedEnv.RELAYER_PUBLIC_KEY,
+  relayerThresholdParticipants: validatedEnv.RELAYER_THRESHOLD_PARTICIPANTS,
   kmsKeyId: validatedEnv.KMS_KEY_ID,
   kmsRegion: validatedEnv.KMS_REGION,
   kmsProvider: validatedEnv.KMS_PROVIDER,

@@ -108,6 +108,9 @@ export const configSchema = z
 
     RELAYER_SECRET_KEY: optionalString
       .describe("Stellar secret key for the relayer account (kept in Vault/Fly secrets)"),
+    RELAYER_THRESHOLD_PARTICIPANTS: optionalString.describe(
+      "JSON array of three Vault Transit participant descriptors; required in threshold signer mode",
+    ),
 
     // ── Contract IDs ────────────────────────────────────────────
     VOTING_CONTRACT_ID: stellarContractId.describe(
@@ -414,6 +417,7 @@ export function validateConfig(
     // Auth
     relayerAuthToken: raw.RELAYER_AUTH_TOKEN,
     relayerSecretKey: raw.RELAYER_SECRET_KEY,
+    relayerThresholdParticipants: raw.RELAYER_THRESHOLD_PARTICIPANTS,
 
     // Contract IDs
     votingContractId: raw.VOTING_CONTRACT_ID,
@@ -555,6 +559,7 @@ export interface ValidatedConfig {
   // Auth
   relayerAuthToken: string;
   relayerSecretKey: string | undefined;
+  relayerThresholdParticipants: string | undefined;
 
   // Contract IDs
   votingContractId: string;
@@ -691,6 +696,7 @@ export function generateEnvExample(): string {
     "Authentication (REQUIRED)": [
       { key: "RELAYER_AUTH_TOKEN", description: "Shared secret for write endpoints (min 32 chars)", default: "REPLACE_ME_WITH_SECURE_TOKEN_MIN_32_CHARS", required: true },
       { key: "RELAYER_SECRET_KEY", description: "Stellar relayer secret key (from Vault/Fly secrets)", default: "(from secrets backend)", required: false },
+      { key: "RELAYER_THRESHOLD_PARTICIPANTS", description: "JSON array of three Vault Transit participant descriptors", default: "(required when RELAYER_SIGNER_TYPE=threshold)", required: false },
     ],
     "Contract IDs (REQUIRED)": [
       { key: "VOTING_CONTRACT_ID", description: "Voting contract address", default: "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", required: true },

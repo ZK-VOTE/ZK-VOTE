@@ -780,6 +780,13 @@ export const relayerSigningTierTotal = new Counter({
   registers: [register],
 });
 
+export const relayerThresholdSigningTotal = new Counter({
+  name: "zkvote_relayer_threshold_signing_total",
+  help: "Threshold relayer signing attempts by bounded quorum outcome",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+
 export const relayerSigningHalted = new Gauge({
   name: "zkvote_relayer_signing_halted",
   help: "1 while a co-signer halt is stopping all non-sweep relayer signing",

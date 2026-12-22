@@ -660,3 +660,46 @@ When voters reuse raw `(secret, salt)` pairs across multiple DAOs:
 3. **Client-Side Enforcement & Migration**:
    Frontend `derivePerDaoCredentials` derives credentials per DAO automatically, while standalone un-bound generation is marked deprecated. Rotation protocols allow members to register fresh per-DAO commitments without linkability carryover.
 
+## Relayer Treasury-Key Compromise: 2-of-3 Signer Mitigation
+
+### Threat
+
+The legacy local relayer model places a complete Stellar account secret in one
+runtime secret (`RELAYER_SECRET_KEY`). An attacker who obtains it can authorize
+payments or swaps until the account's signer weights are changed or its funds
+are moved. API rate limits and request authentication do not constrain a thief
+signing directly with that key.
+
+### Threshold-mode controls
+
+- In `RELAYER_SIGNER_TYPE=threshold`, the backend gathers signatures from three
+  distinct Vault Transit/HSM participants and accepts only two valid signatures
+  over the exact Stellar transaction hash.
+- The Stellar account must have master weight 0, each participant at weight 1,
+  and low/medium/high thresholds set to 2. This account configuration is part
+  of the security boundary; backend quorum code alone cannot prevent a legacy
+  master key from signing if its on-chain weight remains nonzero.
+- Each Vault token is mounted from a separate permission-restricted file and
+  policy-scoped to one signing key. Remote errors, malformed signatures,
+  invalid signatures, wrong source accounts, and unavailable quorum fail
+  closed. `zkvote_relayer_threshold_signing_total` and
+  `ZKVoteRelayerThresholdQuorumUnavailable` expose quorum failures without
+  unbounded metric labels.
+- One participant key compromise yields at most one account signer weight and
+  is insufficient to authorize a transaction. Compromise of two participant
+  credentials, Vault/HSM administration spanning two custodians, or a change to
+  account signer weights remains sufficient to drain funds.
+
+### Scope and residual limitation
+
+The implementation coordinates Stellar-native 2-of-3 multisignatures; it does
+**not** implement Shamir secret sharing or a FROST DKG. Custodians hold separate
+complete Ed25519 keys, not mathematical shares of one key. This is a supported
+Stellar authorization threshold and avoids reconstructing a single hot secret,
+but DKG ceremony automation and independent on-chain configuration verification
+remain operational requirements. Production rollout must confirm the signer
+weights on the intended network and remove the old master secret from runtime
+and secret storage. No production access-log or Horizon transaction-hash audit
+is implied by the code-level tests; incident response must compare retained
+access logs and Horizon records for the affected account and time window.
+

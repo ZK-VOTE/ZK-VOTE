@@ -128,6 +128,16 @@ groups:
           summary: Possible fee surge delaying vote inclusion
           description: Fee/congestion RPC errors rising; surge-aware feeEstimator should be bumping priority fees. Check feeStats p99 spread and fee-bump queue.
 
+      - alert: ZKVoteRelayerThresholdQuorumUnavailable
+        expr: increase(zkvote_relayer_threshold_signing_total{outcome="quorum_unavailable"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: zkvote-relayer
+        annotations:
+          summary: Relayer threshold signing quorum unavailable
+          description: Fewer than two valid Vault/HSM signatures were available. Payments and swaps are correctly fail-closed; restore at least two independent custody participants and inspect Vault/HSM audit logs.
+
       # ── Network-reset detection (SPIKE-100 / #766) ──────────────────────
       #
       # A Stellar network reset (testnet wipe, ledger-sequence rollback) looks

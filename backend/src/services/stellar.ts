@@ -10,7 +10,17 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { config, BN254_SCALAR_FIELD } from "../config.js";
 import { log, logger } from "./logger.js";
 import { createCoverTrafficScheduler } from "./cover-traffic.js";
-import { getMetadata, setMetadata } from "./db.js";
+import { getMetadata, setMetadata, getWriteDb } from "./db.js";
+import {
+  SigningPolicy,
+  DEFAULT_TIER_LIMITS,
+  parseCosigners,
+  parseTierLimits,
+} from "./relayer-signing-policy.js";
+import {
+  RelayerRotationOrchestrator,
+  SqliteKeyLifecycleStore,
+} from "./relayer-rotation.js";
 import {
   rpcCallsTotal,
   rpcCallDuration,
@@ -125,7 +135,10 @@ export function createRelayerKeypair(
         "GTESTRELAYERADDRESS000000000000000000000000000000000000",
     };
   }
-  if (config.relayerSignerType === "aws_kms" && config.kmsKeyId && config.relayerPublicKey) {
+  if (
+    (config.relayerSignerType === "aws_kms" && config.kmsKeyId && config.relayerPublicKey) ||
+    (config.relayerSignerType === "threshold" && config.relayerPublicKey)
+  ) {
     return {
       publicKey: () => config.relayerPublicKey!,
     };
@@ -164,12 +177,17 @@ export const relayerKeypair = {
       const hash = (tx as any).hash();
       const sig = (kp as any).signDecorated(hash);
       (tx as any).signatures.push(sig);
+    } else {
+      throw new Error("Active relayer key does not expose synchronous signing; use signTransaction()");
     }
   },
   signDecorated: (hash: Buffer) => {
     const kp = relayerKeyManager.getActiveKeypair() as StellarSdk.Keypair;
     if ("signDecorated" in kp && typeof (kp as any).signDecorated === "function") {
       return (kp as any).signDecorated(hash);
+    }
+    if (!("sign" in kp) || typeof (kp as any).sign !== "function") {
+      throw new Error("Active relayer key does not expose synchronous hash signing");
     }
     const sig = (kp as any).sign(hash);
     const hint = (kp as StellarSdk.Keypair).rawPublicKey().subarray(4 - 4);
@@ -208,7 +226,7 @@ export const activeSigner: StellarSigner = {
   signHash: (hash: Buffer) => {
     const s = relayerKeyManager.getActiveSigner();
     if (s.signHash) return s.signHash(hash);
-    return Buffer.alloc(64);
+    throw new Error("Active relayer signer does not support standalone hash signing");
   },
 };
 
@@ -721,11 +739,6 @@ export class RpcPoolManager {
     );
     if (!recent) await this.checkHealth();
   }
-      // Update Prometheus gauges per endpoint (host only, #749)
-      rpcEndpointLatency.set(
-        { endpoint: normalizeEndpoint(ep.url) },
-        ep.latencyMs / 1000,
-      );
 
   /**
    * Read state that feeds a proof witness from up to `quorum` fresh
@@ -820,7 +833,11 @@ export class RpcPoolManager {
     const results = this.endpoints.map((ep) => this.statusOf(ep, tip));
     for (const ep of results) {
       const labels = { dependency: "soroban_rpc", endpoint: endpointLabel(ep.url) };
-      rpcEndpointLatency.set({ url: ep.url }, ep.latencyMs / 1000);
+      // Host-only label: full URLs are banned by the cardinality guard (#749).
+      rpcEndpointLatency.set(
+        { endpoint: normalizeEndpoint(ep.url) },
+        ep.latencyMs / 1000,
+      );
       endpointHealthy.set(labels, ep.healthy ? 1 : 0);
       if (ep.lagLedgers !== null) endpointLedgerLag.set(labels, ep.lagLedgers);
     }
