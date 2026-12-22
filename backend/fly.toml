@@ -13,8 +13,25 @@ primary_region = "sjc"
   # Non-sensitive config - secrets set via `fly secrets set`
   SOROBAN_RPC_URL = "https://rpc-futurenet.stellar.org"
   NETWORK_PASSPHRASE = "Test SDF Future Network ; October 2022"
-  DA_REQUIRED = "true"
-  ZK_VOTE_DB_PATH = "/app/data/zkvote.db"
+  # Matches [[vm]] memory below; used by the memory monitor to compute
+  # usage ratio and trigger a graceful restart before the container OOMs.
+  MEMORY_LIMIT_MB = "512"
+
+# SIGTERM is drained by index.ts's gracefulShutdown() (in-flight requests
+# finish, background services stop, then the process exits). kill_timeout
+# must exceed that internal drain timeout (25s) or Fly will SIGKILL first.
+kill_signal = "SIGTERM"
+kill_timeout = "35s"
+
+[deploy]
+  # Rolling deploy: the new machine must pass its health checks before the
+  # old one is stopped, so there's no window with zero healthy instances.
+  # release_command runs migration status check before deployment finishes.
+  strategy = "rolling"
+  # Hermetic release gate (#599): migration parity check PLUS a native ABI
+  # smoke test so a cached Node 20 better_sqlite3.node layer fails the release
+  # instead of serving 500s from /health at runtime.
+  release_command = "node --enable-source-maps dist/services/migrate.js status && node -e \"require('better-sqlite3'); console.log('release ABI smoke ok')\""
 
 [http_service]
   internal_port = 8080
@@ -30,6 +47,14 @@ primary_region = "sjc"
   grace_period = "10s"
   method = "GET"
   path = "/health"
+
+# Prometheus metrics endpoint check
+[[http_service.checks]]
+  interval = "15s"
+  timeout = "5s"
+  grace_period = "10s"
+  method = "GET"
+  path = "/metrics"
 
 [mounts]
   source = "zkvote_data"

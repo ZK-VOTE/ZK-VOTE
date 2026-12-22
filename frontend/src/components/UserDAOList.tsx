@@ -169,7 +169,7 @@ export default function UserDAOList({
         </h2>
         <div className="flex items-center justify-center py-8">
           <LoadingSpinner size="md" />
-          <span className="ml-3 text-muted-foreground">
+          <span className="ms-3 text-muted-foreground">
             Loading your DAOs...
           </span>
         </div>
@@ -218,7 +218,7 @@ export default function UserDAOList({
         Your DAOs ({filteredDaos.length})
       </h2>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {filteredDaos.map((dao) => (
           <DAOCard
             key={dao.id}

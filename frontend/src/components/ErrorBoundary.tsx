@@ -1,6 +1,7 @@
 import { Component } from "react";
 import type { ErrorInfo, ReactNode } from "react";
 import { Button } from "./ui/Button";
+import { reportError } from "../lib/error-reporting/reporter";
 
 interface Props {
   children: ReactNode;
@@ -30,6 +31,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error("ErrorBoundary caught an error:", error, errorInfo);
+    reportError(error, { mechanism: "react-boundary", componentStack: errorInfo.componentStack ?? undefined });
     this.setState({ errorInfo });
   }
 
@@ -59,8 +61,8 @@ export class ErrorBoundary extends Component<Props, State> {
               </p>
             </div>
 
-            {process.env.NODE_ENV === "development" && this.state.error && (
-              <div className="text-left bg-destructive/10 border border-destructive/20 rounded-lg p-4 overflow-auto max-h-48">
+            {import.meta.env.DEV && this.state.error && (
+              <div className="text-start bg-destructive/10 border border-destructive/20 rounded-lg p-4 overflow-auto max-h-48">
                 <p className="font-mono text-sm text-destructive">
                   {this.state.error.message}
                 </p>

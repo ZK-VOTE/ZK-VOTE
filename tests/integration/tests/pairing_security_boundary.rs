@@ -20,6 +20,9 @@ use membership_sbt::MembershipSbtClient;
 use membership_tree::MembershipTreeClient;
 use voting::{Proof, VerificationKey, VoteMode, VotingClient};
 
+// `set_vk` needs an MPC attestation source; without one it panics before
+// the test asserts anything. See zkvote_integration_tests::test_support.
+use zkvote_integration_tests::test_support::attach_transcript_registry;
 fn hex_to_bytes<const N: usize>(env: &Env, hex: &str) -> BytesN<N> {
     let bytes = hex::decode(hex).expect("invalid hex");
     assert_eq!(bytes.len(), N, "hex string wrong length");
@@ -36,7 +39,7 @@ fn hex_str_to_u256(env: &Env, hex: &str) -> U256 {
 
 fn get_real_proof(env: &Env) -> Proof {
     // Real proof from circuits/build/proof_soroban.json (BIG-ENDIAN)
-    // Generated for 5 public signals: root, nullifier, daoId, proposalId, voteChoice
+    // Generated for 6 public signals: root, nullifier, daoId, proposalId, voteChoice, numCandidates
     Proof {
         a: hex_to_bytes(
             env,
@@ -55,13 +58,14 @@ fn get_real_proof(env: &Env) -> Proof {
 
 fn get_valid_vk(env: &Env) -> VerificationKey {
     // Valid VK from circuits/build/verification_key_soroban.json (BIG-ENDIAN)
-    // Updated for 5 public signals (commitment removed) - 6 IC elements
+    // Updated for 6 public signals (commitment removed, numCandidates added) - 7 IC elements
     let mut ic = Vec::new(env);
     ic.push_back(hex_to_bytes(env, "0386c87c5f77037451fea91c60759229ca390a30e60d564e5ff0f0f95ffbd18207683040dab753f41635f947d3d13e057c73cb92a38d83400af26019ce24d54f"));
     ic.push_back(hex_to_bytes(env, "0b8de6c132c626e6aa4676f7ca94d9ebeb93375ea3584b6337f9f823ac4157dd0b3de52288f2f4473c0c5041cf9a754decd57e2c0f6b2979d3467a30570c01ea"));
     ic.push_back(hex_to_bytes(env, "139bde66aa5aa4311aca037419840a70fed606a0ed112e6686e1feb44183672d0e56114fa301c02ab1f0baac0973de2759bf26ccbbc594f8627054001f8ad27a"));
     ic.push_back(hex_to_bytes(env, "2a7f1a9e3de9411015b1c5652856bc7a467110344153252026c44ca55f5dca632f0db38e6d0268092cba5ea0b5db9610e45bd8b4aac852527aeb6323c8f09804"));
     ic.push_back(hex_to_bytes(env, "09c5b9b793a6f8098f0ac918aa0a19a75b74e7f1428f726194a48af37da8ac14122edc5b3704f106fa3c095ac74f524032e460179c3e8ecd562ef050c884336a"));
+    ic.push_back(hex_to_bytes(env, "143c06565aad1cacd0ddbc0cfc6dd131c70392d29c16d8c80ed7f62ada52587b13e189e68fe2fe8806b272da3c5762a18b23680cdeda63faef014b7dd6806f21"));
     ic.push_back(hex_to_bytes(env, "143c06565aad1cacd0ddbc0cfc6dd131c70392d29c16d8c80ed7f62ada52587b13e189e68fe2fe8806b272da3c5762a18b23680cdeda63faef014b7dd6806f21"));
 
     VerificationKey {
@@ -80,12 +84,13 @@ fn get_invalid_vk(env: &Env) -> VerificationKey {
     // 100 ≠ 128 → Invalid point
     let mut ic = Vec::new(env);
     // Keep valid IC points (they're not used in alpha computation) - BE encoded
-    // 6 IC elements for 5 public signals
+    // 7 IC elements for 6 public signals
     ic.push_back(hex_to_bytes(env, "0386c87c5f77037451fea91c60759229ca390a30e60d564e5ff0f0f95ffbd18207683040dab753f41635f947d3d13e057c73cb92a38d83400af26019ce24d54f"));
     ic.push_back(hex_to_bytes(env, "0b8de6c132c626e6aa4676f7ca94d9ebeb93375ea3584b6337f9f823ac4157dd0b3de52288f2f4473c0c5041cf9a754decd57e2c0f6b2979d3467a30570c01ea"));
     ic.push_back(hex_to_bytes(env, "139bde66aa5aa4311aca037419840a70fed606a0ed112e6686e1feb44183672d0e56114fa301c02ab1f0baac0973de2759bf26ccbbc594f8627054001f8ad27a"));
     ic.push_back(hex_to_bytes(env, "2a7f1a9e3de9411015b1c5652856bc7a467110344153252026c44ca55f5dca632f0db38e6d0268092cba5ea0b5db9610e45bd8b4aac852527aeb6323c8f09804"));
     ic.push_back(hex_to_bytes(env, "09c5b9b793a6f8098f0ac918aa0a19a75b74e7f1428f726194a48af37da8ac14122edc5b3704f106fa3c095ac74f524032e460179c3e8ecd562ef050c884336a"));
+    ic.push_back(hex_to_bytes(env, "143c06565aad1cacd0ddbc0cfc6dd131c70392d29c16d8c80ed7f62ada52587b13e189e68fe2fe8806b272da3c5762a18b23680cdeda63faef014b7dd6806f21"));
     ic.push_back(hex_to_bytes(env, "143c06565aad1cacd0ddbc0cfc6dd131c70392d29c16d8c80ed7f62ada52587b13e189e68fe2fe8806b272da3c5762a18b23680cdeda63faef014b7dd6806f21"));
 
     VerificationKey {
@@ -117,7 +122,10 @@ fn test_pairing_security_boundary() {
     let admin = Address::generate(&env);
 
     println!("Deploying contracts...\n");
-    let registry_address = env.register(dao_registry::DaoRegistry, ());
+    let registry_address = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let registry_client = DaoRegistryClient::new(&env, &registry_address);
 
     let sbt_address = env.register(membership_sbt::MembershipSbt, (registry_address.clone(),));
@@ -127,6 +135,8 @@ fn test_pairing_security_boundary() {
         membership_tree::MembershipTree,
         (sbt_address.clone(), registry_address.clone()),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_address)
+        .set_storage_writer(&2, &tree_address);
     let tree_client = MembershipTreeClient::new(&env, &tree_address);
 
     let voting_address = env.register(
@@ -137,6 +147,11 @@ fn test_pairing_security_boundary() {
             admin.clone(),
         ),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_address)
+        .set_storage_writer(&1, &voting_address);
+
+    // Attestation source for `set_vk` (see test_support module docs).
+    attach_transcript_registry(env.clone(), &voting_address);
     let voting_client = VotingClient::new(&env, &voting_address);
 
     println!("Creating DAO...\n");

@@ -1,6 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Buffer } from "buffer";
-import { initializeContractClients } from "../lib/contracts";
+import { getZkVoteClient } from "../lib/client";
 import { getReadOnlyVoting } from "../lib/readOnlyContracts";
 import { calculateNullifier } from "../lib/zkproof";
 import { getZKCredentials } from "../lib/zk";
@@ -18,7 +17,7 @@ export interface Proposal {
   voteMode: "Fixed" | "Trailing";
   endTime: number;
   vkVersion?: number | null;
-  daRoot?: string | null;
+  isPendingVote?: boolean;
 }
 
 interface LoadProposalParams {
@@ -34,7 +33,7 @@ async function loadProposal({
 }: LoadProposalParams): Promise<Proposal | null> {
   try {
     const votingClient: VotingClient = publicKey
-      ? initializeContractClients(publicKey).voting
+      ? getZkVoteClient(publicKey).voting
       : getReadOnlyVoting();
 
     const proposalResult = await votingClient.get_proposal({
@@ -43,19 +42,6 @@ async function loadProposal({
     });
 
     const proposal = proposalResult.result;
-
-    let daRoot: string | null = null;
-    try {
-      const daResult = await votingClient.get_proposal_da({
-        dao_id: BigInt(daoId),
-        proposal_id: BigInt(proposalId),
-      });
-      daRoot = daResult.result?.da_root
-        ? Buffer.from(daResult.result.da_root).toString("hex")
-        : null;
-    } catch (error) {
-      console.warn("Failed to load on-chain DA commitment:", error);
-    }
 
     // Check if user has already voted
     let hasVoted = false;
@@ -95,7 +81,6 @@ async function loadProposal({
       endTime: Number(proposal.end_time),
       vkVersion:
         proposal.vk_version !== undefined ? Number(proposal.vk_version) : null,
-      daRoot,
     };
   } catch {
     return null;
@@ -108,7 +93,7 @@ async function fetchProposals(
 ): Promise<Proposal[]> {
   // Get proposal count from contract
   const votingClient: VotingClient = publicKey
-    ? initializeContractClients(publicKey).voting
+    ? getZkVoteClient(publicKey).voting
     : getReadOnlyVoting();
 
   let proposalCount = 5; // Default fallback
@@ -166,4 +151,58 @@ export function useInvalidateProposals() {
       queryKey: queryKeys.proposals.list(daoId),
     });
   };
+}
+
+export function useOptimisticVote() {
+  const queryClient = useQueryClient();
+
+  const setOptimisticVote = (
+    daoId: number,
+    proposalId: number,
+    choice: boolean,
+  ) => {
+    const queryKey = queryKeys.proposals.list(daoId);
+
+    // Save previous state to be able to revert
+    const previousProposals = queryClient.getQueryData<Proposal[]>(queryKey);
+
+    // Optimistically update
+    queryClient.setQueryData<Proposal[]>(queryKey, (old) => {
+      if (!old) return old;
+      return old.map((p) => {
+        if (p.id === proposalId) {
+          return {
+            ...p,
+            hasVoted: true,
+            isPendingVote: true,
+            yesVotes: choice ? p.yesVotes + 1 : p.yesVotes,
+            noVotes: !choice ? p.noVotes + 1 : p.noVotes,
+          };
+        }
+        return p;
+      });
+    });
+
+    // Return a revert function
+    return () => {
+      if (previousProposals) {
+        queryClient.setQueryData(queryKey, previousProposals);
+      }
+    };
+  };
+
+  const clearPendingVote = (daoId: number, proposalId: number) => {
+    const queryKey = queryKeys.proposals.list(daoId);
+    queryClient.setQueryData<Proposal[]>(queryKey, (old) => {
+      if (!old) return old;
+      return old.map((p) => {
+        if (p.id === proposalId) {
+          return { ...p, isPendingVote: false };
+        }
+        return p;
+      });
+    });
+  };
+
+  return { setOptimisticVote, clearPendingVote };
 }

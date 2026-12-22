@@ -11,6 +11,8 @@ use membership_sbt::MembershipSbtClient;
 use membership_tree::MembershipTreeClient;
 use voting::{VoteMode, VotingClient};
 
+
+
 #[test]
 #[ignore]
 fn stress_many_proposals_and_members() {
@@ -18,11 +20,16 @@ fn stress_many_proposals_and_members() {
     env.mock_all_auths();
     env.cost_estimate().budget().reset_unlimited();
 
-    let registry_id = env.register(dao_registry::DaoRegistry, ());
+    let registry_id = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let sbt_id = env.register(membership_sbt::MembershipSbt, (registry_id.clone(),));
     let tree_id = env.register(membership_tree::MembershipTree, (sbt_id.clone(),));
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&2, &tree_id);
     let guardian = Address::generate(&env);
     let voting_id = env.register(voting::Voting, (tree_id.clone(), registry_id.clone(), guardian));
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
 
     let registry = DaoRegistryClient::new(&env, &registry_id);
     let sbt = MembershipSbtClient::new(&env, &sbt_id);

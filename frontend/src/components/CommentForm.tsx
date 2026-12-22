@@ -23,9 +23,12 @@ import {
   calculateNullifier,
   type VoteProofInput,
 } from "../lib/zkproof";
+import { fetchWithProgress } from "../lib/fetchWithProgress";
 import { getMerklePath } from "../lib/merkletree";
-import { initializeContractClients } from "../lib/contracts";
+import { getZkVoteClient } from "../lib/client";
 import { relayerFetch } from "../lib/api";
+import { useOptimisticComment } from "../queries/commentQueries";
+import type { CommentWithContent } from "../lib/comments";
 
 interface CommentFormProps {
   daoId: number;
@@ -59,6 +62,7 @@ export default function CommentForm({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState("");
+  const { addOptimisticComment, clearPendingComment } = useOptimisticComment();
 
   // Public comments require wallet (direct signing), anonymous requires registration
   const canComment = hasMembership && (isAnonymous ? isRegistered : !!kit);
@@ -81,9 +85,13 @@ export default function CommentForm({
       if (isAnonymous) {
         // Generate ZK proof for anonymous comment (same flow as voting)
         setProgress("Loading credentials...");
-        const clients = initializeContractClients(publicKey);
+        const clients = getZkVoteClient(publicKey);
 
-        let secret: string, salt: string, commitment: string, leafIndex: number;
+        let secret: string,
+          salt: string,
+          blindingFactor: string,
+          commitment: string,
+          leafIndex: number;
         const cached = getZKCredentials(daoId, publicKey);
 
         if (!cached) {
@@ -105,12 +113,14 @@ export default function CommentForm({
           leafIndex = Number(leafIndexResult.result);
           secret = credentials.secret;
           salt = credentials.salt;
+          blindingFactor = credentials.blindingFactor;
           commitment = credentials.commitment;
 
           storeZKCredentials(daoId, publicKey, credentials, leafIndex);
         } else {
           secret = cached.secret;
           salt = cached.salt;
+          blindingFactor = cached.blindingFactor;
           commitment = cached.commitment;
           leafIndex = cached.leafIndex;
         }
@@ -142,11 +152,22 @@ export default function CommentForm({
           proposalId.toString(),
         );
 
+        // Download circuit artifacts with progress (the proving key is
+        // several MB and is the main bottleneck for perceived performance)
+        const zkey = await fetchWithProgress(
+          "/circuits/vote_final.zkey",
+          ({ loadedBytes, totalBytes }) => {
+            const pct = totalBytes
+              ? Math.round((loadedBytes / totalBytes) * 100)
+              : 0;
+            setProgress(`Downloading proving key... ${pct}%`);
+          },
+        );
+        const wasm = await fetchWithProgress("/circuits/vote.wasm");
+
         // Generate ZK proof using vote circuit (same circuit for voting and comments)
         // For comments, we just use voteChoice=false (0) - the contract ignores it
         setProgress("Generating ZK proof...");
-        const wasmPath = "/circuits/vote.wasm";
-        const zkeyPath = "/circuits/vote_final.zkey";
 
         const proofInput: VoteProofInput = {
           root: root.toString(),
@@ -154,9 +175,16 @@ export default function CommentForm({
           daoId: daoId.toString(),
           proposalId: proposalId.toString(),
           voteChoice: "0", // Arbitrary - contract ignores this for comments
+          // Required by the vote circuit: it constrains
+          // `voteChoice < numCandidates`, so the value must be at least 1 for a
+          // witness to exist. 2 is the floor a binary vote needs and matches
+          // what the voting contract reports for an election with no explicit
+          // candidate count.
+          numCandidates: "2",
           commitment: commitment.toString(),
           secret: secret.toString(),
           salt: salt.toString(),
+          blindingFactor: blindingFactor.toString(),
           pathElements,
           pathIndices,
         };
@@ -165,50 +193,91 @@ export default function CommentForm({
           console.log("Comment proof input ready, generating proof...");
         }
 
-        const { proof } = await generateVoteProof(
-          proofInput,
-          wasmPath,
-          zkeyPath,
-        );
+        const { proof } = await generateVoteProof(proofInput, wasm, zkey);
 
         // Format proof for Soroban
         const { proof_a, proof_b, proof_c } = formatProofForSoroban(proof);
 
-        // Submit anonymous comment via relayer
-        setProgress("Submitting comment...");
-        const response = await relayerFetch("/comment/anonymous", {
+        const requestBody = JSON.stringify({
+          daoId,
+          proposalId,
+          contentCid: cid,
+          parentId: parentId ?? null,
+          voteChoice: false, // Arbitrary - contract ignores this for comments
+          nullifier: toHexBE(nullifier),
+          root: toHexBE(root),
+          proof: {
+            a: proof_a,
+            b: proof_b,
+            c: proof_c,
+          },
+        });
+
+        // Create optimistic comment
+        const optimisticComment: CommentWithContent = {
+          id: -Math.floor(Math.random() * 1000000), // temp ID
+          author: null,
+          contentCid: cid,
+          parentId: parentId ?? null,
+          createdAt: Math.floor(Date.now() / 1000),
+          updatedAt: Math.floor(Date.now() / 1000),
+          revisionCids: [],
+          deleted: false,
+          deletedBy: null,
+          nullifier: nullifier.toString(),
+          content: {
+            version: 1,
+            body: body.trim(),
+            createdAt: new Date().toISOString(),
+          },
+          replies: [],
+          isCollapsed: false,
+          isPending: true,
+        };
+
+        const revertOptimistic = addOptimisticComment(
+          daoId,
+          proposalId,
+          optimisticComment,
+        );
+
+        // Clear form immediately
+        setBody("");
+        setProgress("");
+        onSubmit();
+
+        // Submit anonymous comment via relayer in background
+        relayerFetch("/comment/anonymous", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({
-            daoId,
-            proposalId,
-            contentCid: cid,
-            parentId: parentId ?? null,
-            voteChoice: false, // Arbitrary - contract ignores this for comments
-            nullifier: toHexBE(nullifier),
-            root: toHexBE(root),
-            proof: {
-              a: proof_a,
-              b: proof_b,
-              c: proof_c,
-            },
-          }),
-        });
+          body: requestBody,
+        })
+          .then(async (response) => {
+            const data = await response.json();
+            if (!response.ok) {
+              revertOptimistic();
+              alert(
+                "Failed to submit anonymous comment: " + (data.error || ""),
+              );
+              return;
+            }
 
-        const data = await response.json();
-        if (!response.ok) {
-          throw new Error(data.error || "Failed to submit anonymous comment");
-        }
+            // Save anonymous comment record for edit/delete capability
+            saveAnonymousComment({
+              commentId: data.commentId,
+              proposalId,
+              daoId,
+              nullifier: nullifier.toString(),
+            });
 
-        // Save anonymous comment record for edit/delete capability
-        saveAnonymousComment({
-          commentId: data.commentId,
-          proposalId,
-          daoId,
-          nullifier,
-        });
+            clearPendingComment(daoId, proposalId);
+          })
+          .catch((_err) => {
+            revertOptimistic();
+            alert("Network error submitting comment");
+          });
       } else {
         // Submit public comment via direct wallet signing
         // The contract requires author.require_auth() so we must sign directly
@@ -219,7 +288,7 @@ export default function CommentForm({
         }
 
         setProgress("Preparing transaction...");
-        const clients = initializeContractClients(publicKey);
+        const clients = getZkVoteClient(publicKey);
 
         // Build the transaction using the comments contract
         const tx = await clients.comments.add_comment({
@@ -235,12 +304,12 @@ export default function CommentForm({
         await tx.signAndSend({
           signTransaction: kit.signTransaction.bind(kit),
         });
-      }
 
-      // Success - clear form and notify parent
-      setBody("");
-      setProgress("");
-      onSubmit();
+        // Success - clear form and notify parent
+        setBody("");
+        setProgress("");
+        onSubmit();
+      }
     } catch (err) {
       console.error("Failed to submit comment:", err);
       setError(err instanceof Error ? err.message : "Failed to submit comment");
@@ -349,12 +418,12 @@ export default function CommentForm({
         >
           {isSubmitting ? (
             <>
-              <Loader2 className="w-4 h-4 mr-1.5 animate-spin" />
+              <Loader2 className="w-4 h-4 me-1.5 animate-spin" />
               {isAnonymous ? "Generating proof..." : "Posting..."}
             </>
           ) : (
             <>
-              <MessageSquare className="w-4 h-4 mr-1.5" />
+              <MessageSquare className="w-4 h-4 me-1.5" />
               {parentId ? "Reply" : "Comment"}
             </>
           )}

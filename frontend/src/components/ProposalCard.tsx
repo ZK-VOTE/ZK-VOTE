@@ -3,10 +3,12 @@ import { useNavigate } from "react-router-dom";
 import type { StellarWalletsKit } from "@creit.tech/stellar-wallets-kit";
 import { getZKCredentials } from "../lib/zk";
 import { toIdSlug } from "../lib/utils";
+import { useMounted } from "../hooks/useMounted";
 import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
 import { Card, CardContent } from "./ui/Card";
 import VoteModal from "./VoteModal";
+import { BidiSafe } from "../lib/bidiSafe";
 import {
   Clock,
   CheckCircle,
@@ -15,8 +17,7 @@ import {
   Eye,
   Vote,
 } from "lucide-react";
-
-const RELAYER_URL = import.meta.env.VITE_RELAYER_URL || "http://localhost:3001";
+import { RELAYER_URL } from "../config/env";
 
 interface ProposalMetadata {
   version: number;
@@ -41,6 +42,7 @@ interface ProposalCardProps {
     voteMode: "Fixed" | "Trailing";
     endTime: number;
     vkVersion?: number | null;
+    isPendingVote?: boolean;
   };
   daoId: number;
   daoName?: string;
@@ -65,6 +67,7 @@ export default function ProposalCard({
   const [loadingMetadata, setLoadingMetadata] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const [imageLoaded, setImageLoaded] = useState(false);
+  const mounted = useMounted();
   const MAX_RETRIES = 3;
 
   const totalVotes = proposal.yesVotes + proposal.noVotes;
@@ -75,7 +78,7 @@ export default function ProposalCard({
 
   const isRegistered = publicKey ? !!getZKCredentials(daoId, publicKey) : false;
 
-  const now = Math.floor(Date.now() / 1000);
+  const now = mounted ? Math.floor(Date.now() / 1000) : 0;
   const hasDeadline = proposal.endTime > 0;
   const isPastDeadline = hasDeadline && now > proposal.endTime;
 
@@ -218,10 +221,13 @@ export default function ProposalCard({
                     </Badge>
                     {proposal.hasVoted && (
                       <Badge
-                        variant="blue"
-                        className="text-[10px] px-1.5 py-0 h-5"
+                        variant={proposal.isPendingVote ? "warning" : "blue"}
+                        className="text-[10px] px-1.5 py-0 h-5 flex items-center gap-1"
                       >
-                        Voted
+                        {proposal.isPendingVote && (
+                          <div className="w-2 h-2 rounded-full border-2 border-current border-t-transparent animate-spin" />
+                        )}
+                        {proposal.isPendingVote ? "Pending" : "Voted"}
                       </Badge>
                     )}
                     {isPastDeadline && (
@@ -234,7 +240,7 @@ export default function ProposalCard({
                     )}
                   </div>
                   <h3 className="text-base font-semibold leading-normal">
-                    {proposal.title}
+                    <BidiSafe>{proposal.title}</BidiSafe>
                   </h3>
 
                   {/* Legacy content (non-CID) */}
@@ -293,7 +299,7 @@ export default function ProposalCard({
                     variant="outline"
                     size="sm"
                   >
-                    <Eye className="w-4 h-4 mr-1.5" />
+                    <Eye className="w-4 h-4 me-1.5" />
                     View
                   </Button>
                   {hasMembership && !proposal.hasVoted && (
@@ -302,20 +308,26 @@ export default function ProposalCard({
                         e.stopPropagation();
                         setShowVoteModal(true);
                       }}
-                      disabled={!isRegistered || isPastDeadline}
+                      disabled={
+                        !isRegistered ||
+                        isPastDeadline ||
+                        proposal.isPendingVote
+                      }
                       variant="outline"
                       size="sm"
                     >
                       {!isRegistered ? (
                         <>
-                          <AlertCircle className="w-4 h-4 mr-1.5" />
+                          <AlertCircle className="w-4 h-4 me-1.5" />
                           Register
                         </>
                       ) : isPastDeadline ? (
                         "Closed"
+                      ) : proposal.isPendingVote ? (
+                        "Pending..."
                       ) : (
                         <>
-                          <Vote className="w-4 h-4 mr-1.5" />
+                          <Vote className="w-4 h-4 me-1.5" />
                           Vote
                         </>
                       )}

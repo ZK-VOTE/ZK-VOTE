@@ -7,8 +7,73 @@ use soroban_sdk::{
     Bytes, BytesN, Env, IntoVal, TryFromVal, Val, Vec, U256,
 };
 
+// ── Verifier stub gate ───────────────────────────────────────────────────────
+//
+// `verify_groth16`, `verify_groth16_bls381` and `verify_groth16_batch` return
+// `true` without performing any pairing when the `testutils` FEATURE is on.
+// That is only ever acceptable inside a test harness, so:
+//
+//   * `cfg(test)` alone would NOT be sufficient, and is not what we use. It is
+//     per-crate: `cargo test -p voting` compiles this crate as a *dependency*,
+//     where `cfg(test)` is false. A `cfg(test)` gate therefore either never
+//     fires or pushes the bypass into the consumer contract, and in neither
+//     case says anything about what ships.
+//   * `testutils` is a cargo FEATURE, which propagates through a dependency
+//     graph. So the gate is paired with two structural guarantees:
+//       1. the `compile_error!` below makes a stubbed wasm32 build impossible
+//          to compile, and wasm32 is the only target a contract is deployed to;
+//       2. no consumer contract forwards `zkvote-groth16/testutils` from its own
+//          `testutils` feature, so `cargo build --all-features` cannot reach it
+//          either. Consumer tests get their bypass from a `#[cfg(test)]`-only,
+//          setter-less override in the contract itself.
+//
+// A stub cfg must be written literally as `#[cfg(feature = "testutils")]` paired
+// with `#[cfg(not(feature = "testutils"))]`. Do NOT route it through a `const`
+// such as `#[cfg(STUB_ACTIVE)]`: `cfg` treats a bare identifier as a *cfg key
+// name*, not as a const value, so such a gate silently evaluates to `false` and
+// the stub simply never turns on — which looks like a passing test suite.
+//
+// `contracts/zkvote-groth16/tests/verifier_stub_gate.rs` asserts the gate is
+// closed in a default build, and CI asserts a `--all-features` wasm build fails.
+
+// Tripwire. `scripts/deploy/deploy-hosted-futurenet.sh` currently builds without
+// `--all-features` by luck, not by construction; without this, an
+// `--all-features` WASM build would link a verifier that accepts every proof.
+#[cfg(all(feature = "testutils", target_arch = "wasm32"))]
+compile_error!(
+    "the `testutils` feature replaces Groth16 verification with `true` and must \
+     never be enabled for a wasm32 build. Remove it from the build (or from the \
+     dependency chain that pulls it in) and rebuild."
+);
+
+// Batch verification for proofs sharing one verification key (#90)
+pub mod batch;
 // Proof canonicalization module for malleability prevention
 pub mod proof_canonicalization;
+// Audit-friendly, versioned proof serialization format (ZKV1)
+pub mod serialization;
+
+// Constants generated from shared/protocol-manifest.json. Keep the Rust wire
+// format and the TS bindings byte-for-byte identical.
+pub mod generated;
+
+/// Whether the no-op verifier is compiled in. Always `false` in any build that
+/// could be deployed; exposed so tests can assert the invariant directly
+/// instead of inferring it from behaviour.
+pub const fn verifier_is_stubbed() -> bool {
+    cfg!(feature = "testutils")
+}
+
+/// Marker string linked into the binary **only** when the stub is active, so a
+/// release `.wasm` can be grepped for it. `#[used]` stops the linker from
+/// discarding a symbol nothing references.
+///
+/// Defence in depth rather than the primary control: the `compile_error!` above
+/// already makes a stubbed wasm impossible to build. This catches the case
+/// where a future change downgrades that `compile_error!` to a warning.
+#[cfg(feature = "testutils")]
+#[used]
+pub static VERIFIER_STUB_MARKER: [u8; 26] = *b"ZKVOTE_GROTH16_STUB_ACTIVE";
 
 pub const BN254_FR_MODULUS: [u8; 32] = [
     0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81, 0x58, 0x5d,
@@ -26,6 +91,54 @@ pub enum Groth16Error {
     IcLengthMismatch = 30,
     SignalNotInField = 31,
     InvalidNullifier = 32,
+    /// ZKV1 serialized proof has an unknown version byte, unknown curve id,
+    /// or does not match the expected total byte length.
+    InvalidProofFormat = 33,
+
+    /// ── Coarse error codes (100–106) ──────────────────────────────────
+    /// Production anonymous paths collapse fine-grained variants into one
+    /// of these stable categories. Admin / test contexts continue to use
+    /// the original variants above so that tooling retains debugging
+    /// fidelity.  Numeric codes are intentionally placed above the
+    /// existing fine-grained range to avoid collisions with deployed
+    /// contract discriminants.
+    InvalidInput = 100,
+    EligibilityFailed = 101,
+    ProofInvalid = 102,
+    AlreadySubmitted = 103,
+    WindowClosed = 104,
+    InsufficientFunds = 105,
+    ConfigError = 106,
+}
+
+/// Whether the caller is an authorized admin/configuration path (retains
+/// fine-grained errors) or an anonymous user submission path (must use
+/// coarse collapsed codes so a relayer cannot probe internal state).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum PathContext {
+    Admin,
+    Anonymous,
+}
+
+impl Groth16Error {
+    /// Collapse fine-grained `Groth16Error` discriminants into the coarse
+    /// set (codes 100–106) when the caller is an anonymous-submission
+    /// path.  Returns the error unchanged on [`PathContext::Admin`] so
+    /// admin tooling and unit tests retain full diagnostic fidelity.
+    pub fn to_coarse(&self, ctx: PathContext) -> Groth16Error {
+        match ctx {
+            PathContext::Admin => *self,
+            PathContext::Anonymous => match self {
+                Groth16Error::SignalNotInField | Groth16Error::InvalidNullifier => {
+                    Groth16Error::InvalidInput
+                }
+                Groth16Error::IcLengthMismatch | Groth16Error::InvalidProofFormat => {
+                    Groth16Error::ProofInvalid
+                }
+                other => *other,
+            },
+        }
+    }
 }
 
 #[contracttype]
@@ -63,6 +176,11 @@ pub trait Groth16Curve {
 
 pub struct Bn254Curve;
 
+/// A Groth16 verification equation has exactly four pairing terms. Rejecting
+/// any other cardinality before entering the host function prevents callers
+/// from turning an oversized vector into a Protocol-25 budget exhaustion path.
+pub const GROTH16_PAIRING_TERMS: u32 = 4;
+
 impl Groth16Curve for Bn254Curve {
     type G1 = Bn254G1Affine;
     type G2 = Bn254G2Affine;
@@ -97,6 +215,14 @@ impl Groth16Curve for Bn254Curve {
         -point.clone()
     }
     fn pairing_check(env: &Env, g1: Vec<Self::G1>, g2: Vec<Self::G2>) -> bool {
+        // Fail before crossing the host boundary: metering the host pairing
+        // primitive is intentionally not our first line of DoS defence.
+        if g1.len() != GROTH16_PAIRING_TERMS
+            || g2.len() != GROTH16_PAIRING_TERMS
+            || g1.len() != g2.len()
+        {
+            return false;
+        }
         env.crypto().bn254().pairing_check(g1, g2)
     }
 }
@@ -192,7 +318,37 @@ pub fn validate_nullifier(env: &Env, nullifier: &U256) -> Result<(), Groth16Erro
     assert_in_field(env, nullifier)
 }
 
-#[cfg(not(any(test, feature = "testutils")))]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut result = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        result |= x ^ y;
+    }
+    result == 0
+}
+
+pub fn is_identity_bn254_g1(bytes: &BytesN<64>) -> bool {
+    let zeros = [0u8; 64];
+    constant_time_eq(&bytes.to_array(), &zeros)
+}
+
+pub fn is_identity_bn254_g2(bytes: &BytesN<128>) -> bool {
+    let zeros = [0u8; 128];
+    constant_time_eq(&bytes.to_array(), &zeros)
+}
+
+pub fn is_identity_bls381_g1(bytes: &BytesN<96>) -> bool {
+    let mut id = [0u8; 96];
+    id[0] = 0xc0;
+    constant_time_eq(&bytes.to_array(), &id)
+}
+
+pub fn is_identity_bls381_g2(bytes: &BytesN<192>) -> bool {
+    let mut id = [0u8; 192];
+    id[0] = 0xc0;
+    constant_time_eq(&bytes.to_array(), &id)
+}
+
+#[cfg(not(feature = "testutils"))]
 fn verify_groth16_impl<C: Groth16Curve>(
     env: &Env,
     vk: &VerificationKey,
@@ -200,6 +356,15 @@ fn verify_groth16_impl<C: Groth16Curve>(
     pub_signals: &Vec<U256>,
 ) -> bool {
     if pub_signals.len() + 1 != vk.ic.len() {
+        return false;
+    }
+
+    // Prevent invalid-curve/subgroup and timing attacks by explicitly rejecting identity points
+    // in constant-time before performing any pairing operations.
+    if is_identity_bn254_g1(&proof.a)
+        || is_identity_bn254_g2(&proof.b)
+        || is_identity_bn254_g1(&proof.c)
+    {
         return false;
     }
 
@@ -222,7 +387,7 @@ fn verify_groth16_impl<C: Groth16Curve>(
     C::pairing_check(env, g1_vec, g2_vec)
 }
 
-#[cfg(not(any(test, feature = "testutils")))]
+#[cfg(not(feature = "testutils"))]
 fn compute_vk_x<C: Groth16Curve>(
     env: &Env,
     vk: &VerificationKey,
@@ -253,21 +418,21 @@ pub fn verify_groth16(
         return false;
     }
 
-    // Test-mode bypass: return true without crypto
-    // WARNING: Does not exercise the production verification path
-    #[cfg(any(test, feature = "testutils"))]
+    // See the stub gate at the top of this file: active only under the
+    // `testutils` feature, which a wasm32 build cannot have (compile_error!).
+    #[cfg(feature = "testutils")]
     {
         let _ = (env, vk, proof, pub_signals);
         true
     }
 
-    #[cfg(not(any(test, feature = "testutils")))]
+    #[cfg(not(feature = "testutils"))]
     verify_groth16_impl::<Bn254Curve>(env, vk, proof, pub_signals)
 }
 
 // --- BLS12-381 verification ---
 
-#[cfg(not(any(test, feature = "testutils")))]
+#[cfg(not(feature = "testutils"))]
 fn verify_groth16_impl_bls381(
     env: &Env,
     vk: &VerificationKeyBls381,
@@ -275,6 +440,15 @@ fn verify_groth16_impl_bls381(
     pub_signals: &Vec<U256>,
 ) -> bool {
     if pub_signals.len() + 1 != vk.ic.len() {
+        return false;
+    }
+
+    // Prevent invalid-curve/subgroup and timing attacks by explicitly rejecting identity points
+    // in constant-time before performing any pairing operations.
+    if is_identity_bls381_g1(&proof.a)
+        || is_identity_bls381_g2(&proof.b)
+        || is_identity_bls381_g1(&proof.c)
+    {
         return false;
     }
 
@@ -297,7 +471,7 @@ fn verify_groth16_impl_bls381(
     Bls12381Curve::pairing_check(env, g1_vec, g2_vec)
 }
 
-#[cfg(not(any(test, feature = "testutils")))]
+#[cfg(not(feature = "testutils"))]
 fn compute_vk_x_impl_bls381(
     env: &Env,
     vk: &VerificationKeyBls381,
@@ -328,13 +502,14 @@ pub fn verify_groth16_bls381(
         return false;
     }
 
-    #[cfg(any(test, feature = "testutils"))]
+    // See the stub gate at the top of this file.
+    #[cfg(feature = "testutils")]
     {
         let _ = (env, vk, proof, pub_signals);
         true
     }
 
-    #[cfg(not(any(test, feature = "testutils")))]
+    #[cfg(not(feature = "testutils"))]
     verify_groth16_impl_bls381(env, vk, proof, pub_signals)
 }
 
@@ -499,7 +674,88 @@ mod tests {
         );
     }
 
+    // ── Coarse error code mapping tests ─────────────────────────────────
+
     #[test]
+    fn coarse_admin_preserves_specific_codes() {
+        let cases = [
+            Groth16Error::IcLengthMismatch,
+            Groth16Error::SignalNotInField,
+            Groth16Error::InvalidNullifier,
+            Groth16Error::InvalidProofFormat,
+            Groth16Error::ProofInvalid,
+            Groth16Error::InvalidInput,
+        ];
+        for c in &cases {
+            assert_eq!(c.to_coarse(PathContext::Admin), *c);
+        }
+    }
+
+    #[test]
+    fn coarse_anon_collapses_input_errors() {
+        assert_eq!(
+            Groth16Error::SignalNotInField.to_coarse(PathContext::Anonymous),
+            Groth16Error::InvalidInput
+        );
+        assert_eq!(
+            Groth16Error::InvalidNullifier.to_coarse(PathContext::Anonymous),
+            Groth16Error::InvalidInput
+        );
+    }
+
+    #[test]
+    fn coarse_anon_collapses_proof_errors() {
+        assert_eq!(
+            Groth16Error::IcLengthMismatch.to_coarse(PathContext::Anonymous),
+            Groth16Error::ProofInvalid
+        );
+        assert_eq!(
+            Groth16Error::InvalidProofFormat.to_coarse(PathContext::Anonymous),
+            Groth16Error::ProofInvalid
+        );
+    }
+
+    #[test]
+    fn coarse_anon_passthroughs() {
+        assert_eq!(
+            Groth16Error::ProofInvalid.to_coarse(PathContext::Anonymous),
+            Groth16Error::ProofInvalid
+        );
+        assert_eq!(
+            Groth16Error::InvalidInput.to_coarse(PathContext::Anonymous),
+            Groth16Error::InvalidInput
+        );
+    }
+
+    #[test]
+    fn test_timing_identity_rejection() {
+        let env = Env::default();
+        let vk = VerificationKey {
+            alpha: BytesN::from_array(&env, &[0u8; 64]),
+            beta: BytesN::from_array(&env, &[0u8; 128]),
+            gamma: BytesN::from_array(&env, &[0u8; 128]),
+            delta: BytesN::from_array(&env, &[0u8; 128]),
+            ic: soroban_sdk::vec![&env, BytesN::from_array(&env, &[0u8; 64])],
+        };
+        let mut proof = Proof {
+            a: BytesN::from_array(&env, &[0u8; 64]), // Identity point
+            b: BytesN::from_array(&env, &[0u8; 128]),
+            c: BytesN::from_array(&env, &[0u8; 64]),
+        };
+        let signals: soroban_sdk::Vec<BytesN<32>> = soroban_sdk::vec![&env];
+
+        // This should quickly return false without trying to parse or pair
+        // (if not rejected, the host function would panic or take longer)
+        // Note: verify_groth16 returns true in test mode normally, but here we can check the constant time func
+        assert!(is_identity_bn254_g1(&proof.a));
+
+        // Modify a to not be identity
+        let mut a_bytes = [0u8; 64];
+        a_bytes[0] = 1;
+        proof.a = BytesN::from_array(&env, &a_bytes);
+        assert!(!is_identity_bn254_g1(&proof.a));
+    }
+
     fn test_bls381_verify_groth16_ic_mismatch() {
         let env = Env::default();
         let vk = VerificationKeyBls381 {

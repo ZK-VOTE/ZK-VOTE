@@ -1,14 +1,17 @@
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   type DAOMetadata,
   getImageUrl,
   getTwitterUrl,
+  isValidHexColor,
 } from "../lib/daoMetadata";
 import { Badge, LoadingSpinner } from "./ui";
 import { Button } from "./ui/Button";
 import { Card, CardContent } from "./ui/Card";
+import { BidiSafe } from "../lib/bidiSafe";
+import { stripBidiOverrides } from "../lib/bidi";
 import {
   Shield,
   Users,
@@ -22,6 +25,7 @@ import {
   Globe,
   ChevronDown,
   ChevronUp,
+  BarChart3,
 } from "lucide-react";
 
 // Custom social icons
@@ -48,7 +52,9 @@ export type DAOTab =
   | "proposals"
   | "members"
   | "create-proposal"
-  | "settings";
+  | "settings"
+  | "threshold"
+  | "analytics";
 
 export interface DAOInfo {
   id: number;
@@ -73,7 +79,7 @@ function SocialLinks({ links, variant }: SocialLinksProps) {
 
   const isCover = variant === "cover";
   const containerClass = isCover
-    ? "absolute top-3 right-3 flex items-center gap-1"
+    ? "absolute top-3 end-3 flex items-center gap-1"
     : "flex items-center gap-2 mb-4";
   const linkClass = isCover
     ? "p-2 rounded-lg bg-background/80 hover:bg-background transition-colors text-muted-foreground hover:text-foreground"
@@ -326,6 +332,28 @@ function NavButtons({
             Add Proposal
           </Button>
         )}
+      {dao.isAdmin && (
+        <Button
+          variant={activeTab === "threshold" ? "secondary" : "outline"}
+          size="sm"
+          onClick={() => navigateToTab("threshold")}
+          className="gap-2"
+        >
+          <Lock className="w-4 h-4" />
+          Tally Auth
+        </Button>
+      )}
+      {dao.isAdmin && (
+        <Button
+          variant={activeTab === "analytics" ? "secondary" : "outline"}
+          size="sm"
+          onClick={() => navigateToTab("analytics")}
+          className="gap-2"
+        >
+          <BarChart3 className="w-4 h-4" />
+          Analytics
+        </Button>
+      )}
     </>
   );
 }
@@ -367,8 +395,24 @@ export default function DAOHeader({
   const [showDescription, setShowDescription] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  // Issue #389: per-DAO accent color, exposed as a CSS custom property so
+  // any descendant can opt into branded styling. Re-validated here (not just
+  // trusted from upload-time validation in daoMetadata.ts) since this value
+  // is injected into a `style` attribute — only a strict 6-digit hex string
+  // is ever allowed through.
+  const themeColor =
+    metadata?.themeColor && isValidHexColor(metadata.themeColor)
+      ? metadata.themeColor
+      : undefined;
+
   return (
-    <Card>
+    <Card
+      style={
+        themeColor
+          ? ({ "--dao-accent": themeColor } as CSSProperties)
+          : undefined
+      }
+    >
       <CardContent className="pt-6">
         {/* Cover Image with Profile Photo and Social Links overlay */}
         {metadata?.coverImageCid && (
@@ -383,7 +427,7 @@ export default function DAOHeader({
             </div>
             {/* Profile Image - positioned outside the overflow-hidden container */}
             {metadata?.profileImageCid && (
-              <div className="absolute -bottom-12 left-4">
+              <div className="absolute -bottom-12 start-4">
                 <div className="w-24 h-24 md:w-28 md:h-28 rounded-xl border-4 border-background overflow-hidden bg-muted shadow-lg">
                   <img
                     src={getImageUrl(metadata.profileImageCid)}
@@ -418,8 +462,11 @@ export default function DAOHeader({
           {/* Left: DAO name, badges, and ID */}
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-3 flex-wrap mb-2">
-              <h2 className="text-2xl font-bold tracking-tight text-foreground">
-                {dao.name}
+              <h2
+                className={`text-2xl font-bold tracking-tight ${themeColor ? "" : "text-foreground"}`}
+                style={themeColor ? { color: "var(--dao-accent)" } : undefined}
+              >
+                <BidiSafe>{dao.name}</BidiSafe>
               </h2>
               {dao.isAdmin ? (
                 <Badge variant="blue" className="gap-1">
@@ -450,8 +497,10 @@ export default function DAOHeader({
               </span>
               <span>•</span>
               <span>
-                Created by {dao.creator?.slice(0, 4) ?? "..."}...
-                {dao.creator?.slice(-4) ?? "..."}
+                Created by{" "}
+                <BidiSafe className="font-mono">
+                  {`${dao.creator?.slice(0, 4) ?? "..."}...${dao.creator?.slice(-4) ?? "..."}`}
+                </BidiSafe>
               </span>
             </p>
           </div>
@@ -499,7 +548,7 @@ export default function DAOHeader({
             variant="outline"
             size="sm"
             onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-            className="w-full justify-between"
+            className="w-full justify-between min-h-[48px] px-4 text-base sm:text-sm font-medium"
           >
             <span className="flex items-center gap-2">
               {activeTab === "proposals" && (
@@ -527,40 +576,45 @@ export default function DAOHeader({
                   <PlusCircle className="w-4 h-4" /> Add Proposal
                 </>
               )}
+              {activeTab === "threshold" && (
+                <>
+                  <Lock className="w-4 h-4" /> Tally Auth
+                </>
+              )}
             </span>
             <ChevronDown
               className={`w-4 h-4 transition-transform ${mobileMenuOpen ? "rotate-180" : ""}`}
             />
           </Button>
           {mobileMenuOpen && (
-            <div className="mt-2 w-full rounded-lg border bg-background shadow-lg">
+            <div className="mt-2 w-full rounded-lg border bg-background shadow-lg overflow-hidden animate-slide-in-from-top">
               <div className="p-2 space-y-1">
                 <button
                   onClick={() => {
                     navigateToTab("proposals");
                     setMobileMenuOpen(false);
                   }}
-                  className={`w-full flex items-center gap-2 px-3 py-2 text-sm rounded-md transition-colors ${activeTab === "proposals" ? "bg-secondary text-secondary-foreground" : "hover:bg-muted"}`}
+                  className={`w-full flex items-center gap-3 px-4 min-h-[48px] text-base font-medium rounded-md transition-colors ${activeTab === "proposals" ? "bg-secondary text-secondary-foreground" : "hover:bg-muted"}`}
                 >
-                  <Home className="w-4 h-4" /> Overview
+                  <Home className="w-5 h-5" /> Overview
                 </button>
                 <button
                   onClick={() => {
                     navigateToTab("info");
                     setMobileMenuOpen(false);
                   }}
-                  className={`w-full flex items-center gap-2 px-3 py-2 text-sm rounded-md transition-colors ${activeTab === "info" ? "bg-secondary text-secondary-foreground" : "hover:bg-muted"}`}
+                  className={`w-full flex items-center gap-3 px-4 min-h-[48px] text-base font-medium rounded-md transition-colors ${activeTab === "info" ? "bg-secondary text-secondary-foreground" : "hover:bg-muted"}`}
                 >
-                  <FileText className="w-4 h-4" /> Info
+                  <FileText className="w-5 h-5" /> Info
                 </button>
                 <button
                   onClick={() => {
                     navigateToTab("members");
                     setMobileMenuOpen(false);
                   }}
-                  className={`w-full flex items-center gap-2 px-3 py-2 text-sm rounded-md transition-colors ${activeTab === "members" ? "bg-secondary text-secondary-foreground" : "hover:bg-muted"}`}
+                  className={`w-full flex items-center gap-3 px-4 min-h-[48px] text-base font-medium rounded-md transition-colors ${activeTab === "members" ? "bg-secondary text-secondary-foreground" : "hover:bg-muted"}`}
                 >
-                  <Users className="w-4 h-4" /> Members
+                  <Users className="w-5 h-5" /> Members
                 </button>
                 {dao.isAdmin && publicKey && hasKit && (
                   <button
@@ -568,9 +622,9 @@ export default function DAOHeader({
                       navigateToTab("settings");
                       setMobileMenuOpen(false);
                     }}
-                    className={`w-full flex items-center gap-2 px-3 py-2 text-sm rounded-md transition-colors ${activeTab === "settings" ? "bg-secondary text-secondary-foreground" : "hover:bg-muted"}`}
+                    className={`w-full flex items-center gap-3 px-4 min-h-[48px] text-base font-medium rounded-md transition-colors ${activeTab === "settings" ? "bg-secondary text-secondary-foreground" : "hover:bg-muted"}`}
                   >
-                    <Settings className="w-4 h-4" /> Settings
+                    <Settings className="w-5 h-5" /> Settings
                   </button>
                 )}
                 {(dao.isAdmin ||
@@ -581,11 +635,22 @@ export default function DAOHeader({
                         navigateToTab("create-proposal");
                         setMobileMenuOpen(false);
                       }}
-                      className={`w-full flex items-center gap-2 px-3 py-2 text-sm rounded-md transition-colors ${activeTab === "create-proposal" ? "bg-secondary text-secondary-foreground" : "hover:bg-muted"}`}
+                      className={`w-full flex items-center gap-3 px-4 min-h-[48px] text-base font-medium rounded-md transition-colors ${activeTab === "create-proposal" ? "bg-secondary text-secondary-foreground" : "hover:bg-muted"}`}
                     >
-                      <PlusCircle className="w-4 h-4" /> Add Proposal
+                      <PlusCircle className="w-5 h-5" /> Add Proposal
                     </button>
                   )}
+                {dao.isAdmin && (
+                  <button
+                    onClick={() => {
+                      navigateToTab("threshold");
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-2 px-3 py-2 text-sm rounded-md transition-colors ${activeTab === "threshold" ? "bg-secondary text-secondary-foreground" : "hover:bg-muted"}`}
+                  >
+                    <Lock className="w-4 h-4" /> Tally Auth
+                  </button>
+                )}
                 <JoinButton
                   hasMembership={dao.hasMembership}
                   membershipOpen={dao.membershipOpen}
@@ -662,9 +727,12 @@ export default function DAOHeader({
             </button>
             {showDescription && (
               <div className="mt-3 p-4 rounded-lg bg-muted/30">
-                <div className="prose prose-sm dark:prose-invert max-w-none">
+                <div
+                  dir="auto"
+                  className="prose prose-sm dark:prose-invert max-w-none"
+                >
                   <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                    {metadata.description}
+                    {stripBidiOverrides(metadata.description)}
                   </ReactMarkdown>
                 </div>
               </div>

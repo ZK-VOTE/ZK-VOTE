@@ -1,10 +1,33 @@
 pragma circom 2.0.0;
 
 include "node_modules/circomlib/circuits/poseidon.circom";
+include "sha3_256.circom";
 
 // Merkle tree inclusion proof using Poseidon hash
 // Compatible with Stellar P25 on-chain Poseidon (BN254)
+//
+// DOMAIN SEPARATION (#167): every leaf is hashed with a fixed tag constant
+// before entering the tree — leafHash = Poseidon(LEAF_DOMAIN, leaf) — while
+// internal nodes keep the original Poseidon(left, right). Both still use the
+// same 2-input Poseidon (matching the on-chain contract's `hash_pair`,
+// which only has cryptographic parameters for the 2-input width; minting a
+// new, wider Poseidon parameter set is a real ceremony, not something to
+// improvise here).
+//
+// Before this fix, `leaf` was used directly, unhashed, as the tree's
+// depth-`levels` value. An attacker who finds two commitments C1, C2 such
+// that Poseidon(C1, C2) == C_target could register C1 and C2 as two
+// separate members, then present C_target as a fake *leaf* at depth
+// levels-1 — since the leaf slot accepted a raw, unhashed value, an
+// internal-node hash and a leaf value lived in the same, indistinguishable
+// space. Requiring every leaf to first pass through Poseidon(LEAF_DOMAIN,
+// leaf) closes this: a forged leaf now requires finding some raw value L
+// with Poseidon(LEAF_DOMAIN, L) equal to an internal-node hash the attacker
+// can compute from two real members — a second-preimage against Poseidon
+// itself, which is exactly the hardness Poseidon is designed to provide.
 template MerkleTreeInclusionProof(levels) {
+    var LEAF_DOMAIN = 1;
+
     // Private inputs
     signal input leaf;
     signal input pathElements[levels];
@@ -16,9 +39,14 @@ template MerkleTreeInclusionProof(levels) {
     // Intermediate hashes
     component hashers[levels];
     component selectors[levels];
+    component leafHasher = Poseidon(2);
 
     signal currentHash[levels + 1];
-    currentHash[0] <== leaf;
+
+    // Domain-separate the leaf before entering the tree.
+    leafHasher.inputs[0] <== LEAF_DOMAIN;
+    leafHasher.inputs[1] <== leaf;
+    currentHash[0] <== leafHasher.out;
 
     for (var i = 0; i < levels; i++) {
         // CRITICAL CONSTRAINT: Ensure pathIndices is binary (0 or 1)
@@ -42,6 +70,52 @@ template MerkleTreeInclusionProof(levels) {
         hashers[i].inputs[1] <== selectors[i].out[1]; // right
 
         // Propagate hash to next level using constrained assignment (<==)
+        currentHash[i + 1] <== hashers[i].out;
+    }
+
+    root <== currentHash[levels];
+}
+
+// Post-Quantum SHA3-256 Merkle tree inclusion proof template
+//
+// Provides a dual-tree architecture alongside the classical Poseidon tree.
+// The SHA3-256 layer supplies quantum-resistant leaf privacy and nullifier
+// preimage resistance (THREAT_MODEL risk matrix). Leaf domain separation
+// mirrors the Poseidon tree: leafHash = SHA3-256(LEAF_DOMAIN, leaf), and
+// internal nodes hash left || right with SHA3-256.
+//
+// Sha3Hasher is now the real Keccak-f[1600] implementation from sha3_256.circom
+// (issue #864). The interface is stable; all callers are unchanged.
+template Sha3MerkleTreeInclusionProof(levels) {
+    var LEAF_DOMAIN = 1;
+
+    signal input leaf;
+    signal input pathElements[levels];
+    signal input pathIndices[levels]; // 0 = left, 1 = right
+
+    signal output root;
+
+    component hashers[levels];
+    component selectors[levels];
+    component leafHasher = Sha3Hasher();
+
+    signal currentHash[levels + 1];
+
+    leafHasher.in[0] <== LEAF_DOMAIN;
+    leafHasher.in[1] <== leaf;
+    currentHash[0] <== leafHasher.out;
+
+    for (var i = 0; i < levels; i++) {
+        pathIndices[i] * (pathIndices[i] - 1) === 0;
+
+        selectors[i] = Selector();
+        selectors[i].in[0] <== currentHash[i];
+        selectors[i].in[1] <== pathElements[i];
+        selectors[i].s <== pathIndices[i];
+
+        hashers[i] = Sha3Hasher();
+        hashers[i].in[0] <== selectors[i].out[0];
+        hashers[i].in[1] <== selectors[i].out[1];
         currentHash[i + 1] <== hashers[i].out;
     }
 

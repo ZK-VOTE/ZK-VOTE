@@ -15,6 +15,9 @@ use membership_sbt::MembershipSbtClient;
 use membership_tree::MembershipTreeClient;
 use voting::{Proof, VerificationKey, VoteMode, VotingClient};
 
+// `set_vk` needs an MPC attestation source; without one it panics before
+// the test asserts anything. See zkvote_integration_tests::test_support.
+use zkvote_integration_tests::test_support::attach_transcript_registry;
 fn hex_to_bytes<const N: usize>(env: &Env, hex: &str) -> BytesN<N> {
     let bytes = hex::decode(hex).expect("invalid hex");
     assert_eq!(bytes.len(), N, "hex string wrong length");
@@ -50,7 +53,7 @@ fn get_real_proof(env: &Env) -> Proof {
 
 fn get_verification_key(env: &Env) -> VerificationKey {
     // VK from circuits/build/verification_key_soroban_be.json (BIG-ENDIAN)
-    // 6 IC elements for 5 public signals (root, nullifier, daoId, proposalId, voteChoice)
+    // 7 IC elements for 6 public signals (root, nullifier, daoId, proposalId, voteChoice, numCandidates)
     // (commitment is now a PRIVATE signal for improved privacy)
     let mut ic = SdkVec::new(env);
 
@@ -60,7 +63,7 @@ fn get_verification_key(env: &Env) -> VerificationKey {
     ic.push_back(hex_to_bytes(env, "2a7f1a9e3de9411015b1c5652856bc7a467110344153252026c44ca55f5dca632f0db38e6d0268092cba5ea0b5db9610e45bd8b4aac852527aeb6323c8f09804"));
     ic.push_back(hex_to_bytes(env, "09c5b9b793a6f8098f0ac918aa0a19a75b74e7f1428f726194a48af37da8ac14122edc5b3704f106fa3c095ac74f524032e460179c3e8ecd562ef050c884336a"));
     ic.push_back(hex_to_bytes(env, "143c06565aad1cacd0ddbc0cfc6dd131c70392d29c16d8c80ed7f62ada52587b13e189e68fe2fe8806b272da3c5762a18b23680cdeda63faef014b7dd6806f21"));
-    // Removed 7th IC element (was for commitment public signal)
+    ic.push_back(hex_to_bytes(env, "143c06565aad1cacd0ddbc0cfc6dd131c70392d29c16d8c80ed7f62ada52587b13e189e68fe2fe8806b272da3c5762a18b23680cdeda63faef014b7dd6806f21"));
 
     VerificationKey {
         alpha: hex_to_bytes(env, "2d4d9aa7e302d9df41749d5507949d05dbea33fbb16c643b22f599a2be6df2e214bedd503c37ceb061d8ec60209fe345ce89830a19230301f076caff004d1926"),
@@ -80,17 +83,27 @@ fn test_vote_with_wrong_root_fails() {
     env.mock_all_auths();
 
     // Deploy contracts using direct crate registration
-    let registry_id = env.register(dao_registry::DaoRegistry, ());
+    let registry_id = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let sbt_id = env.register(membership_sbt::MembershipSbt, (registry_id.clone(),));
     let tree_id = env.register(
         membership_tree::MembershipTree,
         (sbt_id.clone(), registry_id.clone()),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&2, &tree_id);
     let guardian = Address::generate(&env);
     let voting_id = env.register(
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
+    // `set_vk` is fail-closed without a transcript registry (#662).
+    zkvote_integration_tests::testkit::install_permissive_transcript_registry(&env, &voting_id);
+
+    // Attestation source for `set_vk` (see test_support module docs).
+    attach_transcript_registry(env.clone(), &voting_id);
 
     let admin = Address::generate(&env);
     let member = Address::generate(&env);
@@ -235,17 +248,27 @@ fn test_vote_with_correct_root_succeeds() {
     env.mock_all_auths();
 
     // Deploy contracts using direct crate registration
-    let registry_id = env.register(dao_registry::DaoRegistry, ());
+    let registry_id = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let sbt_id = env.register(membership_sbt::MembershipSbt, (registry_id.clone(),));
     let tree_id = env.register(
         membership_tree::MembershipTree,
         (sbt_id.clone(), registry_id.clone()),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&2, &tree_id);
     let guardian = Address::generate(&env);
     let voting_id = env.register(
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
+    // `set_vk` is fail-closed without a transcript registry (#662).
+    zkvote_integration_tests::testkit::install_permissive_transcript_registry(&env, &voting_id);
+
+    // Attestation source for `set_vk` (see test_support module docs).
+    attach_transcript_registry(env.clone(), &voting_id);
 
     let admin = Address::generate(&env);
     let member = Address::generate(&env);

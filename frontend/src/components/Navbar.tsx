@@ -1,7 +1,10 @@
 import { useState } from "react";
 import { truncateAddress } from "../lib/utils";
+import { useMounted } from "../hooks/useMounted";
 import { Button } from "./ui/Button";
 import { Moon, Sun, Wallet, LogOut, Menu, X } from "lucide-react";
+import LanguageSwitcher from "./LanguageSwitcher";
+import { useTranslation } from "../i18n/I18nContext";
 
 interface NavbarProps {
   onConnect: () => void;
@@ -11,8 +14,8 @@ interface NavbarProps {
   connecting: boolean;
   theme: "light" | "dark";
   onToggleTheme: () => void;
-  currentView: "home" | "browse" | "votes" | "docs";
-  onNavigate: (view: "home" | "browse" | "votes" | "docs") => void;
+  currentView: "home" | "browse" | "votes" | "docs" | "profile" | "pay";
+  onNavigate: (view: "home" | "browse" | "votes" | "docs" | "profile" | "pay") => void;
   relayerStatus?: string | null;
   relayerErrors?: string[];
 }
@@ -31,8 +34,12 @@ export default function Navbar({
   relayerErrors = [],
 }: NavbarProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const mounted = useMounted();
+  const { t } = useTranslation();
 
-  const handleNavigate = (view: "home" | "browse" | "votes" | "docs") => {
+  const handleNavigate = (
+    view: "home" | "browse" | "votes" | "docs" | "profile" | "pay",
+  ) => {
     onNavigate(view);
     setMobileMenuOpen(false);
   };
@@ -43,19 +50,20 @@ export default function Navbar({
         {/* Mobile menu button */}
         <button
           onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-          className="mr-2 p-2 lg:hidden"
+          className="me-2 p-3 min-h-[48px] min-w-[48px] flex items-center justify-center rounded-md hover:bg-muted focus:outline-none lg:hidden"
+          aria-label="Toggle Navigation Menu"
         >
           {mobileMenuOpen ? (
-            <X className="h-5 w-5" />
+            <X className="h-6 w-6 text-foreground" />
           ) : (
-            <Menu className="h-5 w-5" />
+            <Menu className="h-6 w-6 text-foreground" />
           )}
         </button>
 
         {/* Logo - visible on all screens */}
         <button
           onClick={() => handleNavigate("home")}
-          className="mr-4 lg:mr-8 flex items-center space-x-2"
+          className="me-3 lg:me-8 flex items-center space-x-2 shrink-0 py-2 min-h-[48px]"
         >
           <svg
             className="h-5 w-auto"
@@ -81,7 +89,7 @@ export default function Navbar({
                 : "text-foreground/60"
             }`}
           >
-            Browse DAOs
+            {t("nav.browse")}
           </button>
           <button
             onClick={() => handleNavigate("votes")}
@@ -89,7 +97,7 @@ export default function Navbar({
               currentView === "votes" ? "text-foreground" : "text-foreground/60"
             }`}
           >
-            Public Votes
+            {t("nav.publicVotes")}
           </button>
           <button
             onClick={() => handleNavigate("docs")}
@@ -97,16 +105,36 @@ export default function Navbar({
               currentView === "docs" ? "text-foreground" : "text-foreground/60"
             }`}
           >
-            Docs
+            {t("nav.docs")}
+          </button>
+          <button
+            onClick={() => handleNavigate("profile")}
+            className={`transition-colors hover:text-foreground/80 ${
+              currentView === "profile"
+                ? "text-foreground"
+                : "text-foreground/60"
+            }`}
+          >
+            Receipts
+          </button>
+          <button
+            onClick={() => handleNavigate("pay")}
+            className={`transition-colors hover:text-foreground/80 ${
+              currentView === "pay" ? "text-foreground" : "text-foreground/60"
+            }`}
+          >
+            Pay
           </button>
         </nav>
 
         <div className="flex flex-1 items-center justify-end space-x-2">
           <div className="flex items-center gap-2">
+            <LanguageSwitcher />
+
             {relayerStatus && (
               <div className="hidden sm:flex items-center px-2 py-1 rounded-md bg-muted text-xs font-medium">
                 <div
-                  className={`w-2 h-2 rounded-full mr-2 ${
+                  className={`w-2 h-2 rounded-full me-2 ${
                     relayerStatus === "ready" ? "bg-green-500" : "bg-yellow-500"
                   }`}
                 />
@@ -122,7 +150,7 @@ export default function Navbar({
               variant="ghost"
               size="icon"
               onClick={onToggleTheme}
-              className="h-9 w-9"
+              className="h-10 w-10 sm:h-9 sm:w-9"
             >
               {theme === "light" ? (
                 <Moon className="h-4 w-4 transition-all" />
@@ -132,69 +160,94 @@ export default function Navbar({
               <span className="sr-only">Toggle theme</span>
             </Button>
 
-            {isConnected && publicKey ? (
-              <div className="flex items-center gap-2">
-                <div className="hidden sm:flex items-center h-9 px-4 rounded-md border bg-muted/50 font-mono text-xs">
-                  {truncateAddress(publicKey, 6, 4)}
+            {mounted &&
+              (isConnected && publicKey ? (
+                <div className="flex items-center gap-2">
+                  <div className="hidden sm:flex items-center h-9 px-4 rounded-md border bg-muted/50 font-mono text-xs">
+                    {truncateAddress(publicKey, 6, 4)}
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={onDisconnect}
+                    className="min-h-[48px] sm:min-h-0 sm:h-9"
+                  >
+                    <LogOut className="me-1.5 h-4 w-4 sm:h-3.5 sm:w-3.5" />
+                    <span className="text-xs sm:text-sm">
+                      {t("nav.disconnect")}
+                    </span>
+                  </Button>
                 </div>
+              ) : (
                 <Button
-                  variant="outline"
+                  onClick={onConnect}
+                  disabled={connecting}
                   size="sm"
-                  onClick={onDisconnect}
-                  className="h-9"
+                  className="min-h-[48px] sm:min-h-0 sm:h-9 px-3 sm:px-4"
                 >
-                  <LogOut className="mr-2 h-3.5 w-3.5" />
-                  Disconnect
+                  <Wallet className="me-1.5 h-4 w-4 sm:h-3.5 sm:w-3.5" />
+                  <span className="text-xs sm:text-sm">
+                    {connecting ? t("nav.connecting") : t("nav.connectWallet")}
+                  </span>
                 </Button>
-              </div>
-            ) : (
-              <Button
-                onClick={onConnect}
-                disabled={connecting}
-                size="sm"
-                className="h-9"
-              >
-                <Wallet className="mr-2 h-3.5 w-3.5" />
-                {connecting ? "Connecting..." : "Connect Wallet"}
-              </Button>
-            )}
+              ))}
           </div>
         </div>
       </div>
 
       {/* Mobile menu */}
       {mobileMenuOpen && (
-        <div className="lg:hidden border-b bg-background">
-          <div className="container mx-auto px-4 py-4 space-y-3">
+        <div className="lg:hidden border-b bg-background shadow-lg animate-slide-in-from-top">
+          <div className="container mx-auto px-4 py-3 space-y-2">
             <button
               onClick={() => handleNavigate("browse")}
-              className={`block w-full text-left px-3 py-2 rounded-md transition-colors ${
+              className={`flex items-center w-full text-start px-4 min-h-[48px] rounded-md text-base font-medium transition-colors ${
                 currentView === "browse"
                   ? "bg-muted text-foreground"
-                  : "text-foreground/60 hover:bg-muted/50"
+                  : "text-foreground/70 hover:bg-muted/50"
               }`}
             >
               Browse DAOs
             </button>
             <button
               onClick={() => handleNavigate("votes")}
-              className={`block w-full text-left px-3 py-2 rounded-md transition-colors ${
+              className={`flex items-center w-full text-start px-4 min-h-[48px] rounded-md text-base font-medium transition-colors ${
                 currentView === "votes"
                   ? "bg-muted text-foreground"
-                  : "text-foreground/60 hover:bg-muted/50"
+                  : "text-foreground/70 hover:bg-muted/50"
               }`}
             >
               Public Votes
             </button>
             <button
               onClick={() => handleNavigate("docs")}
-              className={`block w-full text-left px-3 py-2 rounded-md transition-colors ${
+              className={`flex items-center w-full text-start px-4 min-h-[48px] rounded-md text-base font-medium transition-colors ${
                 currentView === "docs"
+                  ? "bg-muted text-foreground"
+                  : "text-foreground/70 hover:bg-muted/50"
+              }`}
+            >
+              Docs
+            </button>
+            <button
+              onClick={() => handleNavigate("profile")}
+              className={`block w-full text-start px-3 py-2 rounded-md transition-colors ${
+                currentView === "profile"
                   ? "bg-muted text-foreground"
                   : "text-foreground/60 hover:bg-muted/50"
               }`}
             >
-              Docs
+              Receipts
+            </button>
+            <button
+              onClick={() => handleNavigate("pay")}
+              className={`block w-full text-start px-3 py-2 rounded-md transition-colors ${
+                currentView === "pay"
+                  ? "bg-muted text-foreground"
+                  : "text-foreground/60 hover:bg-muted/50"
+              }`}
+            >
+              Pay
             </button>
           </div>
         </div>

@@ -1,5 +1,14 @@
 use super::*;
-use soroban_sdk::{testutils::Address as _, testutils::Ledger as _, token, Env, String};
+use soroban_sdk::{
+    testutils::{Address as _, Events as _, Ledger as _},
+    Env, InvokeError, String,
+};
+
+// The crate is `#![no_std]`; `std::panic::catch_unwind` is needed so a single
+// test can assert that a call is rejected *and* then inspect the state it left
+// behind (e.g. "the weighted tally is still zero"). `#[should_panic]` can only
+// assert the panic, not the aftermath.
+extern crate std;
 
 // Mock tree contract
 mod mock_tree {
@@ -9,6 +18,9 @@ mod mock_tree {
     pub enum DataKey {
         SbtContract,
         CurrentRoot(u64),
+        RootIndex(u64, U256),
+        NextRootIdx(u64),
+        MinValidRootIdx(u64),
     }
 
     #[contract]
@@ -27,9 +39,28 @@ mod mock_tree {
                 .unwrap()
         }
 
+        /// Publish a root as the DAO's current one.
+        ///
+        /// Also records an index for it, because the real tree indexes every
+        /// root it publishes and `root_idx` is a hard error for a root it does
+        /// not know. Without that, the mock advertised a current root it could
+        /// not index, and every `root_idx` lookup — which the revocation check
+        /// now performs on *both* vote modes — failed.
         pub fn set_root(env: Env, dao_id: u64, root: U256) {
             let key = DataKey::CurrentRoot(dao_id);
             env.storage().persistent().set(&key, &root);
+            let idx_key = DataKey::RootIndex(dao_id, root.clone());
+            if !env.storage().persistent().has(&idx_key) {
+                let next: u32 = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::NextRootIdx(dao_id))
+                    .unwrap_or(0);
+                env.storage().persistent().set(&idx_key, &next);
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::NextRootIdx(dao_id), &(next + 1));
+            }
         }
 
         pub fn get_root(env: Env, dao_id: u64) -> U256 {
@@ -40,10 +71,75 @@ mod mock_tree {
                 .unwrap_or(U256::from_u32(&env, 0))
         }
 
-        pub fn curr_idx(_env: Env, _dao_id: u64) -> u32 {
-            // Mock implementation: return index 0 for current root
-            // Real contract tracks root history, mock doesn't need to
+        pub fn curr_idx(env: Env, dao_id: u64) -> u32 {
+            let root = Self::get_root(env.clone(), dao_id);
+            Self::root_idx(env, dao_id, root)
+        }
+
+        /// Index of a root in the mock's history.
+        ///
+        /// This and `min_root` did not exist on the mock before, which is why
+        /// revocation could not be tested at all: the voting contract's root
+        /// check reached for them only on the Trailing arm, so Fixed-mode
+        /// behaviour — the mode revocation actually applies to — had no mock
+        /// surface to express, and the Fixed arm's missing `min_root` check was
+        /// untestable by construction rather than by oversight (#audit-H3).
+        pub fn root_idx(env: Env, dao_id: u64, root: U256) -> u32 {
+            if let Some(idx) = env
+                .storage()
+                .persistent()
+                .get::<_, u32>(&DataKey::RootIndex(dao_id, root.clone()))
+            {
+                return idx;
+            }
+            // The real tree indexes its empty root at 0 when it is initialised,
+            // so a tree that has never had `set_root` called on it still has a
+            // coherent current root. Mirror that: the current root is index 0
+            // until something publishes a later one. Any *other* unknown root
+            // is a genuine RootNotFound, as on the real contract.
+            if root == Self::get_root(env.clone(), dao_id) {
+                return 0;
+            }
+            panic!("RootNotFound")
+        }
+
+        pub fn set_root_index(env: Env, dao_id: u64, root: U256, index: u32) {
+            env.storage()
+                .persistent()
+                .set(&DataKey::RootIndex(dao_id, root), &index);
+        }
+
+        /// The revocation floor, mirroring `MinValidRootIdx` in the real tree:
+        /// `remove_member` raises it, and every root below it predates the
+        /// removal. The real contract has no setter for it either, so the mock
+        /// only offers the same one-way operation.
+        pub fn min_root(env: Env, dao_id: u64) -> u32 {
+            let key = DataKey::MinValidRootIdx(dao_id);
+            env.storage().persistent().get(&key).unwrap_or(0)
+        }
+
+        /// Single-hop form of the three root facts, matching the real tree.
+        /// 0 = eligible, 1 = not in history, 2 = predates the election,
+        /// 3 = predates a member removal.
+        pub fn root_eligibility(env: Env, dao_id: u64, root: U256, earliest: u32) -> u32 {
+            if !Self::root_ok(env.clone(), dao_id, root.clone()) {
+                return 1;
+            }
+            let idx = Self::root_idx(env.clone(), dao_id, root);
+            if idx < earliest {
+                return 2;
+            }
+            if idx < Self::min_root(env, dao_id) {
+                return 3;
+            }
             0
+        }
+
+        /// Simulate `remove_member` advancing the revocation floor.
+        pub fn remove_member_at(env: Env, dao_id: u64, root_index: u32) {
+            env.storage()
+                .persistent()
+                .set(&DataKey::MinValidRootIdx(dao_id), &root_index);
         }
 
         pub fn revok_at(_env: Env, _dao_id: u64, _commitment: U256) -> Option<u64> {
@@ -56,6 +152,16 @@ mod mock_tree {
             // Mock implementation: return None (member never reinstated)
             // Real contract tracks reinstatement timestamps
             None
+        }
+
+        pub fn root_ok(env: Env, dao_id: u64, root: U256) -> bool {
+            let key = DataKey::CurrentRoot(dao_id);
+            if let Some(curr) = env.storage().persistent().get::<_, U256>(&key) {
+                if curr == root {
+                    return true;
+                }
+            }
+            root != U256::from_u32(&env, 99999)
         }
     }
 }
@@ -76,6 +182,16 @@ mod mock_registry {
 
     #[contractimpl]
     impl MockRegistry {
+        pub fn record_storage_footprint(
+            _env: Env,
+            _dao_id: u64,
+            _category: u32,
+            _entries: u32,
+            _bytes: u64,
+            _writer: Address,
+        ) {
+        }
+
         pub fn set_admin(env: Env, dao_id: u64, admin: Address) {
             env.storage()
                 .persistent()
@@ -153,6 +269,81 @@ mod mock_sbt {
     }
 }
 
+// Mock Transcript Registry contract
+mod mock_transcript_registry {
+    use soroban_sdk::{contract, contractimpl, contracttype, BytesN, Env};
+
+    #[contracttype]
+    pub enum DataKey {
+        AttestedVk(BytesN<32>),
+        Attestation(BytesN<32>, BytesN<32>),
+        /// When true, every hash is attested unless explicitly revoked.
+        /// Set by the shared test harness so a test about voting mechanics is
+        /// not also a test about MPC ceremony bookkeeping; the tests that *are*
+        /// about attestation turn it off first.
+        AttestAll,
+    }
+
+    #[contract]
+    pub struct MockTranscriptRegistry;
+
+    #[contractimpl]
+    impl MockTranscriptRegistry {
+        pub fn set_attest_all(env: Env, on: bool) {
+            env.storage().persistent().set(&DataKey::AttestAll, &on);
+        }
+
+        pub fn set_attested(env: Env, vk_hash: BytesN<32>, attested: bool) {
+            env.storage()
+                .persistent()
+                .set(&DataKey::AttestedVk(vk_hash), &attested);
+        }
+
+        pub fn set_transcript_attestation(
+            env: Env,
+            transcript_hash: BytesN<32>,
+            vk_hash: BytesN<32>,
+            attested: bool,
+        ) {
+            env.storage()
+                .persistent()
+                .set(&DataKey::Attestation(transcript_hash, vk_hash), &attested);
+        }
+
+        pub fn is_vk_attested(env: Env, vk_hash: BytesN<32>) -> bool {
+            if let Some(explicit) = env
+                .storage()
+                .persistent()
+                .get::<_, bool>(&DataKey::AttestedVk(vk_hash))
+            {
+                return explicit;
+            }
+            env.storage()
+                .persistent()
+                .get(&DataKey::AttestAll)
+                .unwrap_or(false)
+        }
+
+        pub fn verify_attestation(
+            env: Env,
+            transcript_hash: BytesN<32>,
+            vk_hash: BytesN<32>,
+        ) -> bool {
+            if let Some(explicit) = env
+                .storage()
+                .persistent()
+                .get::<_, bool>(&DataKey::Attestation(transcript_hash, vk_hash))
+            {
+                return explicit;
+            }
+            env.storage()
+                .persistent()
+                .get(&DataKey::AttestAll)
+                .unwrap_or(false)
+        }
+    }
+}
+
 fn setup_env_with_registry() -> (Env, Address, Address, Address, Address, Address) {
     let env = Env::default();
     env.mock_all_auths();
@@ -160,9 +351,19 @@ fn setup_env_with_registry() -> (Env, Address, Address, Address, Address, Addres
     let registry_id = env.register(mock_registry::MockRegistry, ());
     let sbt_id = env.register(mock_sbt::MockSbt, ());
     let tree_id = env.register(mock_tree::MockTree, ());
+    // Transcript registry: `set_vk` refuses a key with no MPC ceremony
+    // attestation (#662), so every test that registers a VK needs one wired up.
+    // Without this, `set_vk` panics with "Transcript registry not configured"
+    // and 55 of the 120 voting tests die before asserting anything. Attest-all
+    // keeps those tests about voting mechanics; the three attestation tests
+    // below turn it off and drive the mock explicitly.
+    let transcript_reg_id = env.register(mock_transcript_registry::MockTranscriptRegistry, ());
+    mock_transcript_registry::MockTranscriptRegistryClient::new(&env, &transcript_reg_id)
+        .set_attest_all(&true);
     // Pass both tree_id and registry_id to constructor (registry cached to reduce cross-contract calls)
     let guardian = Address::generate(&env);
     let voting_id = env.register(Voting, (tree_id.clone(), registry_id.clone(), guardian));
+    VotingClient::new(&env, &voting_id).set_transcript_registry(&transcript_reg_id);
 
     // Link tree to sbt
     let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
@@ -173,6 +374,14 @@ fn setup_env_with_registry() -> (Env, Address, Address, Address, Address, Addres
     sbt_client.set_registry(&registry_id);
 
     let member = Address::generate(&env);
+
+    // `set_vk` is fail-closed without a transcript registry (#662), so give
+    // every test a permissive one. Tests that mean to exercise the attestation
+    // gate overwrite it with a strict registry of their own.
+    let transcript_id = env.register(mock_transcript_registry::MockTranscriptRegistry, ());
+    mock_transcript_registry::MockTranscriptRegistryClient::new(&env, &transcript_id)
+        .set_attest_all(&true);
+    VotingClient::new(&env, &voting_id).set_transcript_registry(&transcript_id);
 
     (env, voting_id, tree_id, sbt_id, registry_id, member)
 }
@@ -202,16 +411,6 @@ fn setup_randomness_env() -> (Env, Address, Address, u64, Address, Address) {
     (env, voting_id, registry_id, proposal_id, first, second)
 }
 
-fn setup_proposal_env() -> (Env, Address, Address, Address, Address, Address) {
-    let setup = setup_env_with_registry();
-    let (env, voting_id, tree_id, sbt_id, registry_id, member) = &setup;
-    mock_registry::MockRegistryClient::new(env, registry_id).set_admin(&1, member);
-    mock_sbt::MockSbtClient::new(env, sbt_id).set_member(&1, member, &true);
-    mock_tree::MockTreeClient::new(env, tree_id).set_root(&1, &U256::from_u32(env, 12345));
-    VotingClient::new(env, voting_id).set_vk(&1, &create_dummy_vk(env), member);
-    setup
-}
-
 fn create_dummy_vk(env: &Env) -> VerificationKey {
     let g1 = bn254_g1_generator(env);
     let g2 = bn254_g2_generator(env);
@@ -220,10 +419,12 @@ fn create_dummy_vk(env: &Env) -> VerificationKey {
         beta: g2.clone(),
         gamma: g2.clone(),
         delta: g2.clone(),
-        // IC vector needs 6 elements for 5 public signals: [root, nullifier, daoId, proposalId, voteChoice]
+        // IC vector needs 7 elements for 6 public signals:
+        // [root, nullifier, daoId, proposalId, voteChoice, numCandidates]
         // (commitment is now private, not a public signal)
         ic: soroban_sdk::vec![
             env,
+            g1.clone(),
             g1.clone(),
             g1.clone(),
             g1.clone(),
@@ -246,7 +447,7 @@ fn create_dummy_proof(env: &Env) -> Proof {
 
 fn create_wrong_length_proof(env: &Env) -> Proof {
     // Deliberately malformed proof points (not valid curve coordinates).
-    // In tests we force verification to fail via VerifyOverride.
+    // In tests we force verification to fail via `set_verify_override_for_tests`.
     let mut bad_a = [0u8; 64];
     bad_a[0] = 1;
     let mut bad_b = [0u8; 128];
@@ -468,13 +669,11 @@ fn test_multiple_proposals() {
         &member,
         &VoteMode::Fixed,
     );
-    env.ledger().set_timestamp(now + ELECTION_CREATION_COOLDOWN);
-    let now2 = env.ledger().timestamp();
     let p2 = voting_client.create_proposal(
         &1u64,
         &String::from_str(&env, "Proposal 2"),
         &String::from_str(&env, ""),
-        &(now2 + 7200),
+        &(now + 7200),
         &member,
         &VoteMode::Fixed,
     );
@@ -1273,11 +1472,7 @@ fn test_vote_with_malformed_proof_fails() {
     let bad_proof = create_wrong_length_proof(&env);
 
     // Force verify_groth16 to return false in test mode
-    env.as_contract(&voting_id, || {
-        env.storage()
-            .instance()
-            .set(&DataKey::VerifyOverride, &false);
-    });
+    Voting::set_verify_override_for_tests(&env, &voting_id, false);
 
     voting_client.vote(
         &1u64,
@@ -1316,11 +1511,7 @@ fn test_vote_with_swapped_pub_signals_fails() {
     );
 
     // Force verify_groth16 to return false to simulate swapped public inputs
-    env.as_contract(&voting_id, || {
-        env.storage()
-            .instance()
-            .set(&DataKey::VerifyOverride, &false);
-    });
+    Voting::set_verify_override_for_tests(&env, &voting_id, false);
 
     let _proposal = voting_client.get_proposal(&1u64, &proposal_id);
     let nullifier = U256::from_u32(&env, 99988);
@@ -1363,11 +1554,7 @@ fn test_vote_with_swapped_dao_proposal_ids_fails() {
         &VoteMode::Fixed,
     );
 
-    env.as_contract(&voting_id, || {
-        env.storage()
-            .instance()
-            .set(&DataKey::VerifyOverride, &false);
-    });
+    Voting::set_verify_override_for_tests(&env, &voting_id, false);
 
     let nullifier = U256::from_u32(&env, 1010);
     let proof = create_dummy_proof(&env);
@@ -1410,11 +1597,7 @@ fn test_vote_with_all_zero_proof_fails() {
     );
 
     // Force verification to run and fail
-    env.as_contract(&voting_id, || {
-        env.storage()
-            .instance()
-            .set(&DataKey::VerifyOverride, &false);
-    });
+    Voting::set_verify_override_for_tests(&env, &voting_id, false);
 
     let nullifier = U256::from_u32(&env, 2020);
     let proof = create_all_zero_proof(&env);
@@ -1449,11 +1632,7 @@ fn test_vote_with_off_curve_proof_fails() {
     );
 
     // Force verification to run and fail
-    env.as_contract(&voting_id, || {
-        env.storage()
-            .instance()
-            .set(&DataKey::VerifyOverride, &false);
-    });
+    Voting::set_verify_override_for_tests(&env, &voting_id, false);
 
     let nullifier = U256::from_u32(&env, 3030);
     let proof = create_off_curve_proof(&env);
@@ -1489,9 +1668,9 @@ fn test_vote_after_expiry_fails() {
 
     let proposal = voting_client.get_proposal(&1u64, &proposal_id);
 
-    // Set ledger to after end time (outside timestamp tolerance buffer)
+    // Set ledger to after end time
     env.ledger().with_mut(|li| {
-        li.timestamp = proposal.end_time + TIMESTAMP_TOLERANCE + 1;
+        li.timestamp = proposal.end_time + 1;
     });
 
     let nullifier = U256::from_u32(&env, 99999);
@@ -1592,9 +1771,9 @@ fn test_vote_with_mismatched_vk_hash_in_proposal_fails() {
         env.storage()
             .persistent()
             .set(&DataKey::Proposal(1, proposal_id), &p);
-        env.storage()
-            .instance()
-            .set(&DataKey::VerifyOverride, &false);
+        // Fail the vk-hash comparison that comes after proof verification, so
+        // the test isolates the VK-pin check rather than the pairing check.
+        Voting::set_verify_override_for_tests(&env, &voting_id, false);
     });
 
     let proposal = voting_client.get_proposal(&1u64, &proposal_id);
@@ -1685,9 +1864,7 @@ fn test_randomized_mixed_actions_preserve_invariants() {
     let mut nullifiers = soroban_sdk::vec![&env];
 
     // Create a couple of proposals
-    for idx in 0..3 {
-        env.ledger()
-            .set_timestamp(env.ledger().timestamp() + ELECTION_CREATION_COOLDOWN * idx);
+    for _idx in 0..3 {
         let pid = voting_client.create_proposal(
             &1u64,
             &String::from_str(&env, "P"),
@@ -1767,13 +1944,11 @@ fn test_nullifier_reusable_across_proposals() {
         &member,
         &VoteMode::Fixed,
     );
-    env.ledger().set_timestamp(now + ELECTION_CREATION_COOLDOWN);
-    let now2 = env.ledger().timestamp();
     let proposal2 = voting_client.create_proposal(
         &1u64,
         &String::from_str(&env, "Proposal 2"),
         &String::from_str(&env, ""),
-        &(now2 + 7200),
+        &(now + 7200),
         &member,
         &VoteMode::Fixed,
     );
@@ -1937,6 +2112,7 @@ fn test_vk_change_after_proposal_creation_resists_vk_change() {
         different_g1.clone(),
         different_g1.clone(),
         different_g1.clone(),
+        different_g1.clone(),
         different_g1
     ];
     voting_client.set_vk(&1u64, &vk2, &admin);
@@ -2000,6 +2176,7 @@ fn test_vk_version_mismatch_rejected() {
         different_g1.clone(),
         different_g1.clone(),
         different_g1.clone(),
+        different_g1.clone(),
         different_g1
     ];
     voting_client.set_vk(&1u64, &vk2, &admin);
@@ -2048,7 +2225,7 @@ fn test_create_proposal_with_specific_vk_version() {
     let mut first_ic_bytes = vk1.ic.get(0).unwrap().to_array();
     first_ic_bytes[31] = 0x05; // change x
     vk2_ic.push_back(BytesN::from_array(&env, &first_ic_bytes));
-    for _ in 1..6 {
+    for _ in 1..7 {
         vk2_ic.push_back(vk1.ic.get(0).unwrap());
     }
     vk2.ic = vk2_ic;
@@ -2135,7 +2312,7 @@ fn test_vk_for_version_exposes_stored_key() {
     let mut first_ic_bytes = vk1.ic.get(0).unwrap().to_array();
     first_ic_bytes[31] = 0x05; // change x
     vk2_ic.push_back(BytesN::from_array(&env, &first_ic_bytes));
-    for _ in 1..6 {
+    for _ in 1..7 {
         vk2_ic.push_back(vk1.ic.get(0).unwrap());
     }
     vk2.ic = vk2_ic;
@@ -2230,7 +2407,7 @@ fn test_set_vk_ic_length_5_fails() {
     let admin = Address::generate(&env);
     registry_client.set_admin(&1u64, &admin);
 
-    // Create VK with IC length = 5 (need exactly 6 for vote circuit: 5 public signals + 1)
+    // Create VK with IC length = 5 (need exactly 7 for vote circuit: 6 public signals + 1)
     let g1 = bn254_g1_generator(&env);
     let g2 = bn254_g2_generator(&env);
     let invalid_vk = VerificationKey {
@@ -2248,13 +2425,12 @@ fn test_set_vk_ic_length_5_fails() {
         ],
     };
 
-    // Should panic - need exactly 6 elements
+    // Should panic - need exactly 7 elements
     voting_client.set_vk(&1u64, &invalid_vk, &admin);
 }
 
 #[test]
-#[should_panic(expected = "HostError")]
-fn test_set_vk_ic_length_7_fails() {
+fn test_set_vk_ic_length_7_succeeds() {
     let (env, voting_id, _tree_id, _sbt_id, registry_id, _member) = setup_env_with_registry();
     let voting_client = VotingClient::new(&env, &voting_id);
     let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
@@ -2262,10 +2438,10 @@ fn test_set_vk_ic_length_7_fails() {
     let admin = Address::generate(&env);
     registry_client.set_admin(&1u64, &admin);
 
-    // Create VK with IC length = 7 (need exactly 6 for vote circuit: 5 public signals + 1)
+    // Create VK with IC length = 7 (correct: 6 public signals + 1)
     let g1 = bn254_g1_generator(&env);
     let g2 = bn254_g2_generator(&env);
-    let invalid_vk = VerificationKey {
+    let valid_vk = VerificationKey {
         alpha: g1.clone(),
         beta: g2.clone(),
         gamma: g2.clone(),
@@ -2282,8 +2458,8 @@ fn test_set_vk_ic_length_7_fails() {
         ],
     };
 
-    // Should panic - need exactly 6 elements
-    voting_client.set_vk(&1u64, &invalid_vk, &admin);
+    // Should succeed - 7 is the correct IC length for 6 public signals
+    voting_client.set_vk(&1u64, &valid_vk, &admin);
 }
 
 // NOTE: G1/G2 point validation tests are not included here because point validation
@@ -2828,7 +3004,7 @@ fn test_commit_reveal_finalizes_candidate_seed() {
     let first_value = BytesN::from_array(&env, &[1; 32]);
     let second_value = BytesN::from_array(&env, &[2; 32]);
 
-    voting.set_election_config(&1, &proposal_id, &0, &0, &0, &0);
+    voting.set_election_config(&1, &proposal_id, &0, &0, &2, &first);
     voting.commit_randomness(
         &1,
         &proposal_id,
@@ -2932,32 +3108,7 @@ fn test_guardian_can_pause_and_unpause() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #41)")]
-fn test_proposal_creation_cooldown_enforced() {
-    let (env, voting_id, _, _, _, creator) = setup_proposal_env();
-    let client = VotingClient::new(&env, &voting_id);
-    let end_time = env.ledger().timestamp() + 3600;
-
-    client.create_proposal(
-        &1,
-        &String::from_str(&env, "First"),
-        &String::from_str(&env, ""),
-        &end_time,
-        &creator,
-        &VoteMode::Fixed,
-    );
-    client.create_proposal(
-        &1,
-        &String::from_str(&env, "Second"),
-        &String::from_str(&env, ""),
-        &end_time,
-        &creator,
-        &VoteMode::Fixed,
-    );
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #29)")]
+#[should_panic(expected = "Error(Contract, #76)")]
 fn test_pause_blocks_writes_but_allows_reads() {
     let (env, voting_id, _, _, registry_id, admin) = setup_env_with_registry();
     let client = VotingClient::new(&env, &voting_id);
@@ -2986,398 +3137,3032 @@ fn test_pause_expires_after_max_duration() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #30)")]
+#[should_panic(expected = "Error(Contract, #77)")]
 fn test_non_guardian_cannot_pause() {
     let (env, voting_id, _, _, _, _) = setup_env_with_registry();
     VotingClient::new(&env, &voting_id).pause(&Address::generate(&env));
 }
 
-#[test]
-#[should_panic(expected = "Error(Contract, #40)")]
-fn test_concurrent_proposal_limit_enforced() {
-    let (env, voting_id, _, sbt_id, _, _) = setup_proposal_env();
-    let client = VotingClient::new(&env, &voting_id);
-    let sbt = mock_sbt::MockSbtClient::new(&env, &sbt_id);
-    let end_time = env.ledger().timestamp() + 3600;
+// ── Tiered emergency halt tests (ZV-114 / #954) ─────────────────────────────
 
-    for _ in 0..=MAX_CONCURRENT_ELECTIONS {
-        let creator = Address::generate(&env);
-        sbt.set_member(&1, &creator, &true);
-        client.create_proposal(
-            &1,
-            &String::from_str(&env, "Proposal"),
-            &String::from_str(&env, ""),
-            &end_time,
-            &creator,
-            &VoteMode::Fixed,
-        );
+/// Set up a DAO with one member, a VK, and a proposal ready to vote on.
+/// Returns (env, client, guardian, member, proposal_id, nullifier, proof).
+fn setup_halt_vote_env() -> (
+    Env,
+    VotingClient<'static>,
+    Address,
+    Address,
+    u64,
+    U256,
+    Proof,
+) {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let root = U256::from_u32(&env, 12345);
+    tree_client.set_root(&1u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    // Long enough to outlive a FAST_HALT_MAX_DURATION time jump in the
+    // expiry/ratification tests below, so those are actually exercising
+    // the halt gate rather than incidentally hitting VotingClosed.
+    let proposal_id = client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Halt Test"),
+        &String::from_str(&env, ""),
+        &(now + FAST_HALT_MAX_DURATION * 3),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    let guardian = client.guardian();
+    let nullifier = U256::from_u32(&env, 424242);
+    let proof = create_dummy_proof(&env);
+    (env, client, guardian, member, proposal_id, nullifier, proof)
+}
+
+#[test]
+fn test_activate_halt_blocks_vote_submission_tier_only() {
+    let (env, client, guardian, _member, proposal_id, nullifier, proof) = setup_halt_vote_env();
+
+    client.activate_halt(
+        &HALT_TIER_VOTE_SUBMISSION,
+        &String::from_str(&env, "suspected exploit"),
+        &guardian,
+    );
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+    // A different, unhalted tier must remain unaffected.
+    assert!(!client.is_tier_halted(&HALT_TIER_TALLY_FINALIZATION));
+
+    let proposal = client.get_proposal(&1u64, &proposal_id);
+    let res = client.try_vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_fast_halt_expires_automatically_if_not_ratified() {
+    let (env, client, guardian, _member, proposal_id, nullifier, proof) = setup_halt_vote_env();
+
+    client.activate_halt(
+        &HALT_TIER_VOTE_SUBMISSION,
+        &String::from_str(&env, "temporary"),
+        &guardian,
+    );
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + FAST_HALT_MAX_DURATION);
+    assert!(!client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    // And voting actually works again - the gate, not just the getter, sees the expiry.
+    let proposal = client.get_proposal(&1u64, &proposal_id);
+    client.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+}
+
+#[test]
+fn test_fast_halt_resumed_early_by_its_activator() {
+    let (env, client, guardian, _member, proposal_id, nullifier, proof) = setup_halt_vote_env();
+
+    client.activate_halt(
+        &HALT_TIER_VOTE_SUBMISSION,
+        &String::from_str(&env, "false alarm"),
+        &guardian,
+    );
+    let resumed = client.resume_halt(&guardian);
+    assert!(resumed);
+    assert!(!client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    let proposal = client.get_proposal(&1u64, &proposal_id);
+    client.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+}
+
+#[test]
+fn test_fast_halt_cannot_be_resumed_by_a_non_activator() {
+    let (env, client, guardian, _member, _proposal_id, _nullifier, _proof) = setup_halt_vote_env();
+    client.activate_halt(
+        &HALT_TIER_VOTE_SUBMISSION,
+        &String::from_str(&env, "x"),
+        &guardian,
+    );
+
+    let someone_else = Address::generate(&env);
+    let res = client.try_resume_halt(&someone_else);
+    assert!(res.is_err());
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+}
+
+#[test]
+fn test_ratified_halt_survives_fast_expiry_and_requires_quorum_to_resume() {
+    let (env, client, guardian, _member, proposal_id, nullifier, proof) = setup_halt_vote_env();
+
+    let signer_a = Address::generate(&env);
+    let signer_b = Address::generate(&env);
+    let signer_c = Address::generate(&env);
+    client.set_halt_quorum(
+        &soroban_sdk::vec![&env, signer_a.clone(), signer_b.clone(), signer_c.clone()],
+        &2u32,
+        &guardian,
+    );
+
+    client.activate_halt(
+        &HALT_TIER_VOTE_SUBMISSION,
+        &String::from_str(&env, "under investigation"),
+        &guardian,
+    );
+
+    // One approval is not enough to ratify.
+    assert!(!client.ratify_halt(&signer_a));
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    // A second, distinct signer's approval ratifies it.
+    assert!(client.ratify_halt(&signer_b));
+
+    // Ratified: survives past what would have been the fast-halt expiry.
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + FAST_HALT_MAX_DURATION + 1);
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    let proposal = client.get_proposal(&1u64, &proposal_id);
+    let res = client.try_vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+    assert!(res.is_err());
+
+    // The original activator alone cannot resume a ratified halt.
+    let res = client.try_resume_halt(&guardian);
+    assert!(res.is_err());
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    // Quorum resume: one approval isn't enough either.
+    assert!(!client.resume_halt(&signer_a));
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+    assert!(client.resume_halt(&signer_c));
+    assert!(!client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    client.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+}
+
+#[test]
+fn test_halt_ratification_rejects_duplicate_and_unknown_signer() {
+    let (env, client, guardian, _member, _proposal_id, _nullifier, _proof) = setup_halt_vote_env();
+    let signer_a = Address::generate(&env);
+    let signer_b = Address::generate(&env);
+    client.set_halt_quorum(
+        &soroban_sdk::vec![&env, signer_a.clone(), signer_b.clone()],
+        &2u32,
+        &guardian,
+    );
+    client.activate_halt(
+        &HALT_TIER_VOTE_SUBMISSION,
+        &String::from_str(&env, "x"),
+        &guardian,
+    );
+
+    assert!(!client.ratify_halt(&signer_a));
+    let dup = client.try_ratify_halt(&signer_a);
+    assert!(dup.is_err());
+
+    let unknown = Address::generate(&env);
+    let res = client.try_ratify_halt(&unknown);
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_invalid_halt_tier_and_quorum_rejected() {
+    let (env, client, guardian, ..) = setup_halt_vote_env();
+
+    // Zero tiers / a bit outside the known mask.
+    assert!(client
+        .try_activate_halt(&0u32, &String::from_str(&env, "x"), &guardian)
+        .is_err());
+    assert!(client
+        .try_activate_halt(&0x8u32, &String::from_str(&env, "x"), &guardian)
+        .is_err());
+
+    // Threshold above signer count.
+    let signer_a = Address::generate(&env);
+    assert!(client
+        .try_set_halt_quorum(&soroban_sdk::vec![&env, signer_a], &2u32, &guardian)
+        .is_err());
+}
+
+#[test]
+fn test_treasury_execution_tier_has_no_gated_entrypoint_but_is_queryable() {
+    let (env, client, guardian, ..) = setup_halt_vote_env();
+    assert!(!client.is_tier_halted(&HALT_TIER_TREASURY_EXECUTION));
+    client.activate_halt(
+        &HALT_TIER_TREASURY_EXECUTION,
+        &String::from_str(&env, "pending review"),
+        &guardian,
+    );
+    assert!(client.is_tier_halted(&HALT_TIER_TREASURY_EXECUTION));
+    // Other tiers remain independently unaffected.
+    assert!(!client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+}
+
+#[test]
+fn test_tally_finalization_tier_blocks_submit_recursive_tally() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    sbt_client.set_member(&1u64, &member, &true);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    tree_client.set_root(&1u64, &U256::from_u32(&env, 12345));
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry_client.set_admin(&1u64, &admin);
+    client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let dao_id = 1u64;
+    client.set_recursive_vk(&dao_id, &Bytes::from_slice(&env, &[1, 2, 3, 4]), &admin);
+    client.set_tally_vk(&dao_id, &create_dummy_vk(&env), &admin);
+
+    let end_time = env.ledger().timestamp() + 3600;
+    let prop_id = client.create_proposal(
+        &dao_id,
+        &String::from_str(&env, "Tally Halt Test"),
+        &String::from_str(&env, "ipfs://QmTest"),
+        &end_time,
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    let guardian = client.guardian();
+    client.activate_halt(
+        &HALT_TIER_TALLY_FINALIZATION,
+        &String::from_str(&env, "tally dispute"),
+        &guardian,
+    );
+
+    let proof = create_dummy_proof(&env);
+    let res = client.try_submit_recursive_tally(
+        &dao_id,
+        &prop_id,
+        &1000u64,
+        &650u64,
+        &350u64,
+        &U256::from_u32(&env, 0),
+        &proof,
+    );
+    assert!(res.is_err());
+}
+
+// ── Candidate index bounds tests ────────────────────────────────────────────
+
+#[test]
+fn test_election_config_stores_num_candidates() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let root = U256::from_u32(&env, 12345);
+    tree_client.set_root(&1u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Test"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    voting_client.set_election_config(&1u64, &proposal_id, &0, &0, &3u32, &admin);
+
+    let config = voting_client.get_election_config(&1u64, &proposal_id);
+    assert!(config.is_some());
+    assert_eq!(config.unwrap().num_candidates, 3);
+    assert_eq!(voting_client.get_num_candidates(&1u64, &proposal_id), 3);
+}
+
+#[test]
+fn test_get_num_candidates_defaults_to_zero() {
+    let (env, voting_id, _, _, _, _) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    assert_eq!(voting_client.get_num_candidates(&1u64, &999), 0);
+}
+
+#[test]
+fn test_vote_succeeds_when_num_candidates_not_set() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let root = U256::from_u32(&env, 12345);
+    tree_client.set_root(&1u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Test"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    let proposal = voting_client.get_proposal(&1u64, &proposal_id);
+    let nullifier = U256::from_u32(&env, 99999);
+    let proof = create_dummy_proof(&env);
+
+    voting_client.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+
+    let updated = voting_client.get_proposal(&1u64, &proposal_id);
+    assert_eq!(updated.yes_votes, 1);
+    assert_eq!(updated.no_votes, 0);
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_vote_with_num_candidates_1_rejects_vote_choice_1() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let root = U256::from_u32(&env, 12345);
+    tree_client.set_root(&1u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Test"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    voting_client.set_election_config(&1u64, &proposal_id, &0, &0, &1u32, &admin);
+
+    let proposal = voting_client.get_proposal(&1u64, &proposal_id);
+    let nullifier = U256::from_u32(&env, 99999);
+    let proof = create_dummy_proof(&env);
+
+    // vote_choice=true -> index 1 >= num_candidates(1) -> panics
+    voting_client.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+}
+
+#[test]
+fn test_vote_with_num_candidates_2_accepts_both_choices() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let root = U256::from_u32(&env, 12345);
+    tree_client.set_root(&1u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Test"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    voting_client.set_election_config(&1u64, &proposal_id, &0, &0, &2u32, &admin);
+
+    let proposal = voting_client.get_proposal(&1u64, &proposal_id);
+    let proof = create_dummy_proof(&env);
+
+    let nullifier1 = U256::from_u32(&env, 11111);
+    voting_client.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier1,
+        &proposal.eligible_root,
+        &proof,
+    );
+
+    let nullifier2 = U256::from_u32(&env, 22222);
+    voting_client.vote(
+        &1u64,
+        &proposal_id,
+        &false,
+        &nullifier2,
+        &proposal.eligible_root,
+        &proof,
+    );
+
+    let updated = voting_client.get_proposal(&1u64, &proposal_id);
+    assert_eq!(updated.yes_votes, 1);
+    assert_eq!(updated.no_votes, 1);
+}
+
+// ── ProposalState transition matrix tests (#54) ──────────────────────────────
+
+#[test]
+fn test_valid_transitions() {
+    assert!(ProposalState::Active.is_valid_transition(ProposalState::Closed));
+    assert!(ProposalState::Closed.is_valid_transition(ProposalState::Archived));
+}
+
+#[test]
+fn test_invalid_transitions_from_active() {
+    assert!(!ProposalState::Active.is_valid_transition(ProposalState::Archived));
+    assert!(!ProposalState::Active.is_valid_transition(ProposalState::Active));
+}
+
+#[test]
+fn test_invalid_transitions_from_closed() {
+    assert!(!ProposalState::Closed.is_valid_transition(ProposalState::Active));
+    assert!(!ProposalState::Closed.is_valid_transition(ProposalState::Closed));
+}
+
+#[test]
+fn test_archived_is_terminal() {
+    assert!(!ProposalState::Archived.is_valid_transition(ProposalState::Active));
+    assert!(!ProposalState::Archived.is_valid_transition(ProposalState::Closed));
+    assert!(!ProposalState::Archived.is_valid_transition(ProposalState::Archived));
+}
+
+// ── Reentrancy Guard Tests ─────────────────────────────────────────────────
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_reentrancy_lock_prevents_reentrant_vote() {
+    // Verify that setting the reentrancy lock (simulating a reentrant call)
+    // causes the vote function to panic with ReentrantCall.
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let root = U256::from_u32(&env, 12345);
+    tree_client.set_root(&1u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Reentrant test"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    // Simulate a reentrant call by manually setting the ReentrancyLock flag
+    env.as_contract(&voting_id, || {
+        env.storage()
+            .instance()
+            .set(&DataKey::ReentrancyLock, &true);
+    });
+
+    // This should panic because the lock is already set
+    let proposal = voting_client.get_proposal(&1u64, &proposal_id);
+    let nullifier = U256::from_u32(&env, 77777);
+    let proof = create_dummy_proof(&env);
+
+    voting_client.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+}
+
+#[test]
+fn test_successful_vote_clears_reentrancy_lock() {
+    // Verify that after a successful vote, the reentrancy lock is cleared,
+    // allowing a subsequent vote with a different nullifier.
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let root = U256::from_u32(&env, 12345);
+    tree_client.set_root(&1u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Lock clear test"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    let proposal = voting_client.get_proposal(&1u64, &proposal_id);
+
+    // First vote should succeed
+    let nullifier1 = U256::from_u32(&env, 1001);
+    let proof = create_dummy_proof(&env);
+    voting_client.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier1,
+        &proposal.eligible_root,
+        &proof,
+    );
+
+    // Verify lock is cleared by checking the ReentrancyLock key doesn't exist
+    let lock_cleared = env.as_contract(&voting_id, || {
+        !env.storage().instance().has(&DataKey::ReentrancyLock)
+    });
+    assert!(
+        lock_cleared,
+        "Reentrancy lock should be cleared after successful vote"
+    );
+
+    // Second vote with different nullifier should also succeed (lock was cleared)
+    let nullifier2 = U256::from_u32(&env, 1002);
+    voting_client.vote(
+        &1u64,
+        &proposal_id,
+        &false,
+        &nullifier2,
+        &proposal.eligible_root,
+        &proof,
+    );
+
+    let updated = voting_client.get_proposal(&1u64, &proposal_id);
+    assert_eq!(updated.yes_votes, 1);
+    assert_eq!(updated.no_votes, 1);
+}
+
+#[test]
+fn test_recursive_tally_submission() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    sbt_client.set_member(&1u64, &member, &true);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    tree_client.set_root(&1u64, &U256::from_u32(&env, 12345));
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let root = U256::from_u32(&env, 12345);
+    tree_client.set_root(&1u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let dao_id = 1u64;
+
+    // Set recursive VK
+    let vk_bytes = Bytes::from_slice(&env, &[1, 2, 3, 4]);
+    client.set_recursive_vk(&dao_id, &vk_bytes, &admin);
+    client.set_tally_vk(&dao_id, &create_dummy_vk(&env), &admin);
+    let stored_vk = client.get_recursive_vk(&dao_id);
+    assert_eq!(stored_vk, Some(vk_bytes));
+
+    // Create a proposal
+    let end_time = env.ledger().timestamp() + 3600;
+    let prop_id = client.create_proposal(
+        &dao_id,
+        &String::from_str(&env, "Recursive Test Proposal"),
+        &String::from_str(&env, "ipfs://QmTest"),
+        &end_time,
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    // Submit recursive tally
+    let num_votes = 1000u64;
+    let yes_votes = 650u64;
+    let no_votes = 350u64;
+    let final_acc = U256::from_u32(&env, 0);
+    let proof = create_dummy_proof(&env);
+
+    client.submit_recursive_tally(
+        &dao_id, &prop_id, &num_votes, &yes_votes, &no_votes, &final_acc, &proof,
+    );
+
+    let tally = client.get_recursive_tally(&dao_id, &prop_id).unwrap();
+    assert_eq!(tally.num_votes, 1000);
+    assert_eq!(tally.yes_votes, 650);
+    assert_eq!(tally.no_votes, 350);
+
+    let prop_info = client.get_proposal(&dao_id, &prop_id);
+    assert_eq!(prop_info.yes_votes, 650);
+    assert_eq!(prop_info.no_votes, 350);
+    assert_eq!(prop_info.state, ProposalState::Closed);
+}
+
+// ============================================================================
+// Universal tally-semantics verification (ZV-112 / Issue #952, #699)
+// ============================================================================
+
+/// Create a `Registration`-state proposal, pin `semantics_id`/`semantics_version`
+/// on it, register a matching dummy VK, then activate it. Returns
+/// (env, client, admin, dao_id, proposal_id).
+fn setup_universal_tally_proposal(
+    semantics_id: u32,
+    semantics_version: u32,
+    num_public_signals: u32,
+) -> (Env, VotingClient<'static>, Address, u64, u64) {
+    let (env, voting_id, _tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    sbt_client.set_member(&1u64, &member, &true);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry_client.set_admin(&1u64, &admin);
+    client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let dao_id = 1u64;
+    let now = env.ledger().timestamp();
+    let proposal_id = client.create_proposal_in_registration(
+        &dao_id,
+        &String::from_str(&env, "Universal Tally Test Proposal"),
+        &String::from_str(&env, "ipfs://QmTest"),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    client.set_proposal_semantics(
+        &dao_id,
+        &proposal_id,
+        &semantics_id,
+        &semantics_version,
+        &admin,
+    );
+    client.set_semantics_vk(
+        &dao_id,
+        &semantics_id,
+        &semantics_version,
+        &create_dummy_tally_vk(&env, num_public_signals),
+        &admin,
+    );
+    client.activate_proposal(&dao_id, &proposal_id, &admin);
+
+    (env, client, admin, dao_id, proposal_id)
+}
+
+#[test]
+fn test_universal_tally_yes_no_submission() {
+    let (env, client, _admin, dao_id, proposal_id) =
+        setup_universal_tally_proposal(SEMANTICS_YES_NO, 1, UNIVERSAL_TALLY_YES_NO_NUM_SIGNALS);
+
+    let proof = create_dummy_proof(&env);
+    let nullifier_acc = U256::from_u32(&env, 0);
+    client.submit_universal_tally(
+        &dao_id,
+        &proposal_id,
+        &SEMANTICS_YES_NO,
+        &1u32,
+        &10u64,
+        &6u64,
+        &4u64,
+        &0u64,
+        &0u64,
+        &nullifier_acc,
+        &proof,
+    );
+
+    let tally = client.get_universal_tally(&dao_id, &proposal_id).unwrap();
+    assert_eq!(tally.semantics_id, SEMANTICS_YES_NO);
+    assert_eq!(tally.yes_votes, 6);
+    assert_eq!(tally.no_votes, 4);
+
+    let prop_info = client.get_proposal(&dao_id, &proposal_id);
+    assert_eq!(prop_info.yes_votes, 6);
+    assert_eq!(prop_info.no_votes, 4);
+    assert_eq!(prop_info.state, ProposalState::Closed);
+}
+
+#[test]
+fn test_universal_tally_quadratic_submission() {
+    let (env, client, _admin, dao_id, proposal_id) = setup_universal_tally_proposal(
+        SEMANTICS_QUADRATIC,
+        1,
+        UNIVERSAL_TALLY_QUADRATIC_NUM_SIGNALS,
+    );
+
+    let proof = create_dummy_proof(&env);
+    let nullifier_acc = U256::from_u32(&env, 0);
+    client.submit_universal_tally(
+        &dao_id,
+        &proposal_id,
+        &SEMANTICS_QUADRATIC,
+        &1u32,
+        &3u64,
+        &0u64,
+        &0u64,
+        &14u64,
+        &0u64,
+        &nullifier_acc,
+        &proof,
+    );
+
+    let tally = client.get_universal_tally(&dao_id, &proposal_id).unwrap();
+    assert_eq!(tally.semantics_id, SEMANTICS_QUADRATIC);
+    assert_eq!(tally.total_credits_spent, 14);
+
+    // QV results do not feed the legacy yes/no fields.
+    let prop_info = client.get_proposal(&dao_id, &proposal_id);
+    assert_eq!(prop_info.yes_votes, 0);
+    assert_eq!(prop_info.no_votes, 0);
+}
+
+#[test]
+fn test_universal_tally_rejects_mismatched_semantics() {
+    let (env, client, _admin, dao_id, proposal_id) =
+        setup_universal_tally_proposal(SEMANTICS_YES_NO, 1, UNIVERSAL_TALLY_YES_NO_NUM_SIGNALS);
+
+    let proof = create_dummy_proof(&env);
+    let nullifier_acc = U256::from_u32(&env, 0);
+
+    // Proof declares QV even though the proposal is pinned to yes/no.
+    let res = client.try_submit_universal_tally(
+        &dao_id,
+        &proposal_id,
+        &SEMANTICS_QUADRATIC,
+        &1u32,
+        &3u64,
+        &0u64,
+        &0u64,
+        &14u64,
+        &0u64,
+        &nullifier_acc,
+        &proof,
+    );
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_universal_tally_rejects_cross_semantics_output_leakage() {
+    // Pinned + declared tuple both say yes/no, but the caller also smuggles
+    // in a non-zero QV output - must be rejected even though the tuple matches.
+    let (env, client, _admin, dao_id, proposal_id) =
+        setup_universal_tally_proposal(SEMANTICS_YES_NO, 1, UNIVERSAL_TALLY_YES_NO_NUM_SIGNALS);
+
+    let proof = create_dummy_proof(&env);
+    let nullifier_acc = U256::from_u32(&env, 0);
+    let res = client.try_submit_universal_tally(
+        &dao_id,
+        &proposal_id,
+        &SEMANTICS_YES_NO,
+        &1u32,
+        &10u64,
+        &6u64,
+        &4u64,
+        &999u64, // non-zero totalCreditsSpent under a yes/no tuple
+        &0u64,
+        &nullifier_acc,
+        &proof,
+    );
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_set_proposal_semantics_is_one_shot() {
+    let (_env, client, admin, dao_id, proposal_id) =
+        setup_universal_tally_proposal(SEMANTICS_YES_NO, 1, UNIVERSAL_TALLY_YES_NO_NUM_SIGNALS);
+
+    // Proposal was already activated by the fixture, so even a repeat call
+    // with the same tuple is now also rejected for being past Registration;
+    // this just confirms pinning is not silently idempotent either way.
+    let res =
+        client.try_set_proposal_semantics(&dao_id, &proposal_id, &SEMANTICS_YES_NO, &1u32, &admin);
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_submit_universal_tally_without_pinned_semantics_fails() {
+    let (env, voting_id, _tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    sbt_client.set_member(&1u64, &member, &true);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry_client.set_admin(&1u64, &admin);
+    client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let dao_id = 1u64;
+    let now = env.ledger().timestamp();
+    let proposal_id = client.create_proposal_in_registration(
+        &dao_id,
+        &String::from_str(&env, "No Semantics Pinned"),
+        &String::from_str(&env, "ipfs://QmTest"),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+    client.activate_proposal(&dao_id, &proposal_id, &admin);
+
+    let proof = create_dummy_proof(&env);
+    let nullifier_acc = U256::from_u32(&env, 0);
+    let res = client.try_submit_universal_tally(
+        &dao_id,
+        &proposal_id,
+        &SEMANTICS_YES_NO,
+        &1u32,
+        &1u64,
+        &1u64,
+        &0u64,
+        &0u64,
+        &0u64,
+        &nullifier_acc,
+        &proof,
+    );
+    assert!(res.is_err());
+}
+
+// ============================================================================
+// Quadratic voting with range proofs (issue #50)
+// ============================================================================
+
+// QV circuit has 6 public signals -> IC length must be 7.
+/// A verification key shaped for the Sybil-weighted circuit.
+///
+/// `set_sybil_vk` checks `ic.len() == SYBIL_NUM_PUBLIC_SIGNALS + 1` (= 10), which
+/// is a different arity from the plain vote circuit's 7, so the shared
+/// `create_dummy_vk` is rejected by it.
+fn create_dummy_sybil_vk(env: &Env) -> VerificationKey {
+    let g1 = bn254_g1_generator(env);
+    let g2 = bn254_g2_generator(env);
+    let mut ic = soroban_sdk::Vec::new(env);
+    for _ in 0..10u32 {
+        ic.push_back(g1.clone());
+    }
+    VerificationKey {
+        alpha: g1.clone(),
+        beta: g2.clone(),
+        gamma: g2.clone(),
+        delta: g2.clone(),
+        ic,
+    }
+}
+
+/// The Sybil-weighted circuit takes the same `Proof` type as the vote circuit;
+/// the stubbed verifier means its contents do not matter here.
+/// A verification key shaped for the commit-reveal circuit
+/// (`COMMIT_NUM_PUBLIC_SIGNALS + 1` = 5 IC entries).
+fn create_dummy_commit_vk(env: &Env) -> VerificationKey {
+    let g1 = bn254_g1_generator(env);
+    let g2 = bn254_g2_generator(env);
+    let mut ic = soroban_sdk::Vec::new(env);
+    for _ in 0..5u32 {
+        ic.push_back(g1.clone());
+    }
+    VerificationKey {
+        alpha: g1.clone(),
+        beta: g2.clone(),
+        gamma: g2.clone(),
+        delta: g2.clone(),
+        ic,
+    }
+}
+
+fn create_dummy_sybil_proof(env: &Env) -> Proof {
+    create_dummy_proof(env)
+}
+
+fn create_dummy_qv_vk(env: &Env) -> VerificationKey {
+    let g1 = bn254_g1_generator(env);
+    let g2 = bn254_g2_generator(env);
+    VerificationKey {
+        alpha: g1.clone(),
+        beta: g2.clone(),
+        gamma: g2.clone(),
+        delta: g2.clone(),
+        ic: soroban_sdk::vec![
+            env,
+            g1.clone(),
+            g1.clone(),
+            g1.clone(),
+            g1.clone(),
+            g1.clone(),
+            g1.clone(),
+            g1.clone()
+        ],
+    }
+}
+
+// Tally VK with `num_public + 1` IC points.
+fn create_dummy_tally_vk(env: &Env, num_public: u32) -> VerificationKey {
+    let g1 = bn254_g1_generator(env);
+    let g2 = bn254_g2_generator(env);
+    let mut ic = soroban_sdk::vec![env];
+    for _ in 0..(num_public + 1) {
+        ic.push_back(g1.clone());
+    }
+    VerificationKey {
+        alpha: g1.clone(),
+        beta: g2.clone(),
+        gamma: g2.clone(),
+        delta: g2,
+        ic,
+    }
+}
+
+// Register mocks, give `member` an SBT, set the root + admin + QV VK, and create
+// a quadratic proposal. Returns (env, voting_client, proposal_id, eligible_root).
+fn setup_qv_round() -> (Env, VotingClient<'static>, Address, u64, U256) {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let root = U256::from_u32(&env, 12345);
+    tree_client.set_root(&1u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_qv_vk(&1u64, &create_dummy_qv_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_qv_proposal(
+        &1u64,
+        &String::from_str(&env, "QV Round"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+    );
+    let proposal = voting_client.get_proposal(&1u64, &proposal_id);
+    (
+        env,
+        voting_client,
+        admin,
+        proposal_id,
+        proposal.eligible_root,
+    )
+}
+
+#[test]
+fn test_quadratic_set_qv_vk_and_version() {
+    let (env, voting_id, _tree_id, _sbt_id, registry_id, _member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry_client.set_admin(&1u64, &admin);
+
+    assert_eq!(voting_client.qv_vk_version(&1u64), 0);
+    voting_client.set_qv_vk(&1u64, &create_dummy_qv_vk(&env), &admin);
+    assert_eq!(voting_client.qv_vk_version(&1u64), 1);
+    voting_client.set_qv_vk(&1u64, &create_dummy_qv_vk(&env), &admin);
+    assert_eq!(voting_client.qv_vk_version(&1u64), 2);
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_quadratic_set_qv_vk_wrong_ic_length_fails() {
+    let (env, voting_id, _tree_id, _sbt_id, registry_id, _member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry_client.set_admin(&1u64, &admin);
+    let mut bad_vk = create_dummy_vk(&env);
+    bad_vk.ic.pop_back();
+    voting_client.set_qv_vk(&1u64, &bad_vk, &admin);
+}
+
+#[test]
+fn test_quadratic_create_proposal() {
+    let (_env, voting_client, _admin, proposal_id, _root) = setup_qv_round();
+    let proposal = voting_client.get_proposal(&1u64, &proposal_id);
+    assert_eq!(proposal.vote_mode, VoteMode::Quadratic);
+    assert_eq!(
+        voting_client.get_vote_mode(&1u64, &proposal_id),
+        VoteMode::Quadratic
+    );
+    assert_eq!(voting_client.qv_ballot_count(&1u64, &proposal_id), 0);
+}
+
+#[test]
+fn test_quadratic_cast_vote_success() {
+    let (env, voting_client, _admin, proposal_id, root) = setup_qv_round();
+
+    let nullifier = U256::from_u32(&env, 77777);
+    let alloc_hash = U256::from_u32(&env, 424242);
+    let proof = create_dummy_proof(&env);
+
+    // 3^2 + 1^2 + 0 = 10 credits, within the budget of 100.
+    voting_client.cast_qv_vote(
+        &1u64,
+        &proposal_id,
+        &nullifier,
+        &root,
+        &10u64,
+        &alloc_hash,
+        &proof,
+    );
+
+    assert_eq!(voting_client.qv_ballot_count(&1u64, &proposal_id), 1);
+    assert_eq!(voting_client.qv_credits_total(&1u64, &proposal_id), 10u128);
+    assert!(voting_client.is_qv_nullifier_used(&1u64, &proposal_id, &nullifier));
+    let ballot = voting_client.get_qv_ballot(&1u64, &proposal_id, &nullifier);
+    assert_eq!(ballot.total_credits_spent, 10u64);
+    assert_eq!(ballot.allocations_hash, alloc_hash);
+}
+
+#[test]
+fn test_quadratic_credits_total_accumulates() {
+    let (env, voting_client, _admin, proposal_id, root) = setup_qv_round();
+    let proof = create_dummy_proof(&env);
+
+    voting_client.cast_qv_vote(
+        &1u64,
+        &proposal_id,
+        &U256::from_u32(&env, 11),
+        &root,
+        &10u64,
+        &U256::from_u32(&env, 111),
+        &proof,
+    );
+    voting_client.cast_qv_vote(
+        &1u64,
+        &proposal_id,
+        &U256::from_u32(&env, 22),
+        &root,
+        &25u64,
+        &U256::from_u32(&env, 222),
+        &proof,
+    );
+
+    assert_eq!(voting_client.qv_ballot_count(&1u64, &proposal_id), 2);
+    assert_eq!(voting_client.qv_credits_total(&1u64, &proposal_id), 35u128);
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_quadratic_double_vote_fails() {
+    let (env, voting_client, _admin, proposal_id, root) = setup_qv_round();
+    let nullifier = U256::from_u32(&env, 77777);
+    let proof = create_dummy_proof(&env);
+    voting_client.cast_qv_vote(
+        &1u64,
+        &proposal_id,
+        &nullifier,
+        &root,
+        &10u64,
+        &U256::from_u32(&env, 1),
+        &proof,
+    );
+    // Same nullifier again -> NullifierUsed.
+    voting_client.cast_qv_vote(
+        &1u64,
+        &proposal_id,
+        &nullifier,
+        &root,
+        &4u64,
+        &U256::from_u32(&env, 2),
+        &proof,
+    );
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_quadratic_budget_exceeded_fails() {
+    let (env, voting_client, _admin, proposal_id, root) = setup_qv_round();
+    let proof = create_dummy_proof(&env);
+    // 101 > MAX_QV_BUDGET (100).
+    voting_client.cast_qv_vote(
+        &1u64,
+        &proposal_id,
+        &U256::from_u32(&env, 5),
+        &root,
+        &101u64,
+        &U256::from_u32(&env, 9),
+        &proof,
+    );
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_quadratic_wrong_root_fails() {
+    let (env, voting_client, _admin, proposal_id, _root) = setup_qv_round();
+    let proof = create_dummy_proof(&env);
+    // Root does not match the snapshot -> RootMismatch.
+    voting_client.cast_qv_vote(
+        &1u64,
+        &proposal_id,
+        &U256::from_u32(&env, 5),
+        &U256::from_u32(&env, 999999),
+        &10u64,
+        &U256::from_u32(&env, 9),
+        &proof,
+    );
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_quadratic_zero_nullifier_fails() {
+    let (env, voting_client, _admin, proposal_id, root) = setup_qv_round();
+    let proof = create_dummy_proof(&env);
+    voting_client.cast_qv_vote(
+        &1u64,
+        &proposal_id,
+        &U256::from_u32(&env, 0),
+        &root,
+        &10u64,
+        &U256::from_u32(&env, 9),
+        &proof,
+    );
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_quadratic_regular_vote_on_qv_proposal_fails() {
+    let (env, voting_client, _admin, proposal_id, root) = setup_qv_round();
+    let proof = create_dummy_proof(&env);
+    // The plain `vote` entrypoint must reject a Quadratic proposal.
+    voting_client.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 5),
+        &root,
+        &proof,
+    );
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_quadratic_cast_on_non_qv_proposal_fails() {
+    // Build a regular Fixed proposal, then try to cast a QV ballot on it.
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let root = U256::from_u32(&env, 12345);
+    tree_client.set_root(&1u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Fixed"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+    let proof = create_dummy_proof(&env);
+    voting_client.cast_qv_vote(
+        &1u64,
+        &proposal_id,
+        &U256::from_u32(&env, 5),
+        &root,
+        &10u64,
+        &U256::from_u32(&env, 9),
+        &proof,
+    );
+}
+
+#[test]
+fn test_quadratic_tally_record_and_get() {
+    let (env, voting_client, admin, proposal_id, root) = setup_qv_round();
+    let proof = create_dummy_proof(&env);
+
+    // Two ballots cast on-chain (allocations stay private).
+    voting_client.cast_qv_vote(
+        &1u64,
+        &proposal_id,
+        &U256::from_u32(&env, 11),
+        &root,
+        &10u64,
+        &U256::from_u32(&env, 111),
+        &proof,
+    );
+    voting_client.cast_qv_vote(
+        &1u64,
+        &proposal_id,
+        &U256::from_u32(&env, 22),
+        &root,
+        &9u64,
+        &U256::from_u32(&env, 222),
+        &proof,
+    );
+
+    // Off-chain aggregation produced these per-proposal totals; commit them
+    // on-chain with a tally proof. Public signals = [round_id, 3 ids, 3 tallies]
+    // = 7 -> tally VK IC length 8.
+    voting_client.set_qv_tally_vk(&1u64, &create_dummy_tally_vk(&env, 7), &admin);
+
+    let proposal_ids = soroban_sdk::vec![&env, 100u64, 200u64, 300u64];
+    let tallies = soroban_sdk::vec![&env, 5u64, 3u64, 0u64];
+    voting_client.record_qv_tally(&1u64, &proposal_id, &proposal_ids, &tallies, &proof);
+
+    assert!(voting_client.is_qv_tally_finalized(&1u64, &proposal_id));
+    assert_eq!(
+        voting_client.get_qv_tally(&1u64, &proposal_id, &100u64),
+        5u64
+    );
+    assert_eq!(
+        voting_client.get_qv_tally(&1u64, &proposal_id, &200u64),
+        3u64
+    );
+    assert_eq!(
+        voting_client.get_qv_tally(&1u64, &proposal_id, &300u64),
+        0u64
+    );
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_quadratic_tally_length_mismatch_fails() {
+    let (env, voting_client, admin, proposal_id, _root) = setup_qv_round();
+    let proof = create_dummy_proof(&env);
+    voting_client.set_qv_tally_vk(&1u64, &create_dummy_tally_vk(&env, 7), &admin);
+    let proposal_ids = soroban_sdk::vec![&env, 100u64, 200u64, 300u64];
+    let tallies = soroban_sdk::vec![&env, 5u64, 3u64]; // one short
+    voting_client.record_qv_tally(&1u64, &proposal_id, &proposal_ids, &tallies, &proof);
+}
+
+/// Issue #64: nullifiers are election-scoped by (dao_id, proposal_id).
+/// Using the same nullifier hash in election A must not mark it used in election B.
+#[test]
+fn test_nullifier_domain_separation_across_elections() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    sbt_client.set_member(&2u64, &member, &true);
+    let root = U256::from_u32(&env, 4242);
+    tree_client.set_root(&1u64, &root);
+    tree_client.set_root(&2u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    registry_client.set_admin(&2u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+    voting_client.set_vk(&2u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let election_a = voting_client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Election A"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+    env.ledger().set_timestamp(now + 300);
+    let now2 = env.ledger().timestamp();
+    let election_b = voting_client.create_proposal(
+        &2u64,
+        &String::from_str(&env, "Election B"),
+        &String::from_str(&env, ""),
+        &(now2 + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    let shared_nullifier = U256::from_u32(&env, 0xDEAD);
+    let proof = create_dummy_proof(&env);
+    let prop_a = voting_client.get_proposal(&1u64, &election_a);
+    let prop_b = voting_client.get_proposal(&2u64, &election_b);
+
+    // Vote in election A
+    voting_client.vote(
+        &1u64,
+        &election_a,
+        &true,
+        &shared_nullifier,
+        &prop_a.eligible_root,
+        &proof,
+    );
+
+    // Scoped queries: used in A, unused in B
+    assert!(voting_client.is_nullifier_used(&1u64, &election_a, &shared_nullifier));
+    assert!(voting_client.has_nullifier_been_used(&1u64, &election_a, &shared_nullifier));
+    assert!(!voting_client.is_nullifier_used(&2u64, &election_b, &shared_nullifier));
+    assert!(!voting_client.has_nullifier_been_used(&2u64, &election_b, &shared_nullifier));
+
+    // Same nullifier value must still be votable in election B (no global DoS)
+    voting_client.vote(
+        &2u64,
+        &election_b,
+        &false,
+        &shared_nullifier,
+        &prop_b.eligible_root,
+        &proof,
+    );
+    assert!(voting_client.is_nullifier_used(&2u64, &election_b, &shared_nullifier));
+}
+
+/// Issue #64: migrate LegacyNullifierUsed(n) → Nullifier(dao, proposal, n).
+#[test]
+fn test_migrate_nullifier_to_election_scope() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let root = U256::from_u32(&env, 111);
+    tree_client.set_root(&1u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Migrate election"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    let nullifier = U256::from_u32(&env, 777);
+    // Seed a legacy flat nullifier entry directly in storage
+    env.as_contract(&voting_id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::LegacyNullifierUsed(nullifier.clone()), &true);
+    });
+
+    assert!(!voting_client.is_nullifier_used(&1u64, &proposal_id, &nullifier));
+
+    let migrated = voting_client.migrate_nullifier(&1u64, &proposal_id, &nullifier, &admin);
+    assert!(migrated);
+    assert!(voting_client.is_nullifier_used(&1u64, &proposal_id, &nullifier));
+
+    // Second migrate is a no-op (legacy already removed)
+    let migrated_again = voting_client.migrate_nullifier(&1u64, &proposal_id, &nullifier, &admin);
+    assert!(!migrated_again);
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_tally_yes_votes_overflow_fails() {
+    let (env, voting_id, _tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    sbt_client.set_member(&1u64, &member, &true);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry_client.set_admin(&1u64, &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Title"),
+        &String::from_str(&env, "Desc"),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    let key = DataKey::Proposal(1u64, proposal_id);
+    let mut proposal: ProposalInfo =
+        env.as_contract(&voting_id, || env.storage().persistent().get(&key).unwrap());
+    proposal.yes_votes = u64::MAX;
+    env.as_contract(&voting_id, || {
+        env.storage().persistent().set(&key, &proposal);
+    });
+
+    let nullifier = U256::from_u32(&env, 123);
+    let proof = create_dummy_proof(&env);
+    let root = voting_client.get_eligible_root(&1u64, &proposal_id);
+
+    voting_client.vote(&1u64, &proposal_id, &true, &nullifier, &root, &proof);
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_tally_no_votes_overflow_fails() {
+    let (env, voting_id, _tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    sbt_client.set_member(&1u64, &member, &true);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry_client.set_admin(&1u64, &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Title"),
+        &String::from_str(&env, "Desc"),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    let key = DataKey::Proposal(1u64, proposal_id);
+    let mut proposal: ProposalInfo =
+        env.as_contract(&voting_id, || env.storage().persistent().get(&key).unwrap());
+    proposal.no_votes = u64::MAX;
+    env.as_contract(&voting_id, || {
+        env.storage().persistent().set(&key, &proposal);
+    });
+
+    let nullifier = U256::from_u32(&env, 123);
+    let proof = create_dummy_proof(&env);
+    let root = voting_client.get_eligible_root(&1u64, &proposal_id);
+
+    voting_client.vote(&1u64, &proposal_id, &false, &nullifier, &root, &proof);
+}
+
+#[test]
+fn test_recursive_tally_overflow_fails() {
+    let (env, voting_id, _tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    sbt_client.set_member(&1u64, &member, &true);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Title"),
+        &String::from_str(&env, "Desc"),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    let key = DataKey::Proposal(1u64, proposal_id);
+    let mut proposal: ProposalInfo =
+        env.as_contract(&voting_id, || env.storage().persistent().get(&key).unwrap());
+    proposal.state = ProposalState::Closed;
+    env.as_contract(&voting_id, || {
+        env.storage().persistent().set(&key, &proposal);
+    });
+
+    let proof = create_dummy_proof(&env);
+    let nullifier_acc = U256::from_u32(&env, 1);
+
+    let res = voting_client.try_submit_recursive_tally(
+        &1u64,
+        &proposal_id,
+        &u64::MAX,
+        &u64::MAX,
+        &u64::MAX,
+        &nullifier_acc,
+        &proof,
+    );
+
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_set_merkle_root_during_registration() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let initial_root = U256::from_u32(&env, 100);
+    tree_client.set_root(&1u64, &initial_root);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal_in_registration(
+        &1u64,
+        &String::from_str(&env, "Registration Proposal"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    let new_root = U256::from_u32(&env, 200);
+    tree_client.set_root(&1u64, &new_root);
+
+    voting_client.set_merkle_root(&1u64, &proposal_id, &new_root, &admin);
+
+    let proposal = voting_client.get_proposal(&1u64, &proposal_id);
+    assert_eq!(proposal.eligible_root, new_root);
+
+    let config = voting_client
+        .get_election_config(&1u64, &proposal_id)
+        .unwrap();
+    assert!(config.merkle_root_set_at.is_some());
+
+    let history = voting_client.get_merkle_root_history(&1u64, &proposal_id);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history.get(0).unwrap().root, new_root);
+}
+
+#[test]
+#[should_panic(expected = "HostError: Error(Contract, #63)")]
+fn test_set_merkle_root_when_active_fails() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let initial_root = U256::from_u32(&env, 100);
+    tree_client.set_root(&1u64, &initial_root);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal_in_registration(
+        &1u64,
+        &String::from_str(&env, "Active Proposal"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    // Activate proposal to lock Merkle root
+    voting_client.activate_proposal(&1u64, &proposal_id, &admin);
+    let activated_prop = voting_client.get_proposal(&1u64, &proposal_id);
+    assert_eq!(activated_prop.state, ProposalState::Active);
+
+    let new_root = U256::from_u32(&env, 200);
+    voting_client.set_merkle_root(&1u64, &proposal_id, &new_root, &admin);
+}
+
+#[test]
+#[should_panic(expected = "HostError: Error(Contract, #64)")]
+fn test_set_merkle_root_commitment_window_expired_fails() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let initial_root = U256::from_u32(&env, 100);
+    tree_client.set_root(&1u64, &initial_root);
+    registry_client.set_admin(&1u64, &admin);
+    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    let proposal_id = voting_client.create_proposal_in_registration(
+        &1u64,
+        &String::from_str(&env, "Registration Proposal"),
+        &String::from_str(&env, ""),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    voting_client.set_commitment_window(&1u64, &proposal_id, &60u64, &admin);
+    env.ledger().set_timestamp(now + 120);
+
+    let new_root = U256::from_u32(&env, 200);
+    voting_client.set_merkle_root(&1u64, &proposal_id, &new_root, &admin);
+}
+
+#[test]
+fn test_storage_layout_exposes_client_negotiation_metadata() {
+    let (env, voting_id, _, _, _, _) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+
+    assert_eq!(voting_client.version(), 2);
+    assert_eq!(voting_client.storage_version(), 1);
+
+    let layout = voting_client.storage_layout();
+    assert_eq!(layout.contract_version, 2);
+    assert_eq!(layout.storage_version, 1);
+    assert_eq!(layout.latest_migration_at, 0);
+    assert_eq!(layout.rollback_to_version, None);
+}
+
+#[test]
+fn test_migration_for_version_round_trips_existing_record() {
+    let (env, voting_id, _, _, _, _) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let payload_hash = BytesN::from_array(&env, &[9u8; 32]);
+    let migration = ContractMigrationInfo {
+        from_version: 1,
+        to_version: 2,
+        storage_version: 1,
+        payload_hash: payload_hash.clone(),
+        applied_at: env.ledger().timestamp(),
+    };
+
+    env.as_contract(&voting_id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::UpgradeMigration(2), &migration);
+    });
+
+    let fetched = voting_client.migration_for_version(&2u32).unwrap();
+    assert_eq!(fetched.from_version, 1);
+    assert_eq!(fetched.to_version, 2);
+    assert_eq!(fetched.storage_version, 1);
+    assert_eq!(fetched.payload_hash, payload_hash);
+}
+
+#[test]
+fn test_storage_layout_reports_rollback_marker() {
+    let (env, voting_id, _, _, _, _) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+
+    env.as_contract(&voting_id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::UpgradeRollback(2), &1u32);
+    });
+
+    let layout = voting_client.storage_layout();
+    assert_eq!(layout.rollback_to_version, Some(1));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #66)")]
+fn test_registry_upgrade_hook_rejects_version_mismatch_before_wasm_update() {
+    let (env, voting_id, _, _, _, _) = setup_env_with_registry();
+    let voting_client = VotingClient::new(&env, &voting_id);
+    let wasm_hash = BytesN::from_array(&env, &[4u8; 32]);
+    let migration_payload = Bytes::from_array(&env, b"noop");
+
+    voting_client.apply_upgrade_from_registry(&wasm_hash, &1u32, &3u32, &1u32, &migration_payload);
+}
+
+// =========================================================================
+// Batched voting (#90) and Merkle depth flexibility (#93)
+//
+// Proof verification is stubbed under `cfg(test)` (see zkvote-groth16), so
+// these cover the contract-side rules around the verifier: batch shape,
+// nullifier bookkeeping, tallying, and which verification key an election
+// resolves to. The cryptography itself is covered against real proofs by
+// `zkvote-groth16/tests/batch_verification.rs`.
+// =========================================================================
+
+/// A DAO with one active Fixed-mode proposal, ready to receive votes.
+fn setup_batch_election() -> (Env, VotingClient<'static>, Address, u64, U256) {
+    let (env, voting_id, tree_id, sbt_id, registry_id, admin) = setup_env_with_registry();
+    let registry = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let sbt = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let root = U256::from_u32(&env, 12345);
+    registry.set_admin(&1u64, &admin);
+    sbt.set_member(&1u64, &admin, &true);
+    tree.set_root(&1u64, &root);
+    voting.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let proposal_id = voting.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Batched election"),
+        &String::from_str(&env, ""),
+        &(env.ledger().timestamp() + 3600),
+        &admin,
+        &VoteMode::Fixed,
+    );
+
+    (env, voting, admin, proposal_id, root)
+}
+
+fn batch_vote(env: &Env, choice: bool, nullifier: u32, root: &U256) -> BatchVote {
+    BatchVote {
+        vote_choice: choice,
+        nullifier: U256::from_u32(env, nullifier),
+        root: root.clone(),
+        proof: create_all_zero_proof(env),
     }
 }
 
 #[test]
-fn test_close_and_delete_refund_deposits_and_release_slots() {
-    let (env, voting_id, _, _, _, creator) = setup_proposal_env();
-    let client = VotingClient::new(&env, &voting_id);
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin.clone())
-        .address();
-    let token = token::Client::new(&env, &token_id);
-    token::StellarAssetClient::new(&env, &token_id).mint(&creator, &200);
-    client.set_election_deposit(&1, &token_id, &100, &creator);
+fn test_cast_votes_records_every_vote_in_the_batch() {
+    let (env, voting, _admin, proposal_id, root) = setup_batch_election();
 
-    let first = client.create_proposal(
+    let votes = soroban_sdk::vec![
+        &env,
+        batch_vote(&env, true, 101, &root),
+        batch_vote(&env, true, 102, &root),
+        batch_vote(&env, false, 103, &root),
+    ];
+
+    assert_eq!(voting.cast_votes(&1u64, &proposal_id, &votes), 3);
+
+    let (yes, no) = voting.get_results(&1u64, &proposal_id);
+    assert_eq!((yes, no), (2, 1));
+
+    for nullifier in [101u32, 102, 103] {
+        assert!(voting.is_nullifier_used(&1u64, &proposal_id, &U256::from_u32(&env, nullifier)));
+    }
+}
+
+#[test]
+fn test_cast_votes_tally_matches_individual_votes() {
+    // A batch must land the same tally as the same votes cast one at a time.
+    let (env, voting, _admin, proposal_id, root) = setup_batch_election();
+
+    voting.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 201),
+        &root,
+        &create_all_zero_proof(&env),
+    );
+    voting.vote(
+        &1u64,
+        &proposal_id,
+        &false,
+        &U256::from_u32(&env, 202),
+        &root,
+        &create_all_zero_proof(&env),
+    );
+    let (single_yes, single_no) = voting.get_results(&1u64, &proposal_id);
+
+    let votes = soroban_sdk::vec![
+        &env,
+        batch_vote(&env, true, 203, &root),
+        batch_vote(&env, false, 204, &root),
+    ];
+    voting.cast_votes(&1u64, &proposal_id, &votes);
+
+    let (yes, no) = voting.get_results(&1u64, &proposal_id);
+    assert_eq!((single_yes, single_no), (1, 1));
+    assert_eq!((yes, no), (2, 2));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #72)")]
+fn test_cast_votes_rejects_an_empty_batch() {
+    let (env, voting, _admin, proposal_id, _root) = setup_batch_election();
+    let empty: soroban_sdk::Vec<BatchVote> = soroban_sdk::Vec::new(&env);
+    voting.cast_votes(&1u64, &proposal_id, &empty);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #72)")]
+fn test_cast_votes_rejects_an_oversized_batch() {
+    let (env, voting, _admin, proposal_id, root) = setup_batch_election();
+    let mut votes = soroban_sdk::Vec::new(&env);
+    for i in 0..(MAX_VOTE_BATCH + 1) {
+        votes.push_back(batch_vote(&env, true, 1000 + i, &root));
+    }
+    voting.cast_votes(&1u64, &proposal_id, &votes);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #73)")]
+fn test_cast_votes_rejects_a_duplicate_nullifier_inside_the_batch() {
+    // The storage check only sees committed state, so a batch carrying the
+    // same nullifier twice would otherwise double-vote in one transaction.
+    let (env, voting, _admin, proposal_id, root) = setup_batch_election();
+    let votes = soroban_sdk::vec![
+        &env,
+        batch_vote(&env, true, 301, &root),
+        batch_vote(&env, false, 301, &root),
+    ];
+    voting.cast_votes(&1u64, &proposal_id, &votes);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_cast_votes_rejects_an_already_used_nullifier() {
+    let (env, voting, _admin, proposal_id, root) = setup_batch_election();
+    voting.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 401),
+        &root,
+        &create_all_zero_proof(&env),
+    );
+
+    let votes = soroban_sdk::vec![
+        &env,
+        batch_vote(&env, true, 402, &root),
+        batch_vote(&env, true, 401, &root),
+    ];
+    voting.cast_votes(&1u64, &proposal_id, &votes);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #26)")]
+fn test_cast_votes_rejects_a_zero_nullifier() {
+    let (env, voting, _admin, proposal_id, root) = setup_batch_election();
+    let votes = soroban_sdk::vec![&env, batch_vote(&env, true, 0, &root)];
+    voting.cast_votes(&1u64, &proposal_id, &votes);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn test_cast_votes_rejects_a_wrong_root_in_fixed_mode() {
+    let (env, voting, _admin, proposal_id, root) = setup_batch_election();
+    let wrong = U256::from_u32(&env, 999_999);
+    let votes = soroban_sdk::vec![
+        &env,
+        batch_vote(&env, true, 501, &root),
+        batch_vote(&env, true, 502, &wrong),
+    ];
+    voting.cast_votes(&1u64, &proposal_id, &votes);
+}
+
+#[test]
+fn test_cast_votes_leaves_no_nullifier_burned_when_the_batch_fails() {
+    // An honest voter grouped with a bad one must be able to retry: a failed
+    // batch reverts, so their nullifier must still be unused afterwards.
+    let (env, voting, _admin, proposal_id, root) = setup_batch_election();
+    let wrong = U256::from_u32(&env, 999_999);
+    let votes = soroban_sdk::vec![
+        &env,
+        batch_vote(&env, true, 601, &root),
+        batch_vote(&env, true, 602, &wrong),
+    ];
+
+    assert!(voting.try_cast_votes(&1u64, &proposal_id, &votes).is_err());
+    assert!(!voting.is_nullifier_used(&1u64, &proposal_id, &U256::from_u32(&env, 601)));
+
+    // ... and the honest vote still goes through on its own.
+    let retry = soroban_sdk::vec![&env, batch_vote(&env, true, 601, &root)];
+    assert_eq!(voting.cast_votes(&1u64, &proposal_id, &retry), 1);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #68)")]
+fn test_cast_votes_enforces_the_candidate_bound() {
+    let (env, voting, admin, proposal_id, root) = setup_batch_election();
+    // One candidate means only index 0 is valid, so a "yes" (index 1) is out of range.
+    voting.set_election_config(&1u64, &proposal_id, &0i128, &0u64, &1u32, &admin);
+
+    let votes = soroban_sdk::vec![&env, batch_vote(&env, true, 701, &root)];
+    voting.cast_votes(&1u64, &proposal_id, &votes);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #8)")]
+fn test_cast_votes_rejects_a_closed_proposal() {
+    let (env, voting, admin, proposal_id, root) = setup_batch_election();
+    voting.close_proposal(&1u64, &proposal_id, &admin);
+
+    let votes = soroban_sdk::vec![&env, batch_vote(&env, true, 801, &root)];
+    voting.cast_votes(&1u64, &proposal_id, &votes);
+}
+
+#[test]
+fn test_merkle_depth_defaults_to_the_default_circuit() {
+    let (_env, voting, _admin, proposal_id, _root) = setup_batch_election();
+    assert_eq!(voting.get_merkle_depth(&1u64, &proposal_id), 0);
+}
+
+#[test]
+fn test_set_vk_for_depth_round_trips() {
+    let (env, voting, admin, _proposal_id, _root) = setup_batch_election();
+    assert!(voting.get_vk_for_depth(&1u64, &10u32).is_none());
+
+    let vk = create_dummy_vk(&env);
+    voting.set_vk_for_depth(&1u64, &10u32, &vk, &admin);
+    assert!(voting.get_vk_for_depth(&1u64, &10u32).is_some());
+    // Registering one depth must not register any other.
+    assert!(voting.get_vk_for_depth(&1u64, &15u32).is_none());
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #71)")]
+fn test_set_vk_for_depth_rejects_depth_zero() {
+    let (env, voting, admin, _proposal_id, _root) = setup_batch_election();
+    voting.set_vk_for_depth(&1u64, &0u32, &create_dummy_vk(&env), &admin);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #71)")]
+fn test_set_vk_for_depth_rejects_depth_above_the_maximum() {
+    let (env, voting, admin, _proposal_id, _root) = setup_batch_election();
+    voting.set_vk_for_depth(
+        &1u64,
+        &(MAX_MERKLE_DEPTH + 1),
+        &create_dummy_vk(&env),
+        &admin,
+    );
+}
+
+#[test]
+fn test_election_can_declare_a_merkle_depth() {
+    let (env, voting, admin, proposal_id, root) = setup_batch_election();
+    voting.set_vk_for_depth(&1u64, &10u32, &create_dummy_vk(&env), &admin);
+    voting.set_election_config_with_depth(
+        &1u64,
+        &proposal_id,
+        &0i128,
+        &0u64,
+        &2u32,
+        &10u32,
+        &admin,
+    );
+
+    assert_eq!(voting.get_merkle_depth(&1u64, &proposal_id), 10);
+    let config = voting.get_election_config(&1u64, &proposal_id).unwrap();
+    assert_eq!(config.merkle_depth, 10);
+    assert_eq!(config.num_candidates, 2);
+
+    // Voting still works: the election just resolves the depth key instead of
+    // the version-pinned default one.
+    voting.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 901),
+        &root,
+        &create_all_zero_proof(&env),
+    );
+    assert_eq!(voting.get_results(&1u64, &proposal_id).0, 1);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #71)")]
+fn test_election_cannot_declare_a_depth_without_a_registered_key() {
+    let (_env, voting, admin, proposal_id, _root) = setup_batch_election();
+    voting.set_election_config_with_depth(
+        &1u64,
+        &proposal_id,
+        &0i128,
+        &0u64,
+        &2u32,
+        &15u32,
+        &admin,
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #71)")]
+fn test_election_rejects_a_depth_above_the_maximum() {
+    let (_env, voting, admin, proposal_id, _root) = setup_batch_election();
+    voting.set_election_config_with_depth(
+        &1u64,
+        &proposal_id,
+        &0i128,
+        &0u64,
+        &2u32,
+        &(MAX_MERKLE_DEPTH + 1),
+        &admin,
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #14)")]
+fn test_replacing_a_depth_key_mid_election_is_rejected() {
+    // Same protection the version-pinned default key has: an in-flight vote
+    // must not silently start verifying against a different key.
+    let (env, voting, admin, proposal_id, root) = setup_batch_election();
+    voting.set_vk_for_depth(&1u64, &10u32, &create_dummy_vk(&env), &admin);
+    voting.set_election_config_with_depth(
+        &1u64,
+        &proposal_id,
+        &0i128,
+        &0u64,
+        &2u32,
+        &10u32,
+        &admin,
+    );
+
+    let mut replacement = create_dummy_vk(&env);
+    replacement.alpha = BytesN::from_array(&env, &[0u8; 64]);
+    voting.set_vk_for_depth(&1u64, &10u32, &replacement, &admin);
+
+    voting.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 902),
+        &root,
+        &create_all_zero_proof(&env),
+    );
+}
+
+#[test]
+fn test_set_election_config_preserves_a_declared_depth() {
+    // The plain setter must not silently reset the depth an election declared.
+    let (env, voting, admin, proposal_id, _root) = setup_batch_election();
+    voting.set_vk_for_depth(&1u64, &20u32, &create_dummy_vk(&env), &admin);
+    voting.set_election_config_with_depth(
+        &1u64,
+        &proposal_id,
+        &0i128,
+        &0u64,
+        &2u32,
+        &20u32,
+        &admin,
+    );
+
+    voting.set_election_config(&1u64, &proposal_id, &5i128, &10u64, &3u32, &admin);
+
+    let config = voting.get_election_config(&1u64, &proposal_id).unwrap();
+    assert_eq!(config.merkle_depth, 20);
+    assert_eq!(config.num_candidates, 3);
+    assert_eq!(config.min_balance, 5);
+}
+
+#[test]
+fn test_cast_votes_uses_the_depth_key_when_one_is_declared() {
+    let (env, voting, admin, proposal_id, root) = setup_batch_election();
+    voting.set_vk_for_depth(&1u64, &15u32, &create_dummy_vk(&env), &admin);
+    voting.set_election_config_with_depth(
+        &1u64,
+        &proposal_id,
+        &0i128,
+        &0u64,
+        &2u32,
+        &15u32,
+        &admin,
+    );
+
+    let votes = soroban_sdk::vec![
+        &env,
+        batch_vote(&env, true, 1001, &root),
+        batch_vote(&env, false, 1002, &root),
+    ];
+    assert_eq!(voting.cast_votes(&1u64, &proposal_id, &votes), 2);
+    assert_eq!(voting.get_results(&1u64, &proposal_id), (1, 1));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #93)")]
+fn test_transcript_registry_gating_blocks_unattested_vk() {
+    let (env, voting_id, _tree_id, _sbt_id, registry_id, _member) = setup_env_with_registry();
+    let voting = VotingClient::new(&env, &voting_id);
+    let registry = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry.set_admin(&1u64, &admin);
+
+    let transcript_reg_id = env.register(mock_transcript_registry::MockTranscriptRegistry, ());
+    // Opt out of the harness's attest-all default: these three tests are
+    // specifically about the attestation gate.
+    mock_transcript_registry::MockTranscriptRegistryClient::new(&env, &transcript_reg_id)
+        .set_attest_all(&false);
+    voting.set_transcript_registry(&transcript_reg_id);
+
+    // VK is not attested in transcript registry -> must panic with VkNotAttested (#93)
+    let dummy_vk = create_dummy_vk(&env);
+    voting.set_vk(&1u64, &dummy_vk, &admin);
+}
+
+#[test]
+fn test_transcript_registry_gating_allows_attested_vk() {
+    let (env, voting_id, _tree_id, _sbt_id, registry_id, _member) = setup_env_with_registry();
+    let voting = VotingClient::new(&env, &voting_id);
+    let registry = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry.set_admin(&1u64, &admin);
+
+    let transcript_reg_id = env.register(mock_transcript_registry::MockTranscriptRegistry, ());
+    // Opt out of the harness's attest-all default: these three tests are
+    // specifically about the attestation gate.
+    mock_transcript_registry::MockTranscriptRegistryClient::new(&env, &transcript_reg_id)
+        .set_attest_all(&false);
+    voting.set_transcript_registry(&transcript_reg_id);
+
+    let dummy_vk = create_dummy_vk(&env);
+    let vk_hash = Voting::hash_vk(&env, &dummy_vk);
+
+    let transcript_client =
+        mock_transcript_registry::MockTranscriptRegistryClient::new(&env, &transcript_reg_id);
+    transcript_client.set_attested(&vk_hash, &true);
+
+    // Now set_vk must succeed because it is attested
+    voting.set_vk(&1u64, &dummy_vk, &admin);
+
+    let stored_vk = voting.vk_for_version(&1u64, &1u32);
+    assert_eq!(Voting::hash_vk(&env, &stored_vk), vk_hash);
+}
+
+#[test]
+fn test_set_vk_with_transcript_attestation() {
+    let (env, voting_id, _tree_id, _sbt_id, registry_id, _member) = setup_env_with_registry();
+    let voting = VotingClient::new(&env, &voting_id);
+    let registry = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry.set_admin(&1u64, &admin);
+
+    let transcript_reg_id = env.register(mock_transcript_registry::MockTranscriptRegistry, ());
+    // Opt out of the harness's attest-all default: these three tests are
+    // specifically about the attestation gate.
+    mock_transcript_registry::MockTranscriptRegistryClient::new(&env, &transcript_reg_id)
+        .set_attest_all(&false);
+    voting.set_transcript_registry(&transcript_reg_id);
+
+    let dummy_vk = create_dummy_vk(&env);
+    let vk_hash = Voting::hash_vk(&env, &dummy_vk);
+    let transcript_hash = BytesN::from_array(&env, &[42u8; 32]);
+
+    let transcript_client =
+        mock_transcript_registry::MockTranscriptRegistryClient::new(&env, &transcript_reg_id);
+    transcript_client.set_transcript_attestation(&transcript_hash, &vk_hash, &true);
+
+    voting.set_vk_with_transcript(&1u64, &dummy_vk, &admin, &transcript_hash);
+    let stored_vk = voting.vk_for_version(&1u64, &1u32);
+    assert_eq!(Voting::hash_vk(&env, &stored_vk), vk_hash);
+}
+
+// ---------------------------------------------------------------------------
+// Weighted voting (ZK-013) — the weight must be *earned*, not asserted.
+//
+// Before this was fixed, `vote_weighted` range-checked `weight`, called the
+// plain `vote()`, and threw `weight` away: a "weighted" vote recorded as a
+// plain one-member-one-vote ballot. It also verified `proof` against the PLAIN
+// vote circuit's VK, so nothing constrained `weight` at all, and it never
+// looked at `balanceCommitment` — which, being a *public* input of
+// `weighted_vote.circom`, is chosen by the prover. A prover could commit to
+// 2^128-1 tokens and vote with that weight; the contract would have accepted
+// it and then discarded the number.
+// ---------------------------------------------------------------------------
+
+/// A VK shaped for `weighted_vote.circom`: 3 public signals
+/// ([balanceCommitment, maxSupply, voteWeight]) => IC length 4.
+fn create_dummy_weighted_vk(env: &Env) -> VerificationKey {
+    let g1 = bn254_g1_generator(env);
+    let g2 = bn254_g2_generator(env);
+    VerificationKey {
+        alpha: g1.clone(),
+        beta: g2.clone(),
+        gamma: g2.clone(),
+        delta: g2.clone(),
+        ic: soroban_sdk::vec![env, g1.clone(), g1.clone(), g1.clone(), g1],
+    }
+}
+
+fn setup_weighted_election() -> (Env, VotingClient<'static>, Address, u64, U256, U256) {
+    let (env, voting_id, tree_id, sbt_id, registry_id, admin) = setup_env_with_registry();
+    let voting = VotingClient::new(&env, &voting_id);
+    let sbt = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry = mock_registry::MockRegistryClient::new(&env, &registry_id);
+
+    registry.set_admin(&1, &admin);
+    sbt.set_member(&1, &admin, &true);
+    let root = U256::from_u32(&env, 12345);
+    tree.set_root(&1, &root);
+
+    // Both keys registered: the plain one proves that `vote_weighted` no longer
+    // borrows it, the weighted one is what the weighted circuit must use.
+    voting.set_vk(&1, &create_dummy_vk(&env), &admin);
+    voting.set_weighted_vk(&1, &create_dummy_weighted_vk(&env), &admin);
+
+    let proposal_id = voting.create_proposal(
         &1,
-        &String::from_str(&env, "First"),
+        &String::from_str(&env, "Weighted"),
+        &String::from_str(&env, ""),
+        &(env.ledger().timestamp() + 10_000),
+        &admin,
+        &VoteMode::Fixed,
+    );
+
+    // A balance commitment the DAO actually issued, and the max supply it
+    // snapshots against.
+    let commitment = U256::from_u32(&env, 0xBEEF);
+    let max_supply = U256::from_u32(&env, 1_000_000);
+    voting.set_weighted_balance_commitment(&1, &commitment);
+
+    (env, voting, admin, proposal_id, root, commitment)
+}
+
+#[test]
+fn test_weighted_vote_accumulates_weight_into_tally() {
+    let (env, voting, _admin, proposal_id, root, commitment) = setup_weighted_election();
+    let max_supply = U256::from_u32(&env, 1_000_000);
+    let proof = create_dummy_proof(&env);
+
+    voting.vote_weighted(
+        &1,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 111),
+        &root,
+        &proof,
+        &commitment,
+        &max_supply,
+        &500,
+        &DOMAIN_TAG_WEIGHTED,
+    );
+
+    let tally: WeightedTally = voting.weighted_tally(&1, &proposal_id);
+    assert_eq!(tally.yes_weight, 500, "the weight must reach the tally");
+    assert_eq!(tally.yes_ballots, 1);
+    assert_eq!(tally.no_weight, 0);
+
+    // Second voter on the other side.
+    voting.vote_weighted(
+        &1,
+        &proposal_id,
+        &false,
+        &U256::from_u32(&env, 222),
+        &root,
+        &proof,
+        &commitment,
+        &max_supply,
+        &250,
+        &DOMAIN_TAG_WEIGHTED,
+    );
+
+    let tally: WeightedTally = voting.weighted_tally(&1, &proposal_id);
+    assert_eq!(tally.yes_weight, 500);
+    assert_eq!(tally.no_weight, 250);
+    assert_eq!(tally.yes_ballots, 1);
+    assert_eq!(tally.no_ballots, 1);
+}
+
+#[test]
+fn test_weighted_vote_rejects_prover_minted_balance_commitment() {
+    // The audit's forgery: a commitment the DAO never pinned. The circuit is
+    // perfectly happy with it (see circuits/test/weighted_vote.test.js), so
+    // this on-chain pin is the only thing standing between a 1-token voter and
+    // a weight of 2^128-1.
+    let (env, voting, _admin, proposal_id, root, _pinned) = setup_weighted_election();
+    let max_supply = U256::from_u32(&env, 1_000_000);
+    let minted = U256::from_u32(&env, 0xDEAD_BEEF);
+    let proof = create_dummy_proof(&env);
+
+    assert!(!voting.is_weighted_balance_commitment(&1, &minted));
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        voting.vote_weighted(
+            &1,
+            &proposal_id,
+            &true,
+            &U256::from_u32(&env, 999),
+            &root,
+            &proof,
+            &minted,
+            &max_supply,
+            &1_000_000,
+            &DOMAIN_TAG_WEIGHTED,
+        );
+    }));
+    assert!(
+        result.is_err(),
+        "a balance commitment the DAO never pinned must be rejected"
+    );
+
+    // And nothing was recorded.
+    let tally: WeightedTally = voting.weighted_tally(&1, &proposal_id);
+    assert_eq!(tally.yes_weight, 0);
+    assert_eq!(tally.yes_ballots, 0);
+}
+
+#[test]
+fn test_weighted_vote_rejects_zero_balance_commitment() {
+    let (env, voting, _admin, proposal_id, root, _pinned) = setup_weighted_election();
+    let max_supply = U256::from_u32(&env, 1_000_000);
+    let proof = create_dummy_proof(&env);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        voting.vote_weighted(
+            &1,
+            &proposal_id,
+            &true,
+            &U256::from_u32(&env, 998),
+            &root,
+            &proof,
+            &U256::from_u32(&env, 0),
+            &max_supply,
+            &500,
+            &DOMAIN_TAG_WEIGHTED,
+        );
+    }));
+    assert!(
+        result.is_err(),
+        "a zero balance commitment must be rejected"
+    );
+}
+
+#[test]
+fn test_weighted_vk_registers_only_with_matching_ic_length() {
+    let (env, voting, _admin, _proposal_id, _root, _commitment) = setup_weighted_election();
+    let _ = env;
+
+    // A plain-vote VK (IC length 7) must not be accepted as a weighted VK:
+    // otherwise the weighted entry point would verify a weighted statement
+    // against the plain circuit's key.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        voting.set_weighted_vk(&1, &create_dummy_vk(&env), &Address::generate(&env));
+    }));
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_weighted_vote_still_enforces_weight_bounds_and_domain_tag() {
+    let (env, voting, _admin, proposal_id, root, commitment) = setup_weighted_election();
+    let max_supply = U256::from_u32(&env, 1_000_000);
+    let proof = create_dummy_proof(&env);
+
+    // Above MAX_WEIGHT.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        voting.vote_weighted(
+            &1,
+            &proposal_id,
+            &true,
+            &U256::from_u32(&env, 700),
+            &root,
+            &proof,
+            &commitment,
+            &max_supply,
+            &(MAX_WEIGHT + 1),
+            &DOMAIN_TAG_WEIGHTED,
+        );
+    }));
+    assert!(result.is_err(), "weight above MAX_WEIGHT must be rejected");
+
+    // Below MIN_WEIGHT.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        voting.vote_weighted(
+            &1,
+            &proposal_id,
+            &true,
+            &U256::from_u32(&env, 701),
+            &root,
+            &proof,
+            &commitment,
+            &max_supply,
+            &0,
+            &DOMAIN_TAG_WEIGHTED,
+        );
+    }));
+    assert!(result.is_err(), "weight below MIN_WEIGHT must be rejected");
+
+    // Wrong domain tag -> cross-circuit replay.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        voting.vote_weighted(
+            &1,
+            &proposal_id,
+            &true,
+            &U256::from_u32(&env, 702),
+            &root,
+            &proof,
+            &commitment,
+            &max_supply,
+            &500,
+            &(DOMAIN_TAG_WEIGHTED + 1),
+        );
+    }));
+    assert!(result.is_err(), "a wrong domain tag must be rejected");
+}
+
+#[test]
+fn test_weighted_and_plain_vote_share_a_nullifier_namespace() {
+    // A member must not be able to cast both a weighted and an unweighted
+    // ballot in the same election to have their weight counted twice.
+    let (env, voting, _admin, proposal_id, root, commitment) = setup_weighted_election();
+    let max_supply = U256::from_u32(&env, 1_000_000);
+    let proof = create_dummy_proof(&env);
+    let nullifier = U256::from_u32(&env, 4242);
+
+    voting.vote_weighted(
+        &1,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &root,
+        &proof,
+        &commitment,
+        &max_supply,
+        &500,
+        &DOMAIN_TAG_WEIGHTED,
+    );
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        voting.vote(
+            &1,
+            &proposal_id,
+            &false,
+            &nullifier,
+            &root,
+            &create_dummy_proof(&env),
+        );
+    }));
+    assert!(
+        result.is_err(),
+        "the same nullifier must not be spendable on the plain path"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Public-signal accounting.
+//
+// Every other voting test builds a synthetic VK from `VOTE_CIRCUIT_IC_LEN`, so
+// the tests and the contract always agree — which is exactly why a real
+// mismatch between the circuit, the contract, and the committed verification key
+// went unnoticed for so long. These tests pin the relationship instead, by
+// counting the signals the contract actually builds.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_vote_public_signal_count_matches_ic_length() {
+    // A Groth16 IC vector has one more element than the circuit has public
+    // signals. If these ever diverge, no key can be registered.
+    assert_eq!(
+        VOTE_CIRCUIT_IC_LEN,
+        NUM_PUBLIC_SIGNALS + 1,
+        "IC length must be public signals + 1"
+    );
+    assert_eq!(
+        NUM_PUBLIC_SIGNALS, 6,
+        "vote.circom declares 6 public signals"
+    );
+}
+
+#[test]
+fn test_effective_num_candidates_is_always_satisfiable() {
+    let (env, voting_id, _tree_id, sbt_id, registry_id, admin) = setup_env_with_registry();
+    let voting = VotingClient::new(&env, &voting_id);
+    let registry = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let sbt = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+
+    registry.set_admin(&1, &admin);
+    sbt.set_member(&1, &admin, &true);
+    voting.set_vk(&1, &create_dummy_vk(&env), &admin);
+    let proposal_id = voting.create_proposal(
+        &1,
+        &String::from_str(&env, "Candidates"),
+        &String::from_str(&env, ""),
+        &(env.ledger().timestamp() + 10_000),
+        &admin,
+        &VoteMode::Fixed,
+    );
+
+    // No election config: `get_num_candidates` reports 0 ("unbounded"), but the
+    // circuit constrains `voteChoice < numCandidates`, so 0 would admit no
+    // witness at all. The effective value must be floored.
+    assert_eq!(voting.get_num_candidates(&1, &proposal_id), 0);
+    assert_eq!(voting.get_effective_num_candidates(&1, &proposal_id), 2);
+
+    // A configured value is passed through unchanged.
+    voting.set_election_config(&1, &proposal_id, &0, &0, &7, &admin);
+    assert_eq!(voting.get_num_candidates(&1, &proposal_id), 7);
+    assert_eq!(voting.get_effective_num_candidates(&1, &proposal_id), 7);
+}
+
+/// A vote is binary, so the circuit can never be satisfied with a bound below 2.
+/// This is the invariant that made the whole anonymous vote path unsatisfiable
+/// for any election that had not set an explicit candidate count.
+#[test]
+fn test_min_satisfiable_num_candidates_admits_a_binary_vote() {
+    assert!(MIN_SATISFIABLE_NUM_CANDIDATES >= 2);
+    for choice in 0..2u32 {
+        assert!(
+            choice < MIN_SATISFIABLE_NUM_CANDIDATES,
+            "voteChoice={choice} must be below the circuit's numCandidates bound"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relayer binding (#361 / ZV-029)
+//
+// The proof's public signals stay at 6. These tests exercise the off-circuit
+// binding: caller-supplied relayer + require_auth(), the optional guardian
+// allowlist, submission-context attribution, single/batch parity and legacy
+// entrypoint compatibility.
+// ---------------------------------------------------------------------------
+
+/// Set up an election whose VK and proposal are ready for an anonymous vote.
+/// Returns (env, client, voting address, proposal id, eligible root).
+fn setup_relayer_election() -> (Env, VotingClient<'static>, Address, u64, U256) {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting = VotingClient::new(&env, &voting_id);
+    let registry = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let tree = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let sbt = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let admin = Address::generate(&env);
+
+    sbt.set_member(&1u64, &member, &true);
+    registry.set_admin(&1u64, &admin);
+    let root = U256::from_u32(&env, 12345);
+    tree.set_root(&1u64, &root);
+    voting.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let proposal_id = voting.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Relayer binding"),
         &String::from_str(&env, ""),
         &(env.ledger().timestamp() + 3600),
-        &creator,
-        &VoteMode::Fixed,
-    );
-    assert_eq!(token.balance(&creator), 100);
-    assert_eq!(client.active_proposal_count(&1), 1);
-
-    client.close_proposal(&1, &first, &creator);
-    assert_eq!(token.balance(&creator), 200);
-    assert_eq!(client.active_proposal_count(&1), 0);
-
-    env.ledger()
-        .set_timestamp(env.ledger().timestamp() + ELECTION_CREATION_COOLDOWN);
-    let second = client.create_proposal(
-        &1,
-        &String::from_str(&env, "Second"),
-        &String::from_str(&env, ""),
-        &(env.ledger().timestamp() + 3600),
-        &creator,
-        &VoteMode::Fixed,
-    );
-    client.delete_election(&1, &second, &creator);
-
-    assert_eq!(token.balance(&creator), 200);
-    assert_eq!(client.active_proposal_count(&1), 0);
-}
-
-#[test]
-#[should_panic(expected = "HostError")]
-fn test_flash_election_duration_too_short_fails() {
-    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
-    let voting_client = VotingClient::new(&env, &voting_id);
-    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
-    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
-    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
-    let admin = Address::generate(&env);
-
-    sbt_client.set_member(&1u64, &member, &true);
-    tree_client.set_root(&1u64, &U256::from_u32(&env, 12345));
-    registry_client.set_admin(&1u64, &admin);
-    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
-
-    env.ledger().with_mut(|li| {
-        li.timestamp = 1000;
-    });
-
-    let now = env.ledger().timestamp();
-    // Duration 100s < MIN_ELECTION_DURATION (300s)
-    voting_client.create_proposal(
-        &1u64,
-        &String::from_str(&env, "Flash"),
-        &String::from_str(&env, ""),
-        &(now + 100),
         &member,
         &VoteMode::Fixed,
     );
+    let eligible_root = voting.get_proposal(&1u64, &proposal_id).eligible_root;
+    (env, voting, voting_id, proposal_id, eligible_root)
+}
+
+/// Assert that a `try_*` call failed with a specific contract error. The
+/// generated client's error type is `Result<Error, InvokeError>`; convert the
+/// expected `VotingError` discriminant to the `Error` the host reports.
+fn is_contract_error<T>(
+    result: &Result<
+        Result<T, soroban_sdk::ConversionError>,
+        Result<soroban_sdk::Error, InvokeError>,
+    >,
+    expected: VotingError,
+) -> bool {
+    match result {
+        Err(Ok(err)) => *err == soroban_sdk::Error::from_contract_error(expected as u32),
+        _ => false,
+    }
+}
+
+/// `#[contractevent]` publishes non-topic fields as a map keyed by field name.
+/// True when that map contains the given address as a value.
+fn event_data_contains_address(
+    event: &soroban_sdk::xdr::ContractEvent,
+    address: &Address,
+) -> bool {
+    if let soroban_sdk::xdr::ContractEventBody::V0(body) = &event.body {
+        let target: soroban_sdk::xdr::ScVal = address.clone().into();
+        if let soroban_sdk::xdr::ScVal::Map(Some(entries)) = &body.data {
+            return entries.iter().any(|entry| entry.val == target);
+        }
+    }
+    false
+}
+
+/// Number of non-topic fields in a `contractevent` map (0 when not a map).
+fn event_data_field_count(event: &soroban_sdk::xdr::ContractEvent) -> usize {
+    if let soroban_sdk::xdr::ContractEventBody::V0(body) = &event.body {
+        if let soroban_sdk::xdr::ScVal::Map(Some(entries)) = &body.data {
+            return entries.len() as usize;
+        }
+    }
+    0
 }
 
 #[test]
-#[should_panic(expected = "HostError")]
-fn test_election_duration_too_long_fails() {
-    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
-    let voting_client = VotingClient::new(&env, &voting_id);
-    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
-    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
-    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
-    let admin = Address::generate(&env);
+fn test_relayer_auth_required() {
+    let (env, voting, _voting_id, proposal_id, root) = setup_relayer_election();
+    let relayer = Address::generate(&env);
 
-    sbt_client.set_member(&1u64, &member, &true);
-    tree_client.set_root(&1u64, &U256::from_u32(&env, 12345));
-    registry_client.set_admin(&1u64, &admin);
-    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
-
-    env.ledger().with_mut(|li| {
-        li.timestamp = 1000;
-    });
-
-    let now = env.ledger().timestamp();
-    // Duration > MAX_ELECTION_DURATION (90 days)
-    voting_client.create_proposal(
+    // Setup auth was mocked; remove every authorization entry so even a
+    // well-formed relayer cannot satisfy `relayer.require_auth()`.
+    env.set_auths(&[] as &[soroban_sdk::xdr::SorobanAuthorizationEntry]);
+    let result = voting.try_vote_with_relayer(
         &1u64,
-        &String::from_str(&env, "Too Long"),
-        &String::from_str(&env, ""),
-        &(now + MAX_ELECTION_DURATION + 100),
-        &member,
-        &VoteMode::Fixed,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 1001),
+        &root,
+        &create_dummy_proof(&env),
+        &relayer,
+    );
+    assert!(
+        result.is_err(),
+        "a relayer that did not sign must not be able to submit"
     );
 }
 
 #[test]
-#[should_panic(expected = "HostError")]
-fn test_set_election_config_invalid_notice_period_fails() {
-    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
-    let voting_client = VotingClient::new(&env, &voting_id);
-    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
-    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
-    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
-    let admin = Address::generate(&env);
+fn test_unauthorized_relayer_rejected() {
+    let (env, voting, _voting_id, proposal_id, root) = setup_relayer_election();
+    let guardian = voting.guardian();
+    let allowed = Address::generate(&env);
+    let intruder = Address::generate(&env);
 
-    sbt_client.set_member(&1u64, &member, &true);
-    tree_client.set_root(&1u64, &U256::from_u32(&env, 12345));
-    registry_client.set_admin(&1u64, &admin);
-    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+    voting.add_relayer(&guardian, &allowed);
+    assert!(voting.is_relayer_set_configured());
+    assert!(voting.is_authorized_relayer(&allowed));
+    assert!(!voting.is_authorized_relayer(&intruder));
 
-    env.ledger().with_mut(|li| {
-        li.timestamp = 1000;
-    });
-    let now = env.ledger().timestamp();
-    let proposal_id = voting_client.create_proposal(
+    // Auth is mocked for both, so the only thing rejecting the intruder is
+    // the allowlist check in the shared helper.
+    let result = voting.try_vote_with_relayer(
         &1u64,
-        &String::from_str(&env, "Test"),
-        &String::from_str(&env, ""),
-        &(now + 3600),
-        &member,
-        &VoteMode::Fixed,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 1002),
+        &root,
+        &create_dummy_proof(&env),
+        &intruder,
     );
-
-    // start_time = now + 10s < MIN_NOTICE_PERIOD (60s)
-    voting_client.set_election_config(&1u64, &proposal_id, &0, &0, &(now + 10), &0);
+    assert!(is_contract_error(
+        &result,
+        VotingError::InvalidRelayerAddress
+    ));
 }
 
 #[test]
-#[should_panic(expected = "HostError")]
-fn test_set_election_config_invalid_registration_period_fails() {
-    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
-    let voting_client = VotingClient::new(&env, &voting_id);
-    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
-    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
-    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
-    let admin = Address::generate(&env);
+fn test_relayer_attribution_event_emitted_without_voter_identity() {
+    let (env, voting, voting_id, proposal_id, root) = setup_relayer_election();
+    let relayer = Address::generate(&env);
+    let nullifier = U256::from_u32(&env, 1003);
 
-    sbt_client.set_member(&1u64, &member, &true);
-    tree_client.set_root(&1u64, &U256::from_u32(&env, 12345));
-    registry_client.set_admin(&1u64, &admin);
-    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
-
-    env.ledger().with_mut(|li| {
-        li.timestamp = 1000;
-    });
-    let now = env.ledger().timestamp();
-    let proposal_id = voting_client.create_proposal(
-        &1u64,
-        &String::from_str(&env, "Test"),
-        &String::from_str(&env, ""),
-        &(now + 3600),
-        &member,
-        &VoteMode::Fixed,
-    );
-
-    // registration_end = now + 10s < MIN_REGISTRATION_PERIOD (300s)
-    voting_client.set_election_config(&1u64, &proposal_id, &0, &0, &0, &(now + 10));
-}
-
-#[test]
-#[should_panic(expected = "HostError")]
-fn test_voting_before_start_time_outside_tolerance_fails() {
-    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
-    let voting_client = VotingClient::new(&env, &voting_id);
-    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
-    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
-    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
-    let admin = Address::generate(&env);
-
-    sbt_client.set_member(&1u64, &member, &true);
-    tree_client.set_root(&1u64, &U256::from_u32(&env, 12345));
-    registry_client.set_admin(&1u64, &admin);
-    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
-
-    env.ledger().with_mut(|li| {
-        li.timestamp = 1000;
-    });
-    let now = env.ledger().timestamp();
-    let proposal_id = voting_client.create_proposal(
-        &1u64,
-        &String::from_str(&env, "Test"),
-        &String::from_str(&env, ""),
-        &(now + 3600),
-        &member,
-        &VoteMode::Fixed,
-    );
-
-    // Schedule start_time for now + 500
-    let start_time = now + 500;
-    voting_client.set_election_config(&1u64, &proposal_id, &0, &0, &start_time, &0);
-
-    // Fast-forward to 6 seconds before start_time (start_time - 6 = 1494) -> outside 5s tolerance
-    env.ledger().with_mut(|li| {
-        li.timestamp = start_time - 6;
-    });
-
-    let proposal = voting_client.get_proposal(&1u64, &proposal_id);
-    let nullifier = U256::from_u32(&env, 99999);
-    let proof = create_dummy_proof(&env);
-    voting_client.vote(
+    voting.vote_with_relayer(
         &1u64,
         &proposal_id,
         &true,
         &nullifier,
-        &proposal.eligible_root,
-        &proof,
+        &root,
+        &create_dummy_proof(&env),
+        &relayer,
+    );
+    // `Events::all()` only sees the last invocation, so capture the log here
+    // before making any further contract calls.
+    let contract_events = env.events().all().filter_by_contract(&voting_id);
+
+    assert_eq!(voting.get_proposal(&1u64, &proposal_id).yes_votes, 1);
+    assert!(voting.is_nullifier_used(&1u64, &proposal_id, &nullifier));
+
+    let attributed = contract_events
+        .events()
+        .iter()
+        .filter(|event| event_data_contains_address(event, &relayer))
+        .count();
+    assert_eq!(
+        attributed, 1,
+        "one relayer attribution event for the submission"
+    );
+
+    // The event carries exactly (nullifier, relayer, path) as data — no voter
+    // address, secret, salt, blinding factor or commitment is published.
+    let event = contract_events
+        .events()
+        .iter()
+        .find(|event| event_data_contains_address(event, &relayer))
+        .expect("attribution event");
+    assert_eq!(
+        event_data_field_count(event),
+        3,
+        "attribution has only nullifier, relayer and path"
     );
 }
 
 #[test]
-fn test_voting_before_start_time_within_tolerance_succeeds() {
-    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
-    let voting_client = VotingClient::new(&env, &voting_id);
-    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
-    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
-    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
-    let admin = Address::generate(&env);
+fn test_batch_relayer_parity() {
+    let (env, voting, _voting_id, proposal_id, root) = setup_relayer_election();
+    let guardian = voting.guardian();
+    let allowed = Address::generate(&env);
+    let intruder = Address::generate(&env);
+    voting.add_relayer(&guardian, &allowed);
 
-    sbt_client.set_member(&1u64, &member, &true);
-    tree_client.set_root(&1u64, &U256::from_u32(&env, 12345));
-    registry_client.set_admin(&1u64, &admin);
-    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+    let make_vote = |offset: u32, choice: bool| BatchVote {
+        vote_choice: choice,
+        nullifier: U256::from_u32(&env, 2000 + offset),
+        root: root.clone(),
+        proof: create_dummy_proof(&env),
+    };
+    // MAX_BATCH_SIZE is 1 on this build (BN254 pairing metering), so a single
+    // ballot is the largest permitted batch. It still exercises the exact
+    // shared helper used by the single-vote path.
+    let votes = soroban_sdk::vec![&env, make_vote(1, true)];
 
-    env.ledger().with_mut(|li| {
-        li.timestamp = 1000;
-    });
-    let now = env.ledger().timestamp();
-    let proposal_id = voting_client.create_proposal(
-        &1u64,
-        &String::from_str(&env, "Test"),
-        &String::from_str(&env, ""),
-        &(now + 3600),
-        &member,
-        &VoteMode::Fixed,
-    );
+    // Same helper as the single path rejects the unauthorized relayer.
+    let rejected = voting.try_cast_votes_with_relayer(&1u64, &proposal_id, &votes, &intruder);
+    assert!(is_contract_error(
+        &rejected,
+        VotingError::InvalidRelayerAddress
+    ));
+    assert_eq!(voting.get_proposal(&1u64, &proposal_id).yes_votes, 0);
 
-    let start_time = now + 500;
-    voting_client.set_election_config(&1u64, &proposal_id, &0, &0, &start_time, &0);
+    // The authorized relayer succeeds and attributes every ballot.
+    let count = voting.cast_votes_with_relayer(&1u64, &proposal_id, &votes, &allowed);
+    assert_eq!(count, 1);
+    // Capture events before any further contract call: `Events::all()` only
+    // returns events from the most recent invocation.
+    let batch_events = env.events().all();
+    let attributed = batch_events
+        .events()
+        .iter()
+        .filter(|event| event_data_contains_address(event, &allowed))
+        .count();
+    assert_eq!(attributed, 1, "one attribution event per batched ballot");
 
-    // Fast-forward to 4 seconds before start_time (start_time - 4 = 1496) -> within 5s tolerance
-    env.ledger().with_mut(|li| {
-        li.timestamp = start_time - 4;
-    });
-
-    let proposal = voting_client.get_proposal(&1u64, &proposal_id);
-    let nullifier = U256::from_u32(&env, 99999);
-    let proof = create_dummy_proof(&env);
-    voting_client.vote(
-        &1u64,
-        &proposal_id,
-        &true,
-        &nullifier,
-        &proposal.eligible_root,
-        &proof,
-    );
-
-    let (yes, no) = voting_client.get_results(&1u64, &proposal_id);
-    assert_eq!(yes, 1);
-    assert_eq!(no, 0);
+    let proposal = voting.get_proposal(&1u64, &proposal_id);
+    assert_eq!(proposal.yes_votes, 1);
+    assert_eq!(proposal.no_votes, 0);
 }
 
 #[test]
-fn test_voting_after_end_time_within_tolerance_succeeds() {
-    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
-    let voting_client = VotingClient::new(&env, &voting_id);
-    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
-    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
-    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
-    let admin = Address::generate(&env);
+fn test_relayer_rotation_behavior() {
+    let (env, voting, _voting_id, proposal_id, root) = setup_relayer_election();
+    let guardian = voting.guardian();
+    let old = Address::generate(&env);
+    let new = Address::generate(&env);
 
-    sbt_client.set_member(&1u64, &member, &true);
-    tree_client.set_root(&1u64, &U256::from_u32(&env, 12345));
-    registry_client.set_admin(&1u64, &admin);
-    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+    voting.add_relayer(&guardian, &old);
+    assert!(voting.is_relayer_set_configured());
 
-    env.ledger().with_mut(|li| {
-        li.timestamp = 1000;
-    });
-    let now = env.ledger().timestamp();
-    let end_time = now + 3600;
-    let proposal_id = voting_client.create_proposal(
-        &1u64,
-        &String::from_str(&env, "Test"),
-        &String::from_str(&env, ""),
-        &end_time,
-        &member,
-        &VoteMode::Fixed,
-    );
+    // Rotation is atomic: old loses, new gains in the same transaction.
+    voting.rotate_relayer(&guardian, &old, &new);
+    assert!(!voting.is_authorized_relayer(&old));
+    assert!(voting.is_authorized_relayer(&new));
 
-    // Fast-forward to 4 seconds after end_time (end_time + 4 = 4604) -> within 5s tolerance
-    env.ledger().with_mut(|li| {
-        li.timestamp = end_time + 4;
-    });
-
-    let proposal = voting_client.get_proposal(&1u64, &proposal_id);
-    let nullifier = U256::from_u32(&env, 99999);
-    let proof = create_dummy_proof(&env);
-    voting_client.vote(
+    let rejected = voting.try_vote_with_relayer(
         &1u64,
         &proposal_id,
         &true,
-        &nullifier,
-        &proposal.eligible_root,
-        &proof,
+        &U256::from_u32(&env, 1004),
+        &root,
+        &create_dummy_proof(&env),
+        &old,
+    );
+    assert!(is_contract_error(
+        &rejected,
+        VotingError::InvalidRelayerAddress
+    ));
+
+    voting.vote_with_relayer(
+        &1u64,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 1005),
+        &root,
+        &create_dummy_proof(&env),
+        &new,
     );
 
-    let (yes, no) = voting_client.get_results(&1u64, &proposal_id);
-    assert_eq!(yes, 1);
-    assert_eq!(no, 0);
+    // Removing the last member deactivates the set: any signing relayer works.
+    voting.remove_relayer(&guardian, &new);
+    assert!(!voting.is_relayer_set_configured());
+    let anyone = Address::generate(&env);
+    voting.vote_with_relayer(
+        &1u64,
+        &proposal_id,
+        &false,
+        &U256::from_u32(&env, 1006),
+        &root,
+        &create_dummy_proof(&env),
+        &anyone,
+    );
 }
 
 #[test]
-#[should_panic(expected = "HostError")]
-fn test_voting_after_end_time_outside_tolerance_fails() {
-    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
-    let voting_client = VotingClient::new(&env, &voting_id);
-    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
-    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
-    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
-    let admin = Address::generate(&env);
+fn test_legacy_entrypoint_relayer_opt_in() {
+    let (env, voting, _voting_id, proposal_id, root) = setup_relayer_election();
+    let guardian = voting.guardian();
+    let relayer = Address::generate(&env);
+    let nullifier = U256::from_u32(&env, 1007);
 
-    sbt_client.set_member(&1u64, &member, &true);
-    tree_client.set_root(&1u64, &U256::from_u32(&env, 12345));
-    registry_client.set_admin(&1u64, &admin);
-    voting_client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+    assert!(!voting.require_relayer_on_legacy());
+    voting.set_require_relayer_on_legacy(&guardian, &true);
+    assert!(voting.require_relayer_on_legacy());
 
-    env.ledger().with_mut(|li| {
-        li.timestamp = 1000;
-    });
-    let now = env.ledger().timestamp();
-    let end_time = now + 3600;
-    let proposal_id = voting_client.create_proposal(
-        &1u64,
-        &String::from_str(&env, "Test"),
-        &String::from_str(&env, ""),
-        &end_time,
-        &member,
-        &VoteMode::Fixed,
-    );
-
-    // Fast-forward to 6 seconds after end_time (end_time + 6 = 4606) -> outside 5s tolerance
-    env.ledger().with_mut(|li| {
-        li.timestamp = end_time + 6;
-    });
-
-    let proposal = voting_client.get_proposal(&1u64, &proposal_id);
-    let nullifier = U256::from_u32(&env, 99999);
-    let proof = create_dummy_proof(&env);
-    voting_client.vote(
+    let rejected = voting.try_vote(
         &1u64,
         &proposal_id,
         &true,
         &nullifier,
-        &proposal.eligible_root,
-        &proof,
+        &root,
+        &create_dummy_proof(&env),
     );
+    assert!(is_contract_error(&rejected, VotingError::RelayerRequired));
+
+    // The relayer-aware entrypoint is unaffected by the policy.
+    voting.vote_with_relayer(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &root,
+        &create_dummy_proof(&env),
+        &relayer,
+    );
+    assert!(voting.is_nullifier_used(&1u64, &proposal_id, &nullifier));
+}
+
+// ── Anonymous delegation tests (issue #854 / ZV-002) ─────────────────────────
+
+fn make_u256(env: &Env, v: u128) -> U256 {
+    U256::from_u128(env, v)
+}
+
+fn setup_delegation_env() -> (Env, Address) {
+    let (env, voting_id, _, _, _, _) = setup_env_with_registry();
+    (env, voting_id)
+}
+
+#[test]
+fn delegation_register_stores_record() {
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0001);
+    let delegate_tag = make_u256(&env, 0xDEAD_BEEF);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("register should succeed");
+
+    let record = voting.get_delegation_record(&1, &1, &commitment);
+    assert!(record.is_some());
+    let r = record.unwrap();
+    assert!(!r.revoked);
+    assert!(!r.used);
+    assert_eq!(r.delegate_tag, delegate_tag);
+}
+
+#[test]
+fn delegation_duplicate_registration_fails() {
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0002);
+    let delegate_tag = make_u256(&env, 0xDEAD_0001);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("first registration should succeed");
+
+    let result = voting.try_register_delegation(&1, &1, &commitment, &delegate_tag);
+    assert!(result.is_err(), "duplicate registration must be rejected");
+}
+
+#[test]
+fn delegation_revoke_blocks_vote() {
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0003);
+    let delegate_tag = make_u256(&env, 0xDEAD_0002);
+    let reclaim_nullifier = make_u256(&env, 0xBEEF_0001);
+    let vote_nullifier = make_u256(&env, 0xBEEF_0002);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("register");
+
+    voting
+        .revoke_delegation(&1, &1, &commitment, &reclaim_nullifier)
+        .expect("revoke should succeed");
+
+    let record = voting.get_delegation_record(&1, &1, &commitment).unwrap();
+    assert!(record.revoked, "record must be marked revoked");
+
+    let result = voting.try_vote_as_delegate(&1, &1, &commitment, &vote_nullifier, &true);
+    assert!(result.is_err(), "vote on revoked commitment must fail");
+}
+
+#[test]
+fn delegation_vote_marks_used_and_prevents_replay() {
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0004);
+    let delegate_tag = make_u256(&env, 0xDEAD_0003);
+    let nullifier = make_u256(&env, 0xBEEF_0010);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("register");
+
+    voting
+        .vote_as_delegate(&1, &1, &commitment, &nullifier, &true)
+        .expect("first vote should succeed");
+
+    let record = voting.get_delegation_record(&1, &1, &commitment).unwrap();
+    assert!(record.used, "commitment must be marked used after vote");
+
+    // Replay with same nullifier must fail.
+    let result = voting.try_vote_as_delegate(&1, &1, &commitment, &nullifier, &false);
+    assert!(result.is_err(), "nullifier replay must be rejected");
+}
+
+#[test]
+fn delegation_double_spend_different_nullifier_blocked() {
+    // A second vote_as_delegate call with a *different* nullifier should still
+    // fail because the commitment is already marked `used`.
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0005);
+    let delegate_tag = make_u256(&env, 0xDEAD_0004);
+    let nullifier_a = make_u256(&env, 0xBEEF_0020);
+    let nullifier_b = make_u256(&env, 0xBEEF_0021);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("register");
+    voting
+        .vote_as_delegate(&1, &1, &commitment, &nullifier_a, &true)
+        .expect("first vote");
+
+    let result = voting.try_vote_as_delegate(&1, &1, &commitment, &nullifier_b, &true);
+    assert!(result.is_err(), "double-spend with new nullifier must fail");
+}
+
+#[test]
+fn delegation_revocation_race_revoke_before_vote() {
+    // Simulate the race: delegator revokes, then delegate tries to vote.
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0006);
+    let delegate_tag = make_u256(&env, 0xDEAD_0005);
+    let reclaim = make_u256(&env, 0xBEEF_0030);
+    let vote_null = make_u256(&env, 0xBEEF_0031);
+
+    voting.register_delegation(&1, &2, &commitment, &delegate_tag).expect("register");
+    // Delegator revokes on proposal 2.
+    voting.revoke_delegation(&1, &2, &commitment, &reclaim).expect("revoke");
+    // Delegate attempt to vote on the same proposal fails.
+    assert!(voting.try_vote_as_delegate(&1, &2, &commitment, &vote_null, &true).is_err());
+}
+
+#[test]
+fn delegation_nullifier_scoped_to_proposal() {
+    // A nullifier spent on proposal 1 must not block voting on proposal 2
+    // (commitments are per-proposal, so they are independent records).
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment_p1 = make_u256(&env, 0xABCD_0010);
+    let commitment_p2 = make_u256(&env, 0xABCD_0011);
+    let tag = make_u256(&env, 0xDEAD_0010);
+    let nullifier = make_u256(&env, 0xBEEF_0040);
+
+    voting.register_delegation(&1, &1, &commitment_p1, &tag).expect("register p1");
+    voting.register_delegation(&1, &2, &commitment_p2, &tag).expect("register p2");
+
+    voting.vote_as_delegate(&1, &1, &commitment_p1, &nullifier, &true).expect("vote p1");
+    // Voting on a different proposal with its own commitment succeeds independently.
+    voting.vote_as_delegate(&1, &2, &commitment_p2, &nullifier, &false).expect("vote p2 must succeed");
 }

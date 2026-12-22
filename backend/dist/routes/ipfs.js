@@ -1,32 +1,181 @@
+// @ts-nocheck
 /**
  * IPFS Routes
  *
  * Handles IPFS uploads (images, metadata) and content retrieval.
  */
+import { createHash } from "node:crypto";
 import { Router } from "express";
 import multer from "multer";
+import sharp from "sharp";
 import { config, LIMITS, ALLOWED_IMAGE_MIMES } from "../config.js";
 import { log } from "../services/logger.js";
 import * as ipfsService from "../services/ipfs.js";
-import { commitContent } from "../services/da-storage.js";
-import { authGuard, queryLimiter, ipfsUploadLimiter, ipfsReadLimiter, } from "../middleware/index.js";
+import { authGuard, auditLog, queryLimiter, ipfsUploadLimiter, ipfsReadLimiter, validateParams, noteDegraded, sendPartial, bodyLimit, } from "../middleware/index.js";
+import { cidParamsSchema } from "../validation/schemas.js";
+import { markDegraded, markHealthy, setLkg, getLkg, ipfsLkgKey, enqueueDegradedWrite, drainIpfsPinQueue, } from "../services/service-health.js";
+import { detectMimeType, validationLock } from "../utils/magic-bytes.js";
 const router = Router();
+// ============================================
+// IPFS SECURITY MIDDLEWARE
+// ============================================
+router.use(["/ipfs/:cid", "/ipfs/image/:cid"], (req, res, next) => {
+    // Origin isolation
+    if (config.ipfsSubdomain &&
+        req.hostname !== config.ipfsSubdomain &&
+        !config.testMode) {
+        return res.status(403).json({
+            error: "IPFS content must be served from the dedicated IPFS subdomain",
+        });
+    }
+    // Security headers for all IPFS responses
+    res.set("X-Content-Type-Options", "nosniff");
+    next();
+});
 // ============================================
 // MULTER CONFIGURATION (FILE UPLOADS)
 // ============================================
+const MAX_IMAGE_DIMENSION = 4096;
+const ALLOWED_IMAGE_MIME_SET = new Set(ALLOWED_IMAGE_MIMES);
+const FORBIDDEN_IMAGE_MIMES = new Set([
+    "image/svg+xml",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+    "text/html",
+    "application/xhtml+xml",
+    "application/xml",
+    "text/xml",
+    "application/javascript",
+    "text/javascript",
+]);
+const MIME_ALIASES = {
+    "image/jpg": "image/jpeg",
+    "image/pjpeg": "image/jpeg",
+    "image/x-png": "image/png",
+    "image/x-gif": "image/gif",
+    "image/x-webp": "image/webp",
+};
+function normalizeMimeType(mime) {
+    if (!mime)
+        return null;
+    const normalized = mime.toLowerCase().split(";")[0].trim();
+    return MIME_ALIASES[normalized] ?? normalized;
+}
+function isAllowedImageMime(mime) {
+    const normalized = normalizeMimeType(mime);
+    return (normalized !== null &&
+        ALLOWED_IMAGE_MIME_SET.has(normalized) &&
+        !FORBIDDEN_IMAGE_MIMES.has(normalized));
+}
+function scanFileForThreats(file) {
+    const threats = [];
+    const lower = file.buffer.toString("latin1").toLowerCase();
+    const patterns = [
+        { pattern: /<script[\s>]/i, label: "script_tag" },
+        { pattern: /javascript:/i, label: "javascript_protocol" },
+        { pattern: /vbscript:/i, label: "vbscript_protocol" },
+        { pattern: /<svg[\s>]/i, label: "svg_xss" },
+        { pattern: /<html[\s>]/i, label: "html_payload" },
+        { pattern: /<\?php/i, label: "php_payload" },
+        { pattern: /<\?xml/i, label: "xml_payload" },
+        { pattern: /<!doctype\s+html/i, label: "html_doctype" },
+        { pattern: /on(error|load)\s*=/i, label: "event_handler" },
+        { pattern: /data:\s*text\/html/i, label: "data_html" },
+    ];
+    for (const { pattern, label } of patterns) {
+        if (pattern.test(lower)) {
+            threats.push(label);
+        }
+    }
+    const archiveSignatures = [
+        { bytes: [0x50, 0x4b, 0x03, 0x04], label: "zip_polyglot" },
+        { bytes: [0x52, 0x61, 0x72, 0x21], label: "rar_polyglot" },
+        { bytes: [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c], label: "7z_polyglot" },
+        { bytes: [0x25, 0x50, 0x44, 0x46], label: "pdf_polyglot" },
+    ];
+    for (const { bytes, label } of archiveSignatures) {
+        if (file.buffer.includes(Buffer.from(bytes))) {
+            threats.push(label);
+        }
+    }
+    if (/\.(html?|svg|php|phtml|jsp|asp|aspx|sh|js|mjs|xml)$/i.test(file.originalname)) {
+        threats.push("dangerous_extension");
+    }
+    return threats;
+}
+function invalidUpload(message, code) {
+    const err = new Error(message);
+    err.code = code;
+    return err;
+}
+async function processImageUpload(file) {
+    const declaredMime = normalizeMimeType(file.mimetype);
+    if (!declaredMime || !isAllowedImageMime(declaredMime)) {
+        throw invalidUpload(`Unsupported file type: ${file.mimetype || "unknown"}. Allowed: JPEG, PNG, GIF, WebP, AVIF, HEIC.`, "INVALID_FILE_TYPE");
+    }
+    const detectedMime = detectMimeType(file.buffer);
+    if (!detectedMime || !isAllowedImageMime(detectedMime)) {
+        throw invalidUpload(`File content is not a supported image (detected: ${detectedMime || "unknown"}).`, "INVALID_FILE_TYPE");
+    }
+    if (detectedMime !== declaredMime) {
+        throw invalidUpload(`File content (${detectedMime}) does not match declared MIME type (${declaredMime}).`, "MIME_MISMATCH");
+    }
+    const threats = scanFileForThreats(file);
+    if (threats.length > 0) {
+        throw invalidUpload(`Upload rejected as potentially malicious (${threats.join(", ")}).`, "MALICIOUS_CONTENT");
+    }
+    let metadata;
+    try {
+        metadata = await sharp(file.buffer, { failOn: "error" }).metadata();
+    }
+    catch {
+        throw invalidUpload("Unable to read image metadata.", "INVALID_IMAGE");
+    }
+    if (!metadata.width ||
+        !metadata.height ||
+        metadata.width > MAX_IMAGE_DIMENSION ||
+        metadata.height > MAX_IMAGE_DIMENSION) {
+        throw invalidUpload(`Image dimensions exceed maximum allowed ${MAX_IMAGE_DIMENSION}x${MAX_IMAGE_DIMENSION}.`, "IMAGE_DIMENSIONS_EXCEEDED");
+    }
+    let sanitizedBuffer;
+    try {
+        sanitizedBuffer = await sharp(file.buffer, { failOn: "error" })
+            .rotate()
+            .withMetadata(false)
+            .toBuffer();
+    }
+    catch {
+        throw invalidUpload("Image sanitization failed.", "IMAGE_SANITIZATION_FAILED");
+    }
+    const sanitizedThreats = scanFileForThreats({
+        buffer: sanitizedBuffer,
+        originalname: file.originalname,
+    });
+    if (sanitizedThreats.length > 0) {
+        throw invalidUpload(`Sanitized image still contains threats (${sanitizedThreats.join(", ")}).`, "MALICIOUS_CONTENT");
+    }
+    return {
+        buffer: sanitizedBuffer,
+        mimeType: detectedMime,
+        width: metadata.width,
+        height: metadata.height,
+        hash: createHash("sha256").update(file.buffer).digest("hex"),
+    };
+}
 const upload = multer({
     storage: multer.memoryStorage(),
     limits: {
         fileSize: LIMITS.MAX_IMAGE_SIZE,
         files: 1,
+        fields: 0,
+        parts: 1,
     },
     fileFilter: (_req, file, cb) => {
         log("info", "upload_file_filter", {
             mimetype: file.mimetype,
             originalname: file.originalname,
         });
-        if (ALLOWED_IMAGE_MIMES.includes(file.mimetype) ||
-            file.mimetype?.startsWith("image/")) {
+        if (isAllowedImageMime(file.mimetype)) {
             cb(null, true);
         }
         else {
@@ -65,7 +214,7 @@ function setCachedContent(cid, data) {
 // ROUTES
 // ============================================
 /**
- * GET /ipfs/health - IPFS health check
+ * GET /ipfs/health - IPFS health check with pin verification status
  */
 router.get("/ipfs/health", queryLimiter, (async (req, res) => {
     if (!config.ipfsEnabled) {
@@ -73,12 +222,47 @@ router.get("/ipfs/health", queryLimiter, (async (req, res) => {
     }
     try {
         const healthy = await ipfsService.isHealthy();
+        // Get enhanced pin verification data
+        let pinStatus;
+        try {
+            pinStatus = ipfsService.getEnhancedHealth();
+        }
+        catch {
+            pinStatus = null;
+        }
+        if (healthy) {
+            markHealthy("ipfs");
+            // Best-effort drain of queued pinJSON ops
+            void drainIpfsPinQueue(async (payload) => ipfsService.pinJSON(payload.data, payload.name ?? "zkvote-queued"));
+        }
+        else {
+            markDegraded("ipfs", "Pinata health check failed");
+            noteDegraded("ipfs");
+        }
         res.json({
             enabled: true,
             status: healthy ? "healthy" : "degraded",
+            pinVerification: pinStatus
+                ? {
+                    monitorRunning: pinStatus.running,
+                    totalPins: pinStatus.stats.totalPins,
+                    healthyPins: pinStatus.stats.healthyPins,
+                    degradedPins: pinStatus.stats.degradedPins,
+                    failedPins: pinStatus.stats.failedPins,
+                    totalSizeBytes: pinStatus.stats.totalSizeBytes,
+                    estimatedMonthlyCostUsd: pinStatus.stats.estimatedMonthlyCostUsd,
+                    lastScanAt: pinStatus.lastScanAt,
+                    lastScanDurationMs: pinStatus.lastScanDurationMs,
+                    nextScanAt: pinStatus.nextScanAt,
+                    activeAlerts: pinStatus.alerts.length,
+                    alerts: pinStatus.alerts.slice(0, 10), // Cap at 10 for response size
+                }
+                : null,
         });
     }
     catch (err) {
+        markDegraded("ipfs", err.message);
+        noteDegraded("ipfs");
         res.json({
             enabled: true,
             status: "error",
@@ -93,7 +277,7 @@ router.post("/ipfs/image",
 // N1 hardening: was unauthenticated. Requires AUTH_TOKEN now even though
 // the token is shipped in the public frontend bundle — keeps random
 // internet attackers off the multer parser + Pinata bill.
-authGuard, ipfsUploadLimiter, (req, res, next) => {
+authGuard, auditLog("ipfs_upload_image"), ipfsUploadLimiter, (req, res, next) => {
     upload.single("image")(req, res, (err) => {
         if (err) {
             if (err.code === "LIMIT_FILE_SIZE") {
@@ -120,25 +304,57 @@ authGuard, ipfsUploadLimiter, (req, res, next) => {
         return res.status(400).json({ error: "No image file provided" });
     }
     try {
-        log("info", "ipfs_upload_image", {
-            filename: req.file.originalname,
-            size: req.file.size,
-            mimetype: req.file.mimetype,
+        const uploader = req.user?.address ??
+            req.user?.id ??
+            req.auth?.sub ??
+            "authenticated";
+        const initialHash = createHash("sha256").update(req.file.buffer).digest("hex");
+        const { processed, result } = await validationLock.acquire(initialHash, async () => {
+            const p = await processImageUpload(req.file);
+            log("info", "ipfs_upload_image", {
+                filename: req.file.originalname,
+                originalSize: req.file.size,
+                size: p.buffer.length,
+                mimetype: p.mimeType,
+                width: p.width,
+                height: p.height,
+                hash: p.hash,
+                uploader,
+            });
+            const r = await ipfsService.pinFile(p.buffer, req.file.originalname, p.mimeType);
+            return { processed: p, result: r };
         });
-        const result = await ipfsService.pinFile(req.file.buffer, req.file.originalname, req.file.mimetype);
-        log("info", "ipfs_upload_success", { cid: result.cid, type: "image" });
+        log("info", "ipfs_upload_success", {
+            cid: result.cid,
+            type: "image",
+            hash: processed.hash,
+            uploader,
+        });
         res.json({
             cid: result.cid,
             size: result.size,
+            originalSize: req.file.size,
             filename: req.file.originalname,
-            mimeType: req.file.mimetype,
+            mimeType: processed.mimeType,
         });
     }
     catch (err) {
         log("error", "ipfs_upload_failed", {
             error: err.message,
+            code: err.code,
             type: "image",
         });
+        if (err.code &&
+            [
+                "INVALID_FILE_TYPE",
+                "MIME_MISMATCH",
+                "MALICIOUS_CONTENT",
+                "INVALID_IMAGE",
+                "IMAGE_DIMENSIONS_EXCEEDED",
+                "IMAGE_SANITIZATION_FAILED",
+            ].includes(err.code)) {
+            return res.status(400).json({ error: err.message });
+        }
         res.status(500).json({ error: "Failed to upload image to IPFS" });
     }
 }));
@@ -146,7 +362,7 @@ authGuard, ipfsUploadLimiter, (req, res, next) => {
  * POST /ipfs/metadata - Upload JSON metadata to IPFS
  */
 // N1 hardening: was unauthenticated — see /ipfs/image rationale.
-router.post("/ipfs/metadata", authGuard, ipfsUploadLimiter, (async (req, res) => {
+router.post("/ipfs/metadata", bodyLimit("50kb"), authGuard, auditLog("ipfs_upload_metadata"), ipfsUploadLimiter, (async (req, res) => {
     const metadata = req.body;
     const metadataSize = JSON.stringify(metadata).length;
     if (metadataSize > LIMITS.MAX_METADATA_SIZE) {
@@ -175,46 +391,55 @@ router.post("/ipfs/metadata", authGuard, ipfsUploadLimiter, (async (req, res) =>
         const sanitizedMetadata = ipfsService.sanitizeMetadata(metadata);
         log("info", "ipfs_upload_metadata", { size: metadataSize });
         const result = await ipfsService.pinJSON(sanitizedMetadata, "zkvote-proposal-metadata");
-        const da = commitContent(result.cid, Buffer.from(JSON.stringify(sanitizedMetadata)));
+        markHealthy("ipfs");
         log("info", "ipfs_upload_success", { cid: result.cid, type: "metadata" });
         res.json({
             cid: result.cid,
             size: result.size,
-            daRoot: da.daRoot,
-            namespace: da.namespace,
-            contentHash: da.contentHash,
-            daHeight: da.daHeight.toString(),
         });
     }
     catch (err) {
+        const message = err.message;
         log("error", "ipfs_upload_failed", {
-            error: err.message,
+            error: message,
             type: "metadata",
         });
-        res.status(500).json({ error: "Failed to upload metadata to IPFS" });
+        markDegraded("ipfs", message);
+        noteDegraded("ipfs");
+        const queued = enqueueDegradedWrite("ipfs", "pinJSON", {
+            data: metadata,
+            name: "zkvote-proposal-metadata",
+        });
+        sendPartial(res, {
+            queued: true,
+            queueId: queued.id,
+            error: "IPFS unavailable — metadata queued for retry",
+        }, ["ipfs"], 202);
     }
 }));
 /**
  * GET /ipfs/:cid - Fetch content from IPFS (JSON)
  */
-router.get("/ipfs/:cid", ipfsReadLimiter, (async (req, res) => {
+router.get("/ipfs/:cid", ipfsReadLimiter, validateParams(cidParamsSchema), (async (req, res) => {
     if (!config.ipfsEnabled) {
         return res.status(503).json({ error: "IPFS service not configured" });
     }
-    const { cid } = req.params;
-    if (!ipfsService.isValidCid(cid)) {
-        return res.status(400).json({ error: "Invalid CID format" });
-    }
+    const { cid } = req.validatedParams;
     const cached = getCachedContent(cid);
     if (cached) {
         log("info", "ipfs_cache_hit", { cid });
         return res.json(cached);
     }
+    const lkg = getLkg(ipfsLkgKey(cid));
     try {
         log("info", "ipfs_fetch", { cid });
         const result = await ipfsService.fetchContent(cid);
         setCachedContent(cid, result.data);
+        setLkg(ipfsLkgKey(cid), result.data);
+        markHealthy("ipfs");
         log("info", "ipfs_fetch_success", { cid });
+        res.set("Content-Security-Policy", "default-src 'none'");
+        res.set("Content-Disposition", "attachment");
         if (typeof result.data === "object") {
             res.json(result.data);
         }
@@ -223,31 +448,61 @@ router.get("/ipfs/:cid", ipfsReadLimiter, (async (req, res) => {
         }
     }
     catch (err) {
-        log("error", "ipfs_fetch_failed", { cid, error: err.message });
-        res.status(500).json({ error: "Failed to fetch content from IPFS" });
+        const message = err.message;
+        log("error", "ipfs_fetch_failed", { cid, error: message });
+        markDegraded("ipfs", message);
+        noteDegraded("ipfs");
+        if (lkg != null) {
+            return sendPartial(res, {
+                ...(typeof lkg === "object" && lkg !== null
+                    ? lkg
+                    : { content: lkg }),
+                stale: true,
+                source: "last_known_good",
+            }, ["ipfs"]);
+        }
+        // Placeholder so UI can keep rendering
+        return sendPartial(res, {
+            placeholder: true,
+            cid,
+            error: "IPFS unavailable",
+            message: "Content temporarily unavailable — showing placeholder",
+        }, ["ipfs"]);
     }
 }));
 /**
  * GET /ipfs/image/:cid - Fetch raw image from IPFS
  */
-router.get("/ipfs/image/:cid", ipfsReadLimiter, (async (req, res) => {
+router.get("/ipfs/image/:cid", ipfsReadLimiter, validateParams(cidParamsSchema), (async (req, res) => {
     if (!config.ipfsEnabled) {
         return res.status(503).json({ error: "IPFS service not configured" });
     }
-    const { cid } = req.params;
-    if (!ipfsService.isValidCid(cid)) {
-        return res.status(400).json({ error: "Invalid CID format" });
-    }
+    const { cid } = req.validatedParams;
     try {
         log("info", "ipfs_fetch_image", { cid });
         const result = await ipfsService.fetchRawContent(cid);
+        const detectedMime = detectMimeType(result.buffer);
+        const finalMimeType = detectedMime || result.contentType;
+        if (finalMimeType.includes("html") ||
+            finalMimeType.includes("svg") ||
+            finalMimeType.includes("javascript") ||
+            finalMimeType.includes("xml")) {
+            return res.status(403).json({ error: "Forbidden content type" });
+        }
         log("info", "ipfs_fetch_image_success", {
             cid,
-            contentType: result.contentType,
+            contentType: finalMimeType,
         });
-        res.set("Content-Type", result.contentType);
+        res.set("Content-Type", finalMimeType);
         res.set("Cache-Control", "public, max-age=31536000, immutable");
         res.set("Cross-Origin-Resource-Policy", "cross-origin");
+        if (finalMimeType.startsWith("image/")) {
+            res.set("Content-Security-Policy", "default-src 'none'; img-src 'self'");
+        }
+        else {
+            res.set("Content-Security-Policy", "default-src 'none'");
+            res.set("Content-Disposition", "attachment");
+        }
         res.send(result.buffer);
     }
     catch (err) {

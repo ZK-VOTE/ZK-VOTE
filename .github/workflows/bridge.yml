@@ -9,9 +9,22 @@ on:
       - "contracts/bridge/**"
       - "backend/src/routes/bridge.ts"
       - "backend/src/services/bridge.ts"
+      - "backend/src/services/bridge-evm.ts"
+      - "backend/tests/bridge-relayer.test.ts"
       - "tests/bridge/**"
       - ".github/workflows/bridge.yml"
   pull_request:
+    paths:
+      - "circuits/bridge.circom"
+      - "circuits/evm_verifier.circom"
+      - "contracts/bridge/**"
+      - "backend/src/routes/bridge.ts"
+      - "backend/src/services/bridge.ts"
+      - "backend/src/services/bridge-evm.ts"
+      - "backend/tests/bridge-relayer.test.ts"
+      - "tests/bridge/**"
+      # A change to this workflow must run it too.
+      - ".github/workflows/bridge.yml"
 
 jobs:
   bridge-circuits:
@@ -31,7 +44,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cargo
-          cargo install --git https://github.com/iden3/circom.git
+          # Pin circom version to match .circomversion
+          cargo install --locked --git https://github.com/iden3/circom.git --tag v2.1.8
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Install dependencies
         run: npm ci
@@ -55,6 +69,8 @@ jobs:
         run: npm ci --legacy-peer-deps
       - name: Compile contracts
         run: npx hardhat compile
+      # Includes RelayerAbi.test.js, which pins the backend relayer's topic and
+      # selector constants to the compiled Bridge ABI (#887).
       - name: Run tests
         run: npx hardhat test
       - name: Gas report
@@ -65,7 +81,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain from rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.91.1
       - uses: actions/cache@v4
         with:
           path: |
@@ -76,9 +95,9 @@ jobs:
       - name: Add WASM target
         run: rustup target add wasm32v1-none
       - name: Build bridge contract
-        run: cargo build -p bridge-soroban --target wasm32v1-none --release
+        run: cargo build -p bridge-soroban --target wasm32v1-none --release --locked
       - name: Run bridge contract tests
-        run: cargo test -p bridge-soroban
+        run: cargo test -p bridge-soroban --locked
 
   backend-bridge:
     name: Backend Bridge
@@ -97,6 +116,10 @@ jobs:
         run: npm ci
       - name: Type check bridge files
         run: npx tsc --noEmit src/routes/bridge.ts src/services/bridge.ts || true
+      - name: Bridge relayer tests (log polling, checkpoint, reorg rollback)
+        run: npx tsx --test --test-force-exit tests/bridge-relayer.test.ts
+        env:
+          RELAYER_TEST_MODE: "true"
       - name: Run backend tests
         run: npm test
         env:
@@ -168,7 +191,7 @@ jobs:
         id: deploy_evm
         run: |
           cd contracts/bridge/evm
-          output=$(npx hardhat run scripts/deploy.js --network localhost 2>&1)
+          output=$(ALLOW_MOCK_VERIFIER=1 npx hardhat run scripts/deploy.js --network localhost 2>&1)
           echo "$output"
           # Extract bridge address from deploy output
           bridge_addr=$(echo "$output" | grep -oP 'Bridge deployed to: \K0x[0-9a-fA-F]{40}' || true)

@@ -1,0 +1,38 @@
+# Alerts for scheduled event archival and the archive restore drill (#1090).
+groups:
+  - name: zkvote-archival
+    rules:
+      - alert: ZkvoteArchivalFailing
+        expr: increase(zkvote_archival_runs_total{status="failed"}[1h]) > 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Event archival runs are failing"
+          runbook: "docs/ops/runbooks/archival.md#archival-failing"
+
+      - alert: ZkvoteArchivalLag
+        expr: time() - zkvote_archival_last_success_timestamp_seconds > 2 * 86400
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "No successful archival run in two days"
+          runbook: "docs/ops/runbooks/archival.md#archival-stalled"
+
+      - alert: ZkvoteRestoreDrillMismatch
+        expr: increase(zkvote_archive_restore_drill_total{result="failed"}[24h]) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Archive restore drill found a sampled archive that fails verification"
+          runbook: "docs/ops/runbooks/archival.md#restore-drill-mismatch"
+
+      - alert: ZkvoteRestoreDrillNotRunning
+        expr: increase(zkvote_archive_restore_drill_total[48h]) == 0
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Archive restore drill has not sampled any archive in 48 hours"
+          runbook: "docs/ops/runbooks/archival.md#restore-drill-mismatch"

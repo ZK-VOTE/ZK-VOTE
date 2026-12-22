@@ -1,7 +1,5 @@
 import { useState, useMemo } from "react";
 import type { StellarWalletsKit } from "@creit.tech/stellar-wallets-kit";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { Button } from "./ui/Button";
 import { Badge } from "./ui/Badge";
 import { ConfirmModal, AlertModal } from "./ui/ConfirmModal";
@@ -18,6 +16,8 @@ import {
   Loader2,
 } from "lucide-react";
 import CommentForm from "./CommentForm";
+import SafeMarkdown from "./SafeMarkdown";
+import { SafeAddress } from "../lib/bidiSafe";
 import {
   type CommentWithContent,
   formatRelativeTime,
@@ -26,7 +26,7 @@ import {
   uploadCommentContent,
   editComment,
 } from "../lib/comments";
-import { initializeContractClients } from "../lib/contracts";
+import { getZkVoteClient } from "../lib/client";
 
 interface CommentProps {
   comment: CommentWithContent;
@@ -77,7 +77,7 @@ export default function Comment({
   // Initialize contract clients when needed (memoized for performance)
   const contractClients = useMemo(() => {
     if (!publicKey) return null;
-    return initializeContractClients(publicKey);
+    return getZkVoteClient(publicKey);
   }, [publicKey]);
 
   const isOwnPublicComment = comment.author === publicKey;
@@ -90,6 +90,7 @@ export default function Comment({
   // Deleted comments should always show history if we have the original content CID
   const canViewHistory =
     hasRevisions || (comment.deleted && comment.contentCid);
+  const isPending = comment.isPending;
 
   const handleDeleteClick = () => {
     setShowDeleteConfirm(true);
@@ -184,7 +185,7 @@ export default function Comment({
         {canViewHistory && onShowRevisions && (
           <button
             onClick={() => onShowRevisions(comment)}
-            className="ml-2 text-primary hover:underline"
+            className="ms-2 text-primary hover:underline"
           >
             (view history)
           </button>
@@ -194,15 +195,17 @@ export default function Comment({
   };
 
   return (
-    <div className={`${depth > 0 ? "ml-6 border-l-2 border-muted pl-4" : ""}`}>
+    <div
+      className={`${depth > 0 ? "ms-2 sm:ms-4 md:ms-6 border-s-2 border-muted ps-2 sm:ps-4" : ""} ${isPending ? "opacity-60 pointer-events-none" : ""}`}
+    >
       <div className="group py-3">
         {/* Header */}
-        <div className="flex items-center gap-2 mb-2">
+        <div className="flex items-center gap-2 mb-2 flex-wrap">
           {/* Collapse toggle for comments with replies */}
           {comment.replies.length > 0 && (
             <button
               onClick={() => setIsCollapsed(!isCollapsed)}
-              className="p-0.5 hover:bg-muted rounded"
+              className="p-2 min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center hover:bg-muted rounded-md"
             >
               {isCollapsed ? (
                 <ChevronRight className="w-4 h-4 text-muted-foreground" />
@@ -217,9 +220,10 @@ export default function Comment({
             {comment.author ? (
               <>
                 <User className="w-3.5 h-3.5 text-muted-foreground" />
-                <span className="text-sm font-medium">
-                  {truncateAddress(comment.author)}
-                </span>
+                <SafeAddress
+                  address={truncateAddress(comment.author)}
+                  className="text-sm font-medium"
+                />
               </>
             ) : (
               <>
@@ -234,26 +238,37 @@ export default function Comment({
           </div>
 
           {/* Timestamp */}
-          <span className="text-xs text-muted-foreground">
+          <span className="text-xs text-muted-foreground flex items-center gap-1">
             {formatRelativeTime(comment.createdAt)}
+            {isPending && (
+              <span className="flex items-center gap-1 text-yellow-600 dark:text-yellow-500">
+                &bull; <Loader2 className="w-3 h-3 animate-spin" /> Pending...
+              </span>
+            )}
           </span>
 
           {/* Edited badge */}
-          {comment.updatedAt > comment.createdAt && !comment.deleted && (
-            <Badge variant="secondary" className="text-[10px] px-1.5 py-0 h-4">
-              edited
-            </Badge>
-          )}
+          {comment.updatedAt > comment.createdAt &&
+            !comment.deleted &&
+            !isPending && (
+              <Badge
+                variant="secondary"
+                className="text-[10px] px-1.5 py-0 h-4"
+              >
+                edited
+              </Badge>
+            )}
 
           {/* Spacer */}
           <div className="flex-1" />
 
           {/* Actions */}
-          {!comment.deleted && (
-            <div className="relative">
+          {!comment.deleted && !isPending && (
+            <div className="relative ms-auto">
               <button
                 onClick={() => setShowActions(!showActions)}
-                className="p-1 opacity-0 group-hover:opacity-100 hover:bg-muted rounded transition-opacity"
+                className="p-2 min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center opacity-100 sm:opacity-0 group-hover:opacity-100 hover:bg-muted rounded-md transition-opacity"
+                aria-label="Comment options"
               >
                 <MoreHorizontal className="w-4 h-4 text-muted-foreground" />
               </button>
@@ -264,14 +279,14 @@ export default function Comment({
                     className="fixed inset-0 z-10"
                     onClick={() => setShowActions(false)}
                   />
-                  <div className="absolute right-0 top-full mt-1 z-20 bg-popover border border-border rounded-md shadow-lg py-1 min-w-[120px]">
+                  <div className="absolute end-0 top-full mt-1 z-20 bg-popover border border-border rounded-md shadow-lg py-1 min-w-[120px]">
                     {canReply && (
                       <button
                         onClick={() => {
                           setShowReplyForm(true);
                           setShowActions(false);
                         }}
-                        className="w-full px-3 py-1.5 text-left text-sm hover:bg-muted flex items-center gap-2"
+                        className="w-full px-3 py-1.5 text-start text-sm hover:bg-muted flex items-center gap-2"
                       >
                         <MessageSquare className="w-3.5 h-3.5" />
                         Reply
@@ -283,7 +298,7 @@ export default function Comment({
                           setIsEditing(true);
                           setShowActions(false);
                         }}
-                        className="w-full px-3 py-1.5 text-left text-sm hover:bg-muted flex items-center gap-2"
+                        className="w-full px-3 py-1.5 text-start text-sm hover:bg-muted flex items-center gap-2"
                       >
                         <Edit2 className="w-3.5 h-3.5" />
                         Edit
@@ -295,7 +310,7 @@ export default function Comment({
                           onShowRevisions(comment);
                           setShowActions(false);
                         }}
-                        className="w-full px-3 py-1.5 text-left text-sm hover:bg-muted flex items-center gap-2"
+                        className="w-full px-3 py-1.5 text-start text-sm hover:bg-muted flex items-center gap-2"
                       >
                         <History className="w-3.5 h-3.5" />
                         History
@@ -308,7 +323,7 @@ export default function Comment({
                           setShowActions(false);
                         }}
                         disabled={isDeleting}
-                        className="w-full px-3 py-1.5 text-left text-sm hover:bg-muted flex items-center gap-2 text-destructive"
+                        className="w-full px-3 py-1.5 text-start text-sm hover:bg-muted flex items-center gap-2 text-destructive"
                       >
                         {isDeleting ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -343,7 +358,7 @@ export default function Comment({
                 disabled={isSavingEdit || !editBody.trim()}
               >
                 {isSavingEdit ? (
-                  <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 me-1 animate-spin" />
                 ) : null}
                 Save
               </Button>
@@ -361,15 +376,11 @@ export default function Comment({
             </div>
           </div>
         ) : (
-          <div className="prose prose-sm dark:prose-invert max-w-none">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>
-              {comment.content?.body || "*Failed to load comment content*"}
-            </ReactMarkdown>
-          </div>
+          <SafeMarkdown source={comment.content?.body || "*Failed to load comment content*"} />
         )}
 
         {/* Quick reply button for top-level comments */}
-        {canReply && !showReplyForm && !isEditing && (
+        {canReply && !showReplyForm && !isEditing && !isPending && (
           <button
             onClick={() => setShowReplyForm(true)}
             className="mt-2 text-xs text-muted-foreground hover:text-foreground flex items-center gap-1"
@@ -381,7 +392,7 @@ export default function Comment({
 
         {/* Reply form */}
         {showReplyForm && (
-          <div className="mt-3 pl-4 border-l-2 border-muted">
+          <div className="mt-3 ps-4 border-s-2 border-muted">
             <CommentForm
               daoId={daoId}
               proposalId={proposalId}
@@ -431,7 +442,7 @@ export default function Comment({
       {isCollapsed && comment.replies.length > 0 && (
         <button
           onClick={() => setIsCollapsed(false)}
-          className="ml-6 text-xs text-muted-foreground hover:text-foreground"
+          className="ms-6 text-xs text-muted-foreground hover:text-foreground"
         >
           Show {comment.replies.length}{" "}
           {comment.replies.length === 1 ? "reply" : "replies"}

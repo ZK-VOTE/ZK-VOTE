@@ -9,6 +9,9 @@ use membership_sbt::MembershipSbtClient;
 use membership_tree::MembershipTreeClient;
 use voting::{Proof, VerificationKey, VoteMode, VotingClient};
 
+// `set_vk` needs an MPC attestation source; without one it panics before
+// the test asserts anything. See zkvote_integration_tests::test_support.
+use zkvote_integration_tests::test_support::attach_transcript_registry;
 fn create_test_vk(env: &Env) -> VerificationKey {
     let g1_gen = {
         let mut bytes = [0u8; 64];
@@ -45,6 +48,7 @@ fn create_test_vk(env: &Env) -> VerificationKey {
                 g1_gen.clone(),
                 g1_gen.clone(),
                 g1_gen.clone(),
+                g1_gen, // 7 elements for 6 public signals + 1
             ],
         ),
     }
@@ -116,17 +120,25 @@ fn test_migrate_dao_and_vote_in_overlap() {
 
     let governance = Address::generate(&env);
 
-    let registry_id = env.register(dao_registry::DaoRegistry, ());
+    let registry_id = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let sbt_id = env.register(membership_sbt::MembershipSbt, (registry_id.clone(),));
     let tree_id = env.register(
         membership_tree::MembershipTree,
         (sbt_id.clone(), registry_id.clone()),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&2, &tree_id);
     let guardian = Address::generate(&env);
     let voting_id = env.register(
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
+
+    // Attestation source for `set_vk` (see test_support module docs).
+    attach_transcript_registry(env.clone(), &voting_id);
     let circuit_reg_id = env.register(circuit_registry::CircuitRegistry, (governance,));
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
@@ -219,17 +231,25 @@ fn test_wrong_circuit_id_rejected() {
 
     let governance = Address::generate(&env);
 
-    let registry_id = env.register(dao_registry::DaoRegistry, ());
+    let registry_id = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let sbt_id = env.register(membership_sbt::MembershipSbt, (registry_id.clone(),));
     let tree_id = env.register(
         membership_tree::MembershipTree,
         (sbt_id.clone(), registry_id.clone()),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&2, &tree_id);
     let guardian = Address::generate(&env);
     let voting_id = env.register(
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
+
+    // Attestation source for `set_vk` (see test_support module docs).
+    attach_transcript_registry(env.clone(), &voting_id);
     let circuit_reg_id = env.register(circuit_registry::CircuitRegistry, (governance,));
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
@@ -304,7 +324,10 @@ fn test_dao_upgrade_proposal_and_approval() {
 
     let admin = Address::generate(&env);
 
-    let registry_id = env.register(dao_registry::DaoRegistry, ());
+    let registry_id = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
 
     let dao_id = registry_client.create_dao(
@@ -347,17 +370,25 @@ fn test_vote_with_circuit_id() {
 
     let governance = Address::generate(&env);
 
-    let registry_id = env.register(dao_registry::DaoRegistry, ());
+    let registry_id = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let sbt_id = env.register(membership_sbt::MembershipSbt, (registry_id.clone(),));
     let tree_id = env.register(
         membership_tree::MembershipTree,
         (sbt_id.clone(), registry_id.clone()),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&2, &tree_id);
     let guardian = Address::generate(&env);
     let voting_id = env.register(
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
+
+    // Attestation source for `set_vk` (see test_support module docs).
+    attach_transcript_registry(env.clone(), &voting_id);
     let circuit_reg_id = env.register(circuit_registry::CircuitRegistry, (governance,));
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);

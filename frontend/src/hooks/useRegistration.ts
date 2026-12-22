@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import type { StellarWalletsKit } from "@creit.tech/stellar-wallets-kit";
-import { initializeContractClients } from "../lib/contracts";
+import { getZkVoteClient } from "../lib/client";
 import {
   generateDeterministicZKCredentials,
   getZKCredentials,
@@ -8,6 +8,7 @@ import {
 } from "../lib/zk";
 import { isUserRejection, extractTxHash } from "../lib/utils";
 import { notifyEvent } from "../lib/api";
+import { trackOnboardingStep } from "../lib/onboardingFunnel";
 
 interface UseRegistrationOptions {
   daoId: number;
@@ -63,7 +64,7 @@ export function useRegistration({
     }
 
     try {
-      const clients = initializeContractClients(publicKey || "");
+      const clients = getZkVoteClient(publicKey || "");
 
       const leafIndexResult = await clients.membershipTree.get_leaf_index({
         dao_id: BigInt(daoId),
@@ -102,12 +103,16 @@ export function useRegistration({
       setIsRegistering(true);
       setError(null);
       setRegistrationStatus(null);
+      trackOnboardingStep("registration_started");
 
       if (!kit) {
         throw new Error("Wallet kit not available");
       }
 
-      let secret: string, salt: string, commitment: string;
+      let secret: string,
+        salt: string,
+        blindingFactor: string,
+        commitment: string;
 
       const cached = publicKey ? getZKCredentials(daoId, publicKey) : null;
 
@@ -118,6 +123,7 @@ export function useRegistration({
           );
         secret = cached.secret;
         salt = cached.salt;
+        blindingFactor = cached.blindingFactor;
         commitment = cached.commitment;
         setRegistrationStatus("Using existing credentials...");
       } else {
@@ -136,7 +142,9 @@ export function useRegistration({
 
         secret = credentials.secret;
         salt = credentials.salt;
+        blindingFactor = credentials.blindingFactor;
         commitment = credentials.commitment;
+        trackOnboardingStep("secret_created");
 
         if (import.meta.env.DEV)
           console.log(
@@ -150,7 +158,7 @@ export function useRegistration({
         console.log(
           "[Registration] Step 2: Registering commitment in Merkle tree...",
         );
-      const clients = initializeContractClients(publicKey || "");
+      const clients = getZkVoteClient(publicKey || "");
 
       const tx = await clients.membershipTree.register_with_caller({
         dao_id: BigInt(daoId),
@@ -212,7 +220,7 @@ export function useRegistration({
       storeZKCredentials(
         daoId,
         publicKey || "",
-        { secret, salt, commitment },
+        { secret, salt, blindingFactor, commitment },
         leafIndex,
       );
 
@@ -229,6 +237,7 @@ export function useRegistration({
       setRegistrationStatus(
         alreadyRegistered ? "Credentials recovered!" : "Registration complete!",
       );
+      trackOnboardingStep("registration_completed");
       if (import.meta.env.DEV)
         console.log(
           alreadyRegistered
