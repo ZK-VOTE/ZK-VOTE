@@ -1,6 +1,5 @@
-// @ts-nocheck
 /**
- * CORS Configuration & Utilities
+ * CORS Configuration & Utilities (#1071: @ts-nocheck removed).
  */
 
 import type { CorsOptions } from "cors";
@@ -11,9 +10,9 @@ import { config } from "./config.js";
  */
 export function getAllowedOrigins(input?: string | string[]): string[] {
   if (input === undefined) {
-    const corsOrigins = (config as any)?.corsOrigins ?? (config as any)?.corsOrigin;
-    if (corsOrigins) {
-      return getAllowedOrigins(corsOrigins);
+    const corsOrigins = config.corsOrigins as readonly string[];
+    if (corsOrigins && corsOrigins.length > 0) {
+      return getAllowedOrigins([...corsOrigins]);
     }
     return ["*"];
   }
@@ -87,7 +86,10 @@ export function createCorsOptions(
   const allowAllCors = !isProduction && origins.includes("*");
 
   return {
-    origin: (origin, callback) => {
+    origin: (
+      origin: string | undefined,
+      callback: (err: Error | null, allow?: boolean) => void,
+    ) => {
       // Allow requests with no origin (like mobile apps, curl, server-to-server)
       if (!origin) {
         return callback(null, true);

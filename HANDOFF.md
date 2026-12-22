@@ -220,33 +220,41 @@ pre-merge git history):
 Core surfaces consumed: `config` (~15 svcs), `logger` (~25), `db` (~10),
 `stellar` (~7), `metrics` (~7).
 - `db.ts` → dbMonitor, kysely, migrate, walResilience, config, logger
-- `kysely.ts` → db (CIRCULAR: db↔kysely — resolve via DI when migrating)
+- `kysely.ts` → dbDialect only (CYCLE BROKEN, #1072: the sqlite handle now
+  arrives via `setSqliteDatabaseProvider()` wired from `db.ts` boot; the
+  reverse edge `db.ts → kysely.ts` is the single remaining direction)
 - `stellar.ts` → circuit-breaker, cluster, config, db, logger, metrics
 - `sync.ts` → config, db, indexer, logger, metrics, service-health, stellar
 - `sbt-guard.ts` → config, db, logger, service-health, stellar
 - `ttl.ts` → config, db, logger, service-health, stellar, ttl-checker
 - `bridge.ts` → config, logger, stellar
 - `circuit-registry.ts` → config, logger, stellar  ✅ REFACTORED
-- Module-level `let` singleton state (grep): ipfs, pow, cluster, dbWorker,
-  db, ipfs-pin-manager, indexer-tracing, archival, memory-monitor,
-  walResilience, audit, remediation, ttl, dbMonitor, circuit-registry cache.
+- Module-level `let` singleton state (grep): ipfs, pow, cluster, db,
+  ipfs-pin-manager, indexer-tracing, archival, memory-monitor,
+  walResilience, audit, remediation, ttl, dbMonitor, circuit-registry cache
+  (`dbWorker`/`dbWorkerPool` deleted in #1072 — dead state holders; remaining
+  process-global state is allowlisted with justifications in
+  `backend/docs/SINGLETONS.md`).
 
 ### Follow-up milestones (next sessions)
-- [ ] M2: migrate `ttl.ts` (has an existing `TTLSubmitter` setter precedent —
-      formalize with `initTtlService(deps)`), `bridge.ts` service (currently
-      dead code — no consumers; the bridge ROUTE inlines its own logic),
-      `anti-spam.ts`, `sbt-guard.ts`, `sync.ts` to the same init-injection
-      pattern.
-- [ ] M3: `db.ts` factory (`createEventDb({metrics, config})`) to break the
-      db↔kysely cycle; move `getDb()` behind `DbPort`.
+- [x] M2 (partial, #1071): `ttl.ts`, `bridge.ts`, `anti-spam.ts`,
+      `sbt-guard.ts`, `sync.ts` all wired through their `init*(deps)` factories
+      in the composition root; timer-handle extraction (M4) still open.
+- [x] M3 (partial, #1072): `createEventDb()` is the single construction path
+      for both better-sqlite3 handles; `getDb()`/`getWriteDb()`/`getReadDb()`
+      are exposed behind `DbPort` (`dbPort`), and the db↔kysely cycle is gone
+      (`npm run cycles:check` enforces acyclicity in CI). Repository-cutover
+      parity tests remain to be authored.
 - [ ] M4: `ttl.ts`/`sync.ts`/`indexer.ts` timer services — inject interval
       factories for deterministic tests (fake timers).
-- [ ] M5: sweep — grep for remaining `let ` singletons; confirm no service
-      imports `stellar.js`/`db.js` directly; each migrated service has a
-      mock-based unit test.
-- [ ] NOTE for #325: the claim route (routes/claim.ts) currently imports
-      `stellar.js` globals directly — rewrite it against `StellarContext`
-      from the composition root when #325 lands.
+- [ ] M5 (partial, #1072): dead worker-pool singletons deleted and singleton
+      allowlist documented; sweeping the remaining service-held timer state
+      plus mock-based unit tests for every migrated service is still open.
+      Claim route note below is DONE: `routes/claim.ts` takes an injected
+      `StellarContext` via `initClaimRoutes()` (#1071).
+- [x] NOTE for #325: the claim route (routes/claim.ts) no longer imports
+      `stellar.js` globals — it resolves the injected `StellarContext`
+      (`initClaimRoutes(services.stellar)` at boot).
 
 ---
 

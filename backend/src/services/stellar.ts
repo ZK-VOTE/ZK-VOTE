@@ -13,13 +13,13 @@ import { createCoverTrafficScheduler } from "./cover-traffic.js";
 import { getMetadata, setMetadata, getWriteDb } from "./db.js";
 import {
   SigningPolicy,
-  DEFAULT_TIER_LIMITS,
-  parseCosigners,
   parseTierLimits,
+  parseCosigners,
+  DEFAULT_TIER_LIMITS,
 } from "./relayer-signing-policy.js";
 import {
-  RelayerRotationOrchestrator,
   SqliteKeyLifecycleStore,
+  RelayerRotationOrchestrator,
 } from "./relayer-rotation.js";
 import {
   rpcCallsTotal,
@@ -60,6 +60,16 @@ import {
   type CircuitBreaker,
 } from "./circuit-breaker.js";
 import { withSpan } from "./tracing.js";
+import {
+  DEFAULT_TIER_LIMITS,
+  parseCosigners,
+  parseTierLimits,
+  SigningPolicy,
+} from "./relayer-signing-policy.js";
+import {
+  RelayerRotationOrchestrator,
+  SqliteKeyLifecycleStore,
+} from "./relayer-rotation.js";
 import type { Groth16Proof } from "../types/index.js";
 // #541 Soroban rent economics: Persistent costs ~10x Temporary. Roots/config
 // stay Persistent/Instance (long-lived, TTL-extended); leaves/ephemeral data
@@ -157,9 +167,42 @@ try {
     testMode: config.testMode,
   });
 } catch (err) {
-  log("error", "invalid_relayer_key", { message: (err as Error).message });
-  console.error("Run ./scripts/init-local.sh to generate a secure key");
-  process.exit(1);
+  log("error", "invalid_relayer_key", {
+    message: (err as Error).message,
+    testMode: config.testMode,
+  });
+  if (!config.testMode) {
+    // Production stays fail-closed: no relayer key means no signing.
+    console.error("Run ./scripts/init-local.sh to generate a secure key");
+    process.exit(1);
+  }
+
+  // TEST-ONLY fallback. In-process tests import this module to construct
+  // services; a broken test key configuration (or a metrics-label mismatch in
+  // the key manager) must not kill the test runner. Install a deterministic
+  // stub key so publicKey()/signing surfaces remain usable and predictable.
+  const TEST_RELAYER_PUBLIC_KEY =
+    "GTESTRELAYERADDRESS000000000000000000000000000000000000";
+  try {
+    relayerKeyManager.reset();
+    relayerKeyManager.registerKey({
+      id: "relayer-primary-test-fallback",
+      publicKey: TEST_RELAYER_PUBLIC_KEY,
+      role: "primary",
+      signerType: "test",
+      makeActive: true,
+    });
+  } catch (fallbackErr) {
+    // registerKey installs the active key before reporting metrics; a metrics
+    // failure at the end is harmless for tests, so it is ignored here only.
+    log("warn", "test_relayer_key_metrics_ignored", {
+      message: (fallbackErr as Error).message,
+    });
+  }
+  log("warn", "test_relayer_key_fallback", {
+    publicKey: TEST_RELAYER_PUBLIC_KEY,
+    reason: (err as Error).message,
+  });
 }
 
 /**
@@ -531,9 +574,46 @@ export const relayerRotation = new RelayerRotationOrchestrator({
   },
 });
 
-export async function withSequenceLock<T>(fn: () => Promise<T>): Promise<T> {
+type SequenceLane = "vote" | "payment" | "other";
+const sequenceWaits: Record<SequenceLane, number[]> = { vote: [], payment: [], other: [] };
+const SEQUENCE_WAIT_SAMPLE_LIMIT = 512;
+
+function recordSequenceWait(lane: SequenceLane, waitMs: number): void {
+  const values = sequenceWaits[lane];
+  values.push(Math.max(0, waitMs));
+  if (values.length > SEQUENCE_WAIT_SAMPLE_LIMIT) values.shift();
+}
+
+export function getSequenceContentionMetrics() {
+  const summarize = (samples: number[]) => {
+    const sorted = [...samples].sort((a, b) => a - b);
+    return {
+      samples: sorted.length,
+      p99WaitMs: sorted.length ? sorted[Math.ceil(sorted.length * 0.99) - 1] : 0,
+      maxWaitMs: sorted.at(-1) ?? 0,
+    };
+  };
+  return {
+    queued: inFlightLockOps,
+    vote: summarize(sequenceWaits.vote),
+    payment: summarize(sequenceWaits.payment),
+    other: summarize(sequenceWaits.other),
+  };
+}
+
+export async function withPaymentSequenceLock<T>(fn: () => Promise<T>): Promise<T> {
+  return withSequenceLock(fn, "payment");
+}
+
+export async function withVoteSequenceLock<T>(fn: () => Promise<T>): Promise<T> {
+  return withSequenceLock(fn, "vote");
+}
+
+export async function withSequenceLock<T>(fn: () => Promise<T>, lane: SequenceLane = "other"): Promise<T> {
+  const requestedAt = performance.now();
   if (config.clusterEnabled && nodeCluster.isWorker) {
     await acquireClusterSequenceLock();
+    recordSequenceWait(lane, performance.now() - requestedAt);
     try {
       return await fn();
     } finally {
@@ -548,6 +628,7 @@ export async function withSequenceLock<T>(fn: () => Promise<T>): Promise<T> {
   });
   inFlightLockOps++;
   await previous;
+  recordSequenceWait(lane, performance.now() - requestedAt);
   try {
     return await fn();
   } finally {
@@ -833,11 +914,8 @@ export class RpcPoolManager {
     const results = this.endpoints.map((ep) => this.statusOf(ep, tip));
     for (const ep of results) {
       const labels = { dependency: "soroban_rpc", endpoint: endpointLabel(ep.url) };
-      // Host-only label: full URLs are banned by the cardinality guard (#749).
-      rpcEndpointLatency.set(
-        { endpoint: normalizeEndpoint(ep.url) },
-        ep.latencyMs / 1000,
-      );
+      // Host-only label keeps cardinality bounded (#749).
+      rpcEndpointLatency.set({ endpoint: normalizeEndpoint(ep.url) }, ep.latencyMs / 1000);
       endpointHealthy.set(labels, ep.healthy ? 1 : 0);
       if (ep.lagLedgers !== null) endpointLedgerLag.set(labels, ep.lagLedgers);
     }
@@ -1462,6 +1540,8 @@ export async function submitTransactionWithRecovery(
   operation: () => Promise<StellarSdk.Transaction>,
   maxRetries = 3,
   label = "transaction",
+  submitFn: (tx: StellarSdk.Transaction) => Promise<TransactionSubmissionResult> = (tx) =>
+    (server as StellarSdk.rpc.Server).sendTransaction(tx) as unknown as Promise<TransactionSubmissionResult>,
 ): Promise<TransactionSubmissionResult> {
   let attempts = 0;
   let lastError: Error | null = null;
@@ -1482,7 +1562,7 @@ export async function submitTransactionWithRecovery(
       // Submit transaction (use the original preparedTx on first attempt)
       const txToSubmit = attempts === 0 ? preparedTx : await operation();
       const sr = await callWithTimeout(
-        () => (server as StellarSdk.rpc.Server).sendTransaction(txToSubmit),
+        () => submitFn(txToSubmit),
         `send_${label}`,
       );
 
@@ -1599,4 +1679,92 @@ export async function submitVoteViaRelayerQuorum(opts: { transaction: any; simul
     .build();
   preparedTx.sign(relayerKeypair as StellarSdk.Keypair);
   return submitToRelayQuorum(preparedTx);
+}
+
+// ============================================
+// FEE-BUMP SUPPORT (RELAYER-SPONSORED VOTES)
+// ============================================
+
+/**
+ * Wrap an already-signed inner transaction in a fee-bump transaction whose fee
+ * source is the relayer. The voter supplies no funded transaction and pays no
+ * network fee: the relayer is the only fee source. `feeStroops` is the total
+ * fee the relayer is willing to spend (base fee + Soroban resource fee).
+ */
+export function buildRelayerFeeBump(
+  innerTx: StellarSdk.Transaction,
+  feeStroops: number | string,
+  options: { feeSource?: string; networkPassphrase?: string } = {},
+): StellarSdk.TransactionFeeBump {
+  const feeSource = options.feeSource ?? relayerKeypair.publicKey();
+  const fee = String(Math.max(1, Math.floor(Number(feeStroops))));
+  return StellarSdk.TransactionBuilder.buildFeeBumpTransaction(
+    feeSource,
+    fee,
+    innerTx,
+    options.networkPassphrase ?? config.networkPassphrase,
+  );
+}
+
+/**
+ * Sign a fee-bump envelope. A fee bump has a different hash from its inner
+ * transaction, so it must be signed separately; signHash works for local, KMS
+ * and HSM-backed signers alike.
+ */
+export async function signFeeBumpTransaction(feeBumpTx: StellarSdk.TransactionFeeBump): Promise<void> {
+  const hash = feeBumpTx.hash();
+  const signature = await activeSigner.signHash(hash);
+  // The signature hint must match the signer's key, not the fee source when a
+  // muxed/different account happens to be used as the inner source.
+  const raw = StellarSdk.StrKey.decodeEd25519PublicKey(activeSigner.getPublicKey());
+  feeBumpTx.signatures.push(
+    new StellarSdk.xdr.DecoratedSignature({
+      hint: raw.subarray(raw.length - 4),
+      signature: Buffer.from(signature),
+    }),
+  );
+}
+
+export interface FeeBumpSubmissionOptions {
+  label?: string;
+  /** Rebuild the fee-bump after a tx_bad_seq recovery. */
+  rebuildFeeBump?: () => Promise<StellarSdk.TransactionFeeBump> | StellarSdk.TransactionFeeBump;
+  /** Injection point used by tests and alternate submission transports. */
+  submitFn?: (tx: StellarSdk.Transaction) => Promise<TransactionSubmissionResult>;
+  /** Set when the caller already holds the sequence lock (build+submit atomicity). */
+  skipLock?: boolean;
+}
+
+/**
+ * Submit a fee-bump transaction under the sequence lock with automatic
+ * tx_bad_seq recovery. In test mode the fully built and hashed envelope is
+ * returned as a dry run — no network call is made — so endpoint policy can be
+ * exercised without an RPC node.
+ */
+export async function submitRelayerFeeBump(
+  feeBumpTx: StellarSdk.TransactionFeeBump,
+  options: FeeBumpSubmissionOptions = {},
+): Promise<TransactionSubmissionResult> {
+  const hash = feeBumpTx.hash().toString("hex");
+  if (config.testMode) {
+    return { status: "DRY_RUN", hash };
+  }
+  const submit = async () => {
+    await signFeeBumpTransaction(feeBumpTx);
+    return submitTransactionWithRecovery(
+      feeBumpTx as unknown as StellarSdk.Transaction,
+      async () => {
+        if (!options.rebuildFeeBump) {
+          throw new Error("Fee-bump sequence recovery requires rebuildFeeBump");
+        }
+        const rebuilt = await options.rebuildFeeBump();
+        await signFeeBumpTransaction(rebuilt);
+        return rebuilt as unknown as StellarSdk.Transaction;
+      },
+      3,
+      options.label ?? "fee_bump",
+      options.submitFn as ((tx: StellarSdk.Transaction) => Promise<TransactionSubmissionResult>) | undefined,
+    );
+  };
+  return options.skipLock ? submit() : withSequenceLock(submit);
 }

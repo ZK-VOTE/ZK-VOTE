@@ -11,11 +11,15 @@ import {
   type Response,
   type NextFunction,
 } from "express";
-import { randomUUID } from "node:crypto";
+import crypto, { randomUUID } from "node:crypto";
 import * as StellarSdk from "@stellar/stellar-sdk";
 
 import { config } from "../config.js";
 import { log } from "../services/logger.js";
+import { getAllTierStatus } from "../services/haltStatus.js";
+import { createHaltControl } from "../services/haltControl.js";
+import { recordAuditLog } from "../services/audit.js";
+import { createHaltRouter } from "./halt.js";
 import {
   server,
   rpcPoolManager,
@@ -23,7 +27,7 @@ import {
   callWithTimeout,
   simulateWithBackoff,
   waitForTransaction,
-  withSequenceLock,
+  withVoteSequenceLock,
   acquireSequenceLockForSubmit,
   releaseLockForConfirmation,
   sequenceManager,
@@ -38,6 +42,7 @@ import {
   validateSponsoredFeeRequest,
   canonicalizeProof,
 } from "../services/stellar.js";
+
 import {
   EndpointDisagreementError,
   StaleReadError,
@@ -66,6 +71,7 @@ import {
   updateTransactionLogStatus,
   recordProofCommitment,
   getProofCommitment,
+  getProofCommitmentByCanonicalHash,
   updateProofCommitmentStatus,
   getVoteSubmission,
   insertVoteSubmission,
@@ -77,6 +83,7 @@ import {
   getVoteJobById,
   updateVoteJobStatus,
   getVoteQueueDepth,
+  listPendingVoteJobs,
 } from "../services/db.js";
 import {
   calculateProofHash,
@@ -103,6 +110,14 @@ import voteSessionRoutes from "./voteSession.js";
 import type { Groth16Proof } from "../types/index.js";
 
 const router = Router();
+
+/** Privacy-preserving rejection — never disclose which check failed. */
+function voteRejected(res: Response, status = 400) {
+  return res.status(status).json({
+    error: "VOTE_REJECTED",
+    code: "VOTE_REJECTED",
+  });
+}
 
 // Wallet-session binding for /vote (#750)
 router.use(voteSessionRoutes);
@@ -581,6 +596,43 @@ router.get("/relayer/pubkey", (_req: Request, res: Response) => {
 });
 
 /**
+ * GET /voting/halt/status - tiered emergency halt status (ZV-114 / #954):
+ * vote submission, tally finalization, treasury execution. Public and
+ * unauthenticated, like the circuit-compatibility matrix - whether voting
+ * is halted is exactly the kind of thing voters/UI need to know, not
+ * privileged operator data, so this intentionally does not live under
+ * /admin (which requires the relayer auth token browser clients must not
+ * hold, #647). Activating/ratifying/resuming is in ./halt.ts (#1100).
+ */
+router.get("/voting/halt/status", queryLimiter, (async (
+  _req: Request,
+  res: Response,
+) => {
+  try {
+    const tiers = await getAllTierStatus();
+    res.json({ tiers });
+  } catch (err) {
+    log("error", "halt_status_failed", { error: (err as Error).message });
+    res.status(500).json({ error: "Failed to fetch halt status" });
+  }
+}) as AsyncHandler);
+
+// Guardian halt control plane (#1100). Signing happens in the guardian's wallet.
+router.use(
+  createHaltRouter({
+    control: createHaltControl({
+      server,
+      votingContractId: config.votingContractId,
+      networkPassphrase: config.networkPassphrase,
+      callWithTimeout,
+    }),
+    waitForTransaction,
+    audit: recordAuditLog,
+    guards: [bodyLimit("20kb"), queryLimiter],
+  }),
+);
+
+/**
  * POST /vote/commit - Commit to a proof hash before revealing
  */
 router.post(
@@ -626,6 +678,25 @@ router.post(
         .json({ error: "Proof commitment already revealed" });
     }
 
+    // Compute canonical proof hash for anti-malleability dedup (#1080).
+    // A negated-but-equivalent Groth16 proof (A,B,C) -> (-A,-B,C) must map to
+    // the same commitment key so it cannot bypass replay detection.
+    let canonicalProofHash: string | null = null;
+    if (proof) {
+      try {
+        canonicalProofHash = crypto
+          .createHash("sha256")
+          .update(canonicalProofFingerprint(proof as Groth16Proof))
+          .digest("hex");
+      } catch {
+        return voteRejected(res);
+      }
+      const existingCanonical = getProofCommitmentByCanonicalHash(canonicalProofHash, { daoId, proposalId });
+      if (existingCanonical && existingCanonical.status === "REVEALED") {
+        return voteRejected(res);
+      }
+    }
+
     // Do not store client-supplied wallet addresses or plaintext nullifiers (#644)
     recordProofCommitment(
       commitmentHash,
@@ -633,6 +704,8 @@ router.post(
       daoId,
       proposalId,
       timestamp,
+      null,
+      canonicalProofHash,
     );
 
     log("info", "proof_committed", {
@@ -751,6 +824,27 @@ router.post(
         }
       }
 
+      // Canonical proof hash (anti-malleability / replay defense, #1080).
+      // Groth16 proofs are malleable: (A,B,C) and (-A,-B,C) both verify. We
+      // fingerprint the canonical (lower-half-y A, negated B when needed) form
+      // so the negated variant cannot bypass dedup or commitment checks.
+      let canonicalProofHash: string | undefined;
+      try {
+        canonicalProofHash = crypto
+          .createHash("sha256")
+          .update(canonicalProofFingerprint(proof as Groth16Proof))
+          .digest("hex");
+      } catch {
+        return voteRejected(res);
+      }
+
+      // Reject a proof whose canonical hash was already used (cross-replay of a
+      // negated-but-equivalent proof for the same DAO/proposal/nullifier).
+      const existingCanonical = getProofCommitmentByCanonicalHash(canonicalProofHash, { daoId, proposalId });
+      if (existingCanonical && existingCanonical.status === "REVEALED") {
+        return voteRejected(res);
+      }
+
       // Proof commitment validation
       let commitmentHash: string | undefined;
       if (proof && nullifier && timestamp) {
@@ -761,6 +855,26 @@ router.post(
             return res
               .status(400)
               .json({ error: "Proof commitment already revealed" });
+          }
+          // Bind commitment to the canonical proof hash on reveal.
+          // A reveal carrying a different (malleated) proof than committed is rejected.
+          if (
+            commitmentRecord.canonicalProofHash &&
+            commitmentRecord.canonicalProofHash !== canonicalProofHash
+          ) {
+            return voteRejected(res);
+          }
+          if (!commitmentRecord.canonicalProofHash) {
+            // Backfill legacy commitment rows that predate canonical hash storage.
+            recordProofCommitment(
+              commitmentHash,
+              nullifier,
+              daoId,
+              proposalId,
+              timestamp,
+              null,
+              canonicalProofHash,
+            );
           }
           updateProofCommitmentStatus(commitmentHash, "REVEALED");
         }
@@ -883,7 +997,7 @@ router.post(
 
       // Serialize account fetch + build + simulate + sign + submit under sequence lock
       // to prevent nonce race conditions between concurrent requests
-      const { sendResult, result } = await withSequenceLock(async () => {
+      const { sendResult, result } = await withVoteSequenceLock(async () => {
         // Get relayer account
         const account = await (server as StellarSdk.rpc.Server).getAccount(
           relayerKeypair.publicKey(),
@@ -1102,7 +1216,7 @@ router.post(
         scVotes,
       );
 
-      const { sendResult, result } = await withSequenceLock(async () => {
+      const { sendResult, result } = await withVoteSequenceLock(async () => {
         const account = await (server as StellarSdk.rpc.Server).getAccount(
           relayerKeypair.publicKey(),
         );
@@ -1802,5 +1916,189 @@ router.get("/receipt/:nullifier", queryLimiter, (async (
     );
   }
 }) as AsyncHandler);
+
+/**
+ * POST /vote-encrypted — submit an encrypted ballot (vote-choice privacy).
+ *
+ * Body: { daoId, proposalId, nullifier, root, epoch, c1, cYes, cNo, proof }
+ * The plaintext `choice` is never accepted or logged. The contract stores only
+ * the ciphertext; totals appear after the 2-of-3 ceremony finalizes.
+ */
+router.post(
+  "/vote-encrypted",
+  bodyLimit("8kb"),
+  voteLimiter,
+  (async (req: Request, res: Response, next: NextFunction) => {
+    const {
+      daoId,
+      proposalId,
+      nullifier,
+      root,
+      epoch,
+      c1,
+      cYes,
+      cNo,
+      proof,
+    } = req.body ?? {};
+
+    try {
+      if (
+        !Number.isInteger(daoId) ||
+        !Number.isInteger(proposalId) ||
+        typeof nullifier !== "string" ||
+        typeof root !== "string" ||
+        !Number.isInteger(epoch) ||
+        typeof c1 !== "string" ||
+        typeof cYes !== "string" ||
+        typeof cNo !== "string" ||
+        !proof
+      ) {
+        return res.status(400).json({ error: "Invalid encrypted vote payload" });
+      }
+
+      const pointToScVal = (hex: string) => {
+        const clean = hex.replace(/^0x/, "");
+        if (!/^[0-9a-fA-F]{128}$/.test(clean)) {
+          throw new Error("ciphertext points must be 64 bytes of hex");
+        }
+        return StellarSdk.xdr.ScVal.scvBytes(Buffer.from(clean, "hex"));
+      };
+
+      let scNullifier: StellarSdk.xdr.ScVal;
+      let scRoot: StellarSdk.xdr.ScVal;
+      let scProof: StellarSdk.xdr.ScVal;
+      let scC1: StellarSdk.xdr.ScVal;
+      let scCYes: StellarSdk.xdr.ScVal;
+      let scCNo: StellarSdk.xdr.ScVal;
+      try {
+        scNullifier = u256ToScVal(nullifier);
+        scRoot = u256ToScVal(root);
+        scProof = proofToScVal(proof);
+        scC1 = pointToScVal(c1);
+        scCYes = pointToScVal(cYes);
+        scCNo = pointToScVal(cNo);
+      } catch (err) {
+        return res.status(400).json({ error: (err as Error).message });
+      }
+
+      if (config.testMode) {
+        return res.status(503).json({
+          error: "Encrypted vote submission unavailable in test mode",
+        });
+      }
+      if (!config.votingContractId) {
+        return res.status(503).json({ error: "Voting contract not configured" });
+      }
+
+      const contract = new StellarSdk.Contract(config.votingContractId);
+      const operation = contract.call(
+        "vote_encrypted",
+        StellarSdk.nativeToScVal(daoId, { type: "u64" }),
+        StellarSdk.nativeToScVal(proposalId, { type: "u64" }),
+        scNullifier,
+        scRoot,
+        StellarSdk.nativeToScVal(epoch, { type: "u32" }),
+        scC1,
+        scCYes,
+        scCNo,
+        scProof,
+      );
+
+      const { sendResult } = await withSequenceLock(async () => {
+        const account = await (server as StellarSdk.rpc.Server).getAccount(
+          relayerKeypair.publicKey(),
+        );
+        const tx = new StellarSdk.TransactionBuilder(account, {
+          fee: "100000",
+          networkPassphrase: config.networkPassphrase,
+        })
+          .addOperation(operation)
+          .setTimeout(30)
+          .build();
+
+        const simResult = await callWithTimeout(
+          () =>
+            simulateWithBackoff(() =>
+              (server as StellarSdk.rpc.Server).simulateTransaction(tx),
+            ),
+          "simulate_encrypted_vote",
+        );
+        if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
+          throw new Error("SIMULATION_FAILED:VOTE_REJECTED");
+        }
+        const preparedTx = StellarSdk.rpc
+          .assembleTransaction(tx, simResult)
+          .build();
+        preparedTx.sign(relayerKeypair as StellarSdk.Keypair);
+        const sr = await callWithTimeout(
+          () => (server as StellarSdk.rpc.Server).sendTransaction(preparedTx),
+          "send_encrypted_vote",
+        );
+        if (sr.status === "ERROR") {
+          throw new Error("SUBMIT_FAILED");
+        }
+        return { sendResult: sr };
+      });
+
+      const result = await callWithTimeout(
+        () => waitForTransaction(sendResult.hash),
+        "wait_for_encrypted_vote",
+      );
+
+      log("info", "encrypted_vote_submitted", {
+        daoId,
+        proposalId,
+        epoch,
+        txHash: sendResult.hash,
+        status: result.status,
+      });
+
+      return res.status(result.status === "SUCCESS" ? 200 : 502).json({
+        success: result.status === "SUCCESS",
+        txHash: sendResult.hash,
+        status: result.status,
+        // Ciphertext is public; the plaintext choice is not.
+        ciphertext: { c1, cYes, cNo },
+      });
+    } catch (err) {
+      log("warn", "encrypted_vote_failed", {
+        daoId,
+        proposalId,
+        error: (err as Error).message,
+      });
+      return next(
+        new ApiError(
+          502,
+          ErrorCode.INTERNAL_ERROR,
+          "Encrypted vote submission failed",
+          (err as Error).message,
+        ),
+      );
+    }
+  }) as AsyncHandler,
+);
+
+
+export function recoverQueuedVoteJobs(): number {
+  const pending = listPendingVoteJobs(500);
+  let recovered = 0;
+  for (const row of pending) {
+    if (voteQueue.some((j) => j.id === row.id)) continue;
+    try {
+      const payload = JSON.parse(row.payload) as VoteQueuedPayload;
+      voteQueue.push({ id: row.id, payload, attempts: row.attempts || 0 });
+      recovered++;
+    } catch {
+      updateVoteJobStatus(row.id, "FAILED", { errorMessage: "Invalid queued payload on recovery" });
+    }
+  }
+  if (recovered > 0 && !voteQueueWorkerRunning) {
+    voteQueueWorkerRunning = true;
+    void processVoteQueue();
+  }
+  recordAsyncQueueDepth(voteQueue.length);
+  voteQueueDepthGauge.set(voteQueue.length);
+  return recovered;
+}
 
 export default router;

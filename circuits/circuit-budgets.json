@@ -1,0 +1,439 @@
+{
+  "schemaVersion": 1,
+  "description": "Per-circuit constraint/artifact size budgets (issue #1088). CI fails on absolute-budget or growth-threshold breaches. Baseline values are recorded when artifacts are built.",
+  "defaultMaxGrowthPct": 15,
+  "circuits": {
+    "vote": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "comment": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "comment_v2": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "tally": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "claim": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "bridge": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "weighted_vote": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "delegation": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "delegation_register": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "delegation_revoke": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "delegation_vote": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "did_attribute_binding": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "elgamal": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "exclusion_proof": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "merkle_tree": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "pedersen_commitment": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "quadratic_vote": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "range_proof": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "reputation_attestation": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "shielded_transfer": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "sybil_weight": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "sybil_weighted_vote": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "tally_universal": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "vdf_commit_reveal": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "vote_commit": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "vote_encrypted": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    },
+    "vote_v2": {
+      "constraints": {
+        "max": 500000,
+        "maxGrowthPct": 15
+      },
+      "wasmBytes": {
+        "max": 50000000,
+        "maxGrowthPct": 15
+      },
+      "zkeyBytes": {
+        "max": 500000000,
+        "maxGrowthPct": 15
+      },
+      "baseline": null,
+      "notes": "Baseline measurement to be recorded by `scripts/ci/check-circuit-budgets.mjs --record` in a circuits-capable environment."
+    }
+  }
+}

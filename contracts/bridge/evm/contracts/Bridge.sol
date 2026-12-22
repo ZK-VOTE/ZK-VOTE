@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import "./IGroth16Verifier.sol";
+
 /**
  * @title ZKVote Bridge Contract
  * @notice Verifies Groth16 proofs for cross-chain voting from Ethereum
@@ -63,8 +65,9 @@ contract Bridge {
     /// @notice SBT state roots per DAO (posted by rootUpdater)
     mapping(uint256 => uint256) public sbtRoots; // daoId => sbtRoot
 
-    /// @notice Authoritative voting Merkle roots per DAO+proposal (#649)
-    mapping(uint256 => mapping(uint256 => uint256)) public voteRoots; // daoId => proposalId => voteRoot
+    /// @notice Block number when the SBT root was last posted for a DAO.
+    /// @dev Used to enforce finality before the root can be used to prove votes.
+    mapping(uint256 => uint256) public sbtRootBlock; // daoId => blockNumber
 
     /// @notice Nullifiers used per DAO+proposal (prevents double-voting)
     mapping(uint256 => mapping(uint256 => mapping(uint256 => bool)))
@@ -73,13 +76,19 @@ contract Bridge {
     /// @notice Admin who can propose verifier changes and transfer admin
     address public admin;
 
-    /// @notice Two-step admin transfer pending acceptor (#650)
+    /// @notice Address pending acceptance of the admin role (#650 two-step transfer)
     address public pendingAdmin;
 
-    /// @notice Narrow role that may publish SBT / voting roots (#650)
+    /// @notice Address authorized to post SBT/vote roots (in addition to admin)
     address public rootUpdater;
 
-    /// @notice Chain ID for domain separation — bound into publicSignals (#649)
+    /// @notice Vote tally roots per DAO+proposal (posted by rootUpdater)
+    mapping(uint256 => mapping(uint256 => uint256)) public voteRoots; // daoId => proposalId => voteRoot
+
+    /// @notice Minimum confirmation depth before a posted SBT root is accepted.
+    uint256 public finalityDepth;
+
+    /// @notice Chain ID for domain separation in EVMVerifier circuit
     uint256 public chainId;
 
     /// @notice Timelock delay for verifier rotation (#650)
@@ -100,14 +109,15 @@ contract Bridge {
     error InvalidVoteChoice();
     error ZeroNullifier();
     error SbtRootNotSet();
-    error VoteRootNotSet();
-    error VoteRootMismatch();
+    error SbtRootNotFinalized();
     error InvalidVerifier();
     error InvalidAddress();
     error ZeroMemberAddr();
     error TimelockNotElapsed();
     error NoPendingVerifier();
     error ChainIdMismatch();
+    error VoteRootNotSet();
+    error VoteRootMismatch();
 
     // ============================================
     // CONSTRUCTOR
@@ -123,6 +133,7 @@ contract Bridge {
         sbtContractAddr = _sbtContractAddr;
         admin = msg.sender;
         rootUpdater = msg.sender;
+        finalityDepth = 0;
         chainId = block.chainid;
     }
 
@@ -170,11 +181,22 @@ contract Bridge {
         if (msg.sender != rootUpdater && msg.sender != admin) revert OnlyRootUpdater();
         if (sbtRoot == 0) revert SbtRootNotSet();
         sbtRoots[daoId] = sbtRoot;
+        sbtRootBlock[daoId] = block.number;
         emit SbtRootUpdated(daoId, sbtRoot, block.number);
     }
 
     /**
-     * @notice Anchor the eligible-voter Merkle root for a DAO+proposal (#649)
+     * @notice Set the confirmation depth required before a posted SBT root can
+     * be used to validate bridge proofs.
+     * @param _finalityDepth Minimum number of blocks that must confirm the root.
+     */
+    function setFinalityDepth(uint256 _finalityDepth) external {
+        if (msg.sender != admin) revert OnlyAdmin();
+        finalityDepth = _finalityDepth;
+    }
+
+    /**
+     * @notice Post a new vote tally root for a DAO proposal
      */
     function updateVoteRoot(
         uint256 daoId,
@@ -187,6 +209,9 @@ contract Bridge {
         emit VoteRootUpdated(daoId, proposalId, voteRoot, block.number);
     }
 
+    /**
+     * @notice Set the address authorized to post SBT/vote roots
+     */
     function setRootUpdater(address newRootUpdater) external {
         if (msg.sender != admin) revert OnlyAdmin();
         if (newRootUpdater == address(0)) revert InvalidAddress();
@@ -196,6 +221,7 @@ contract Bridge {
 
     /**
      * @notice Start two-step admin transfer (#650)
+     * @param newAdmin Address of the new admin
      */
     function transferAdmin(address newAdmin) external {
         if (msg.sender != admin) revert OnlyAdmin();
@@ -247,10 +273,19 @@ contract Bridge {
         if (sbtRoots[daoId] == 0) revert SbtRootNotSet();
         if (sbtRoot != sbtRoots[daoId]) revert SbtRootNotSet();
 
-        // Vote root must be anchored on-chain — reject prover-chosen trees (#649)
+        // Vote root must be anchored to a value previously posted by the root
+        // updater; otherwise an attacker could submit a proof against an
+        // arbitrary, unanchored vote tree.
         uint256 anchoredVoteRoot = voteRoots[daoId][proposalId];
         if (anchoredVoteRoot == 0) revert VoteRootNotSet();
         if (voteRoot != anchoredVoteRoot) revert VoteRootMismatch();
+
+        // Enforce confirmation depth to prevent replaying against unfinalized roots.
+        if (block.number < sbtRootBlock[daoId] + finalityDepth) {
+            revert SbtRootNotFinalized();
+        }
+
+        // === Proof Verification ===
 
         // Public signals must match bridge.circom order including chainId (#649)
         uint256[9] memory publicSignals;
@@ -316,14 +351,13 @@ contract Bridge {
         uint256[2] memory c,
         uint256[9] memory publicSignals
     ) internal view returns (bool) {
+        // abi.encodeCall type-checks this call against IGroth16Verifier at
+        // compile time, so the verifier interface (and its 9 public signals,
+        // matching bridge.circom) cannot drift from what Bridge sends (#887).
+        // A low-level staticcall keeps the check fail-closed: a reverting or
+        // malformed verifier yields "invalid", never a revert path.
         (bool success, bytes memory result) = verifier.staticcall(
-            abi.encodeWithSignature(
-                "verifyProof(uint256[2],uint256[2][2],uint256[2],uint256[9])",
-                a,
-                b,
-                c,
-                publicSignals
-            )
+            abi.encodeCall(IGroth16Verifier.verifyProof, (a, b, c, publicSignals))
         );
 
         if (!success || result.length < 32) return false;

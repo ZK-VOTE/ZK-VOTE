@@ -72,12 +72,13 @@ function merkleForLeafZero(leaf, levels) {
 function buildCommentV2Input(overrides = {}) {
   const secret = 111n;
   const salt = 222n;
+  const blindingFactor = 333n;
   const daoId = 1n;
   const proposalId = 7n;
   const commentNonce = 0n;
   const parentCommentId = 0n;
 
-  const commitment = hash([secret, salt]);
+  const commitment = hash([DOMAIN_TAG, secret, salt, blindingFactor]);
   const { root, pathElements, pathIndices } = merkleForLeafZero(
     commitment,
     LEVELS,
@@ -94,6 +95,7 @@ function buildCommentV2Input(overrides = {}) {
     parentCommentId,
     secret,
     salt,
+    blindingFactor,
     pathElements,
     pathIndices,
     ...overrides,
@@ -119,7 +121,12 @@ beforeAll(async () => {
 describe("comment_v2.circom signal parity", () => {
   test("DOMAIN_TAG is the exact same constant across v1 vote/comment circuits", () => {
     // See vote_v2.test.js: the tag lives in vote_template.circom since #93.
-    const files = ["vote_template.circom", "comment.circom"];
+    const files = [
+      "vote_template.circom",
+      "comment.circom",
+      "vote_v2.circom",
+      "comment_v2.circom",
+    ];
     for (const file of files) {
       const src = fs.readFileSync(path.join(__dirname, file), "utf8");
       const match = src.match(/var DOMAIN_TAG = (\d+);/);
@@ -172,10 +179,11 @@ describe("comment_v2.circom (real circom toolchain)", () => {
   test("accepts a non-zero commentNonce for a second comment by the same commenter", async () => {
     const secret = 111n,
       salt = 222n,
+      blindingFactor = 333n,
       daoId = 1n,
       proposalId = 7n,
       commentNonce = 1n;
-    const commitment = hash([secret, salt]);
+    const commitment = hash([DOMAIN_TAG, secret, salt, blindingFactor]);
     const { root, pathElements, pathIndices } = merkleForLeafZero(
       commitment,
       LEVELS,
@@ -193,6 +201,7 @@ describe("comment_v2.circom (real circom toolchain)", () => {
         parentCommentId: 0n,
         secret,
         salt,
+        blindingFactor,
         pathElements,
         pathIndices,
       },
@@ -201,7 +210,7 @@ describe("comment_v2.circom (real circom toolchain)", () => {
     await circuit.checkConstraints(witness);
   });
 
-  test("rejects a commitment that doesn't match Poseidon(secret, salt)", async () => {
+  test("rejects a commitment that doesn't match Poseidon(DOMAIN_TAG, secret, salt, blindingFactor)", async () => {
     const input = buildCommentV2Input({ commitment: 999999n });
     await expectInvalid(circuit, input);
   });

@@ -8,7 +8,7 @@ import request from "supertest";
 
 let tempDir, dbPath;
 
-process.env.RELAPER_TEST_MODE = "true";
+process.env.RELAYER_TEST_MODE = "true";
 process.env.RELAYER_SECRET_KEY =
   "SCVZXEUXJLRZKPCUXGXN53BJTDRAZPRSSXHXDGSZQH5EODGEUTWINUXF";
 process.env.RELAYUR_AUTH_TOKEN = "vote-integration-token";

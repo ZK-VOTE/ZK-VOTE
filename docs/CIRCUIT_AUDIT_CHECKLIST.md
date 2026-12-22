@@ -27,11 +27,11 @@ Every circuit in `circuits/` must pass the following 6-step soundness checklist 
 ### 2.3 Conditional Control Flow & Branching Soundness
 - [ ] Circom `if (...)` statements only execute during witness generation; they DO NOT produce R1CS constraints!
 - [ ] Any runtime branching logic (e.g. path selection in Merkle trees, proof branch selection) MUST use arithmetic multiplexers (`Mux1`, `Switch2`, or linear interpolation $y = c \cdot a + (1 - c) \cdot b$).
-- [ ] Audit finding: In `exclusion_proof.circom`, branch selection using `if (pathIndices[i] == 0)` must be replaced with `Mux1` to prevent path confusion attacks.
+- [ ] Audit finding: In `exclusion_proof.circom`, branch selection using `if (pathIndices[i] == 0)` must be replaced with `Mux1` to prevent path confusion attacks. Resolved in #1102.
 
 ### 2.4 Cryptographic Hashes & Placeholder Audits
 - [ ] All hash invocations (Poseidon, SHA-256) must connect output signals with `<==` (constrained assignment).
-- [ ] No testing or placeholder components (e.g., `merkle_tree.circom:143` `Sha3Hasher` linear sum) may exist in production circuits.
+- [x] No testing or placeholder components (e.g., `merkle_tree.circom:143` `Sha3Hasher` linear sum) may exist in production circuits. **Resolved in #864**: real Keccak-f[1600] gadget wired into `circuits/sha3_256.circom`.
 - [ ] Domain separation tags (`daoId`, `proposalId`, `scopeTag`) must be directly fed into the nullifier hash inputs.
 
 ### 2.5 Witness Binding & Free Variable Audit
@@ -85,7 +85,7 @@ describe('Soundness & Forgery Harness: vote_template', () => {
 Audits and remediation must be executed in descending order of financial and governance impact:
 
 1. **`bridge.circom`**: Cross-chain asset & vote bridging. Blast radius: unlimited synthetic minting.
-2. **`tally.circom`**: Batch vote aggregation. Blast radius: arbitrary election outcome manipulation.
+2. **`tally.circom`** and **`tally_universal.circom`** (ZV-112 / #952): Batch vote aggregation, including the versioned per-semantics (yes/no, QV, weighted) tally templates. Blast radius: arbitrary election outcome manipulation, or a tally proven under one proof family being accepted as another's result if the on-chain semantics-tuple/VK pinning in `contracts/voting/src/lib.rs` (`set_proposal_semantics`, `set_semantics_vk`) is ever bypassed. Not yet compiled against the pinned circom toolchain or witness-tested - see `docs/recursive-proof-architecture.md` §8.
 3. **`vote_template.circom` & depth variants**: Individual ballot cast. Blast radius: single ballot forgery.
 4. **`quadratic_vote.circom`**: Quadratic credit spending. Blast radius: credit inflation.
 5. **`exclusion_proof.circom`**: Non-membership proofs. Blast radius: unauthorized proposal execution.

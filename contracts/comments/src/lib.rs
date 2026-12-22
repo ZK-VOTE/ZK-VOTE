@@ -31,6 +31,9 @@ pub use zkvote_groth16::{
 
 const TREE_CONTRACT: Symbol = symbol_short!("tree");
 const REGISTRY: Symbol = symbol_short!("registry");
+const STORAGE_CATEGORY_AUXILIARY: u32 = 3;
+const COMMENT_BYTES: u64 = 256;
+const REVISION_CID_BYTES: u64 = 64;
 const VERSION: u32 = 2;
 const VERSION_KEY: Symbol = symbol_short!("ver");
 
@@ -223,6 +226,14 @@ pub struct CommentDeletedEvent {
     pub proposal_id: u64,
     pub comment_id: u64,
     pub deleted_by: u32,
+    /// SHA-256 hash of the deletion reason string (admin deletions only).
+    ///
+    /// For user self-deletions this is all-zeros.  For admin deletions the
+    /// admin must supply a reason; the hash is committed on-chain so the
+    /// reason can be verified later without leaking it at deletion time.
+    /// Off-chain tooling should publish the pre-image to a transparency log
+    /// once moderation review is complete (see `docs/moderation-policy.md`).
+    pub reason_hash: soroban_sdk::BytesN<32>,
 }
 
 #[soroban_sdk::contractevent]
@@ -745,6 +756,7 @@ impl Comments {
         }
 
         if comment.revision_cids.len() < MAX_REVISIONS {
+            Self::record_storage(&env, dao_id, 0, REVISION_CID_BYTES);
             comment.revision_cids.push_back(comment.content_cid.clone());
         }
 
@@ -844,6 +856,7 @@ impl Comments {
         }
 
         if comment.revision_cids.len() < MAX_REVISIONS {
+            Self::record_storage(&env, dao_id, 0, REVISION_CID_BYTES);
             comment.revision_cids.push_back(comment.content_cid.clone());
         }
 
@@ -933,6 +946,7 @@ impl Comments {
         }
 
         if comment.revision_cids.len() < MAX_REVISIONS {
+            Self::record_storage(&env, dao_id, 0, REVISION_CID_BYTES);
             comment.revision_cids.push_back(comment.content_cid.clone());
         }
 
@@ -989,6 +1003,7 @@ impl Comments {
             proposal_id,
             comment_id,
             deleted_by: DELETED_BY_USER,
+            reason_hash: soroban_sdk::BytesN::from_array(&env, &[0u8; 32]),
         }
         .publish(&env);
     }
@@ -1072,21 +1087,37 @@ impl Comments {
             proposal_id,
             comment_id,
             deleted_by: DELETED_BY_USER,
+            reason_hash: soroban_sdk::BytesN::from_array(&env, &[0u8; 32]),
         }
         .publish(&env);
     }
 
-    /// Admin delete any comment
+    /// Admin delete any comment.
+    ///
+    /// `reason_hash` must be the SHA-256 hash of the human-readable deletion
+    /// reason.  The hash is committed on-chain in the `CommentDeletedEvent` so
+    /// that moderator actions are auditable without revealing the reason at the
+    /// time of deletion (the pre-image is published to the transparency log
+    /// after the moderation window closes — see `docs/moderation-policy.md`).
+    /// Passing an all-zeros hash is rejected to enforce that admins always
+    /// supply a reason.
     pub fn admin_delete_comment(
         env: Env,
         dao_id: u64,
         proposal_id: u64,
         comment_id: u64,
         admin: Address,
+        reason_hash: soroban_sdk::BytesN<32>,
     ) {
         Self::bump_instance(&env);
         admin.require_auth();
         Self::assert_admin(&env, dao_id, &admin);
+
+        // Reject an all-zeros reason hash: admins must supply a real reason.
+        let zero_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+        if reason_hash == zero_hash {
+            panic_with_error!(&env, CommentsError::InvalidInput);
+        }
 
         let key = DataKey::Comment(dao_id, proposal_id, comment_id);
         let mut comment: CommentInfo = env
@@ -1111,6 +1142,7 @@ impl Comments {
             proposal_id,
             comment_id,
             deleted_by: DELETED_BY_ADMIN,
+            reason_hash,
         }
         .publish(&env);
     }
@@ -1207,7 +1239,27 @@ impl Comments {
 
     // Internal helpers
 
+    /// Charge new persistent state to the DAO's quota in the registry (#1103).
+    /// One cross-contract call; reverts the transaction if the quota is full.
+    fn record_storage(env: &Env, dao_id: u64, entries: u32, bytes: u64) {
+        let registry: Address = env.storage().instance().get(&REGISTRY).unwrap();
+        env.invoke_contract::<()>(
+            &registry,
+            &Symbol::new(env, "record_storage_footprint"),
+            soroban_sdk::vec![
+                env,
+                dao_id.into_val(env),
+                STORAGE_CATEGORY_AUXILIARY.into_val(env),
+                entries.into_val(env),
+                bytes.into_val(env),
+                env.current_contract_address().into_val(env),
+            ],
+        );
+    }
+
+    /// Allocate the id of a new comment, charging its storage.
     fn next_comment_id(env: &Env, dao_id: u64, proposal_id: u64) -> u64 {
+        Self::record_storage(env, dao_id, 1, COMMENT_BYTES);
         let count_key = DataKey::CommentCount(dao_id, proposal_id);
         let count: u64 = env.storage().instance().get(&count_key).unwrap_or(0);
         let new_id = count + 1;
@@ -1471,6 +1523,16 @@ mod test {
 
         #[contractimpl]
         impl MockRegistry {
+            pub fn record_storage_footprint(
+                _env: Env,
+                _dao_id: u64,
+                _category: u32,
+                _entries: u32,
+                _bytes: u64,
+                _writer: Address,
+            ) {
+            }
+
             pub fn set_admin(env: Env, dao_id: u64, admin: Address) {
                 env.storage()
                     .persistent()
@@ -1937,8 +1999,15 @@ mod test {
         let comment_id =
             comments_client.add_comment(&dao_id, &proposal_id, &content_cid, &None, &member);
 
-        // Admin deletes member's comment
-        comments_client.admin_delete_comment(&dao_id, &proposal_id, &comment_id, &admin);
+        // Admin deletes member's comment (supply a non-zero reason hash)
+        let reason_hash = soroban_sdk::BytesN::from_array(&env, &[1u8; 32]);
+        comments_client.admin_delete_comment(
+            &dao_id,
+            &proposal_id,
+            &comment_id,
+            &admin,
+            &reason_hash,
+        );
 
         let comment = comments_client.get_comment(&dao_id, &proposal_id, &comment_id);
         assert!(comment.deleted);
@@ -2108,7 +2177,14 @@ mod test {
             comments_client.add_comment(&dao_id, &proposal_id, &content_cid, &None, &member);
 
         // Non-admin tries to admin-delete
-        comments_client.admin_delete_comment(&dao_id, &proposal_id, &comment_id, &non_admin);
+        let reason_hash = soroban_sdk::BytesN::from_array(&env, &[1u8; 32]);
+        comments_client.admin_delete_comment(
+            &dao_id,
+            &proposal_id,
+            &comment_id,
+            &non_admin,
+            &reason_hash,
+        );
     }
 
     // ========================================================================
@@ -2625,5 +2701,42 @@ mod test {
                 .get_comment(&dao_id, &proposal_id, &1u64)
                 .deleted
         );
+    }
+
+    // ── Quota enforcement against the real registry (#1103) ─────────────────
+
+    #[test]
+    fn test_comments_count_against_dao_quota() {
+        let (env, _, voting_id, tree_id, sbt_id, _, member) = setup_env();
+        let admin = Address::generate(&env);
+        let registry_id = env.register(dao_registry::DaoRegistry, (admin.clone(),));
+        let comments_id = env.register(Comments, (&tree_id, &voting_id, &registry_id));
+        let registry = dao_registry::DaoRegistryClient::new(&env, &registry_id);
+        let comments = CommentsClient::new(&env, &comments_id);
+        registry.set_storage_writer(&3, &comments_id);
+        let dao_id = registry.create_dao(
+            &String::from_str(&env, "Quota"),
+            &admin,
+            &false,
+            &true,
+            &None,
+        );
+        mock_sbt::MockSbtClient::new(&env, &sbt_id).set_member(&dao_id, &member, &true);
+        mock_voting::MockVotingClient::new(&env, &voting_id).set_proposal_count(&dao_id, &1);
+
+        let base = registry.get_storage_footprint(&dao_id);
+        registry.set_dao_quota(
+            &dao_id,
+            &(base.total_entries + 1),
+            &(base.total_bytes + 256),
+            &admin,
+        );
+        let cid = String::from_str(&env, "Qm");
+        comments.add_comment(&dao_id, &1, &cid, &None, &member);
+        assert_eq!(registry.get_storage_footprint(&dao_id).auxiliary_bytes, 256);
+        assert!(comments
+            .try_add_comment(&dao_id, &1, &cid, &None, &member)
+            .is_err());
+        assert_eq!(comments.comment_count(&dao_id, &1), 1);
     }
 }

@@ -3,6 +3,15 @@
  * DAO Routes
  *
  * Handles DAO listing, retrieval, and sync operations.
+ *
+ * Note on tenant scoping (#509): DAO/proposal/vote reads here are
+ * intentionally NOT filtered by tenant_id. DAOs are on-chain, permissionless
+ * entities synced from the Soroban contract (see services/sync.ts) and are
+ * public by design, the same way any blockchain explorer is. tenant_id
+ * scoping in this backend applies to each API client's own private
+ * resources instead (payments, webhooks, abuse-detection records, prover
+ * jobs — see services/abuseDetection.ts, services/webhook.ts), keyed off
+ * req.authClientId, not to the shared public DAO/voting data surfaced here.
  */
 
 import { Router, type Request, type Response } from "express";
@@ -158,6 +167,9 @@ router.get("/daos", queryLimiter, validateQuery(daosQuerySchema), (async (
       cached: true,
       degraded: syncHealth.state !== "healthy",
       syncStatus: syncHealth.state,
+      dataStatus: syncHealth.state === "healthy" ? "fresh" : "stale",
+      // A stale empty response is never evidence that no DAOs exist.
+      sourceAvailable: syncHealth.state === "healthy",
     });
   } catch (err) {
     log("error", "get_daos_failed", { error: (err as Error).message });

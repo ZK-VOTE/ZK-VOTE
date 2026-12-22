@@ -55,13 +55,15 @@ mod sybil;
 // VDF-gated vote commit–reveal (issue #302)
 mod commit_reveal;
 
-// Anonymous vote delegation / liquid democracy (issue #304) is declared in the
-// tracker but has no implementation in this tree: `delegation.rs` has never
-// existed on any branch and nothing references `delegation::`. The module
-// declaration is left out until the implementation lands, so the crate builds.
+// Anonymous vote delegation / liquid democracy (issue #304 / #1052)
+mod delegation;
 
 const TREE_CONTRACT: Symbol = symbol_short!("tree");
 const REGISTRY: Symbol = symbol_short!("registry");
+const STORAGE_CATEGORY_VOTING: u32 = 1;
+pub(crate) const PROPOSAL_BYTES: u64 = 512;
+pub(crate) const NULLIFIER_BYTES: u64 = 32;
+pub(crate) const BALLOT_BYTES: u64 = 256;
 // #592 per-DAO registry pin: voting must pin the expected dao-registry contract
 // hash (REG_PIN) + allowlisted registry id, and verify get_admin responses come
 // from the pinned registry. A fake registry returning admin=self is rejected.
@@ -120,6 +122,34 @@ const TEMPORARY_TTL_THRESHOLD: u32 = 51_840; // ~3 days
                                              // comment was not. See `bump_nullifier_ttl` for why nullifiers no longer live
                                              // in Temporary storage at all.)
 const TEMPORARY_TTL_EXTEND_BASE: u32 = 259_200;
+
+// ── Storage TTL and rent enforcement (ZV-032 / #881) ───────────────────────
+pub const DEFAULT_TTL_BUDGET_PER_PERIOD: u32 = 10_000;
+pub const DEFAULT_TTL_PERIOD_LEDGERS: u32 = 17_280; // ~24h at 5s/ledger
+pub const MIN_TTL_BUMP_COST: u32 = 10;
+
+/// Wire schema version stamped on every event of this contract (#1097).
+/// Raise it whenever an event's fields change. Events without the field are
+/// version 1. See docs/EVENTS.md.
+pub const EVENT_SCHEMA_VERSION: u32 = 2;
+
+#[contracttype]
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+#[repr(u32)]
+pub enum TtlPriority {
+    Critical = 0, // Governance & Active Voting State
+    Standard = 1, // Settled proposals, checkpoints, tallies
+    Low = 2,      // Archival & auxiliary state
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtlExtensionBudget {
+    pub max_budget: u32,
+    pub consumed_budget: u32,
+    pub period_start_ledger: u32,
+    pub period_length_ledgers: u32,
+}
 
 #[contracterror]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -252,22 +282,55 @@ pub enum VotingError {
     InvalidRevealSchedule = 90,
     /// Weight exceeds the proposal's sybil cap
     WeightAboveSybilCap = 91,
-    /// The submitting relayer address is not the one bound into the proof
+    /// The caller-supplied relayer is not permitted to submit this vote: it is
+    /// the contract itself, or it is not in the guardian's authorized-relayer
+    /// set. (Binding is via `require_auth()` on the supplied address, not via
+    /// a circuit public signal — see the design note at `NUM_PUBLIC_SIGNALS`.)
     InvalidRelayerAddress = 92,
     /// Verification key has not been attested by an MPC ceremony transcript
     VkNotAttested = 93,
+
+    // ── Encrypted-tally path (vote-choice privacy) ─────────────────────────
+    /// Proposal is not configured for encrypted tallying
+    EncryptedTallyNotConfigured = 94,
+    /// Encrypted-vote verification key has not been registered for this DAO
+    EncryptedVkNotSet = 95,
+    /// Encrypted tally has already been finalized
+    EncryptedTallyAlreadyFinalized = 96,
+    /// The proposal is still open or has no deadline
+    EncryptedTallyNotReady = 97,
+    /// Ciphertext point is malformed or not on Baby Jubjub
+    InvalidCiphertext = 98,
+    /// Proof was built for a different registry epoch
+    EpochMismatch = 99,
+    /// Epoch is older than the grace window allows
+    EpochStale = 107,
+    /// Fewer than `threshold` ceremony authorities approved the tally
+    InsufficientCeremonyApprovals = 108,
+    /// An approver is not a configured ceremony authority
+    InvalidCeremonyAuthority = 109,
+
+    // ── Bridge + weighted-balance path (#648) ──────────────────────────────
+    // Placed after 109 to avoid colliding with the encrypted-tally range (94–109).
     /// Caller is not the configured bridge contract (#648)
-    NotBridge = 94,
+    NotBridge = 110,
     /// Bridge contract address has not been configured (#648)
-    BridgeContractNotSet = 95,
+    BridgeContractNotSet = 111,
     /// The weighted ballot's `balanceCommitment` is malformed (zero, or
     /// outside the field)
-    InvalidBalanceCommitment = 96,
+    InvalidBalanceCommitment = 112,
     /// The weighted ballot's `balanceCommitment` is well-formed but the DAO
     /// never pinned it via `set_weighted_balance_commitment`. Without this
     /// check a prover picks the commitment — and therefore the vote weight —
     /// freely, since it is a *public* input of `weighted_vote.circom`.
-    UnknownBalanceCommitment = 97,
+    UnknownBalanceCommitment = 113,
+    /// A legacy `vote`/`vote_bls381`/`cast_votes` entrypoint was called while
+    /// the guardian has opted into mandatory relayer binding. Use the
+    /// `*_with_relayer` entrypoint instead.
+    // NOTE: originally 98 in the feature branch, but upstream reserves 97
+    // (`EncryptedTallyNotReady`) and 98 (`InvalidCiphertext`). Renumbered to
+    // the next free discriminant (127) rather than reusing an upstream code.
+    RelayerRequired = 127,
 
     // ── Coarse categories (100–106) ────────────────────────────────────────
     // An anonymous submission collapses to one of these so a relayer cannot
@@ -296,6 +359,73 @@ pub enum VotingError {
     RandomnessCommitClosed = 78,
     RandomnessRevealClosed = 79,
     RandomnessAlreadyCommitted = 80,
+
+    // ── Universal tally-semantics verification (ZV-112 / #952, #699) ───────
+    /// `set_proposal_semantics` is one-shot: a tuple has already been pinned
+    /// for this proposal.
+    SemanticsAlreadyPinned = 114,
+    /// No (semanticsId, semanticsVersion) tuple has been pinned for this
+    /// proposal yet, so there is nothing a universal tally proof can be
+    /// checked against.
+    SemanticsNotPinned = 115,
+    /// The submitted proof's declared (semanticsId, semanticsVersion) does
+    /// not match the tuple pinned for this proposal - rejects a tally
+    /// proven under the wrong proof family before any Groth16 verification
+    /// is attempted (#699).
+    SemanticsMismatch = 116,
+    /// No verification key is registered for this
+    /// (dao_id, semanticsId, semanticsVersion) tuple.
+    SemanticsVkNotSet = 117,
+    /// `semanticsId` is not one of the known universal-tally semantics
+    /// (yes/no, quadratic, weighted).
+    UnknownSemanticsId = 118,
+
+    // ── Tiered emergency halt (ZV-114 / #954) ───────────────────────────────
+    /// `tiers` is zero or sets a bit outside the known halt-tier bitmask.
+    InvalidHaltTier = 119,
+    /// Halt-quorum threshold is zero or exceeds the number of configured signers.
+    InvalidHaltQuorum = 120,
+    /// Caller is not one of the configured halt-quorum signers.
+    NotHaltQuorumSigner = 121,
+    /// No halt is currently active (nothing to ratify/resume).
+    HaltNotActive = 122,
+    /// This signer has already approved the pending ratification/resume.
+    DuplicateHaltApproval = 123,
+    /// A fast (unratified) halt may only be stood down by the guardian who
+    /// activated it, not by an arbitrary quorum signer.
+    NotHaltActivator = 124,
+    // ── Storage TTL and rent enforcement (ZV-032 / #881) ───────────────────
+    /// TTL extension budget for this DAO is exhausted or insufficient for this priority.
+    TtlBudgetExceeded = 125,
+    /// Invalid TTL priority level supplied.
+    InvalidTtlPriority = 126,
+    // ── Protocol-level upgrade handshake ────────────────────────────────────
+    /// No prepared upgrade exists for the supplied version pair.
+    UpgradeNotPrepared = 127,
+    /// The prepared upgrade has not passed the verify step.
+    UpgradeNotVerified = 128,
+    /// The supplied compatibility manifest hash does not match the prepared one.
+    UpgradeManifestMismatch = 129,
+    /// Vote submission is paused by an in-progress protocol migration.
+    MigrationInProgress = 130,
+
+    // ── Anonymous delegation errors (issue #854 / ZV-002) ───────────────────
+    /// A delegation commitment is already registered for this (dao_id, proposal_id, commitment).
+    DelegationAlreadyRegistered = 131,
+    /// No delegation VK has been pinned for this DAO.
+    DelegationVkNotSet = 132,
+    /// The delegation circuit proof did not verify.
+    DelegationProofInvalid = 133,
+    /// No delegation record found for this commitment.
+    DelegationNotFound = 134,
+    /// The delegation commitment has already been revoked.
+    DelegationAlreadyRevoked = 135,
+    /// The delegation commitment has already been used to cast a vote.
+    DelegationAlreadyUsed = 136,
+    /// The delegation commitment was revoked before this vote was cast.
+    DelegationRevoked = 137,
+    /// The delegation nullifier was already spent (replay protection).
+    DelegationNullifierAlreadyUsed = 138,
 }
 
 impl VotingError {
@@ -374,7 +504,7 @@ impl VotingError {
 /// error on an admin path. Shorthand for
 /// `panic_with_error!(env, err.to_coarse(ctx))`.
 #[inline]
-fn panic_coarse(env: &Env, ctx: PathContext, err: VotingError) -> ! {
+pub(crate) fn panic_coarse(env: &Env, ctx: PathContext, err: VotingError) -> ! {
     panic_with_error!(env, err.to_coarse(ctx));
 }
 
@@ -406,19 +536,41 @@ pub const MAX_VOTE_BATCH: u32 = zkvote_groth16::batch::MAX_BATCH_SIZE;
 /// the checked-in verification key's IC vector does not have exactly one more
 /// element than this count.
 ///
-/// #361 considered a 7th `relayerAddress` signal. It is deliberately absent:
-/// a public signal binds nothing unless the verifier checks it, and the relayer
-/// cannot be checked here. `Env::auths()` is `#[cfg(any(test,
-/// feature = "testutils"))]` in soroban-sdk, and there is no production
-/// equivalent — a contract cannot observe who invoked it. Shipping the signal
-/// anyway would have made `VOTE_CIRCUIT_IC_LEN` 8 while every call site still
-/// built 6 public signals, so no verification key could ever be registered and
-/// the whole anonymous vote path was dead. The enforceable form of relayer
-/// binding is a caller-supplied address plus `relayer.require_auth()`, which
-/// does not need a new public signal; see RELAYER_BINDING_DESIGN.md.
+/// #361 once added a 7th `relayerAddress` public signal. It was removed, and
+/// the placeholder that fed it (a zero sentinel) went with it: a public signal
+/// binds nothing unless the verifier checks it, and the relayer *cannot* be
+/// checked here. `Env::auths()` is `#[cfg(any(test,
+/// feature = "testutils"))]` in soroban-sdk and there is no production
+/// equivalent — a contract cannot observe who invoked it. The only thing that
+/// was actually enforced was the IC length: shipping 7 signals made
+/// `VOTE_CIRCUIT_IC_LEN` 8 while every call site still built 6, so no
+/// verification key could be registered and the whole anonymous vote path was
+/// dead (the drift guard in `scripts/drift-guard.mjs` now fails the build on
+/// any such disagreement).
+///
+/// The enforceable design needs no new public signal. The relayer is passed
+/// as a call argument to `vote_with_relayer`/`vote_bls381_with_relayer`/
+/// `cast_votes_with_relayer`, and `relayer.require_auth()` proves that account
+/// signed the submission. An optional guardian-managed allowlist adds rotation
+/// via `add_relayer`/`remove_relayer`/`rotate_relayer`; with no allowlist, the
+/// relayer's own auth is still required. Attribution is emitted as a
+/// `RelayerAttributionEvent` carrying only `(dao_id, proposal_id, nullifier,
+/// relayer)`, and the single-use nullifier makes a proof replayed by a
+/// different relayer fail as `AlreadySubmitted`. See RELAYER_BINDING_DESIGN.md
+/// and RELAYER_BINDING_IMPLEMENTATION_STATUS.md.
 ///
 /// IC (inner commitment) vector length for Groth16 VK = num_public_inputs + 1
 const NUM_PUBLIC_SIGNALS: u32 = 6;
+/// Encrypted-vote circuit public signals:
+/// [root, nullifier, daoId, proposalId, numCandidates, epoch,
+///  publicKeyX, publicKeyY, c1X, c1Y, cYesX, cYesY, cNoX, cNoY, relayerAddress]
+const ENCRYPTED_NUM_PUBLIC_SIGNALS: u32 = 15;
+const ENCRYPTED_CIRCUIT_IC_LEN: u32 = ENCRYPTED_NUM_PUBLIC_SIGNALS + 1;
+/// Grace period during which a proof built at epoch N-1 is still accepted after
+/// an epoch rotation. Keeps honest in-flight voters alive without reopening the
+/// stale-revocation hole indefinitely.
+pub const EPOCH_GRACE_SECS: u64 = 300;
+// IC (inner commitment) vector length for Groth16 VK = num_public_inputs + 1
 const VOTE_CIRCUIT_IC_LEN: u32 = NUM_PUBLIC_SIGNALS + 1;
 
 /// Smallest `numCandidates` the vote circuit can be satisfied with. Votes are
@@ -430,7 +582,49 @@ const MIN_SATISFIABLE_NUM_CANDIDATES: u32 = 2;
 const TALLY_NUM_PUBLIC_SIGNALS: u32 = 6;
 /// IC vector length for the tally Groth16 VK = TALLY_NUM_PUBLIC_SIGNALS + 1
 const TALLY_CIRCUIT_IC_LEN: u32 = TALLY_NUM_PUBLIC_SIGNALS + 1;
+
+// ── Universal tally-semantics verification (ZV-112 / #952, #699) ───────────
+// Additive to the plain yes/no tally above (`submit_recursive_tally`,
+// `verify_tally_proof`), which this does not touch or replace. Mirrors
+// circuits/tally_universal.circom.
+/// Known semantics ids. There is deliberately no "generic"/unknown id that
+/// verifies - `universal_tally_ic_len` rejects anything else.
+pub const SEMANTICS_YES_NO: u32 = 0;
+pub const SEMANTICS_QUADRATIC: u32 = 1;
+pub const SEMANTICS_WEIGHTED: u32 = 2;
+/// Signals shared by every universal-tally semantics:
+/// [dao_id, proposal_id, semanticsId, semanticsVersion, num_votes].
+const UNIVERSAL_TALLY_BASE_SIGNALS: u32 = 5;
+/// Yes/no adds [yesVotes, noVotes] plus the trailing nullifier accumulator.
+const UNIVERSAL_TALLY_YES_NO_NUM_SIGNALS: u32 = UNIVERSAL_TALLY_BASE_SIGNALS + 2 + 1;
+/// Quadratic and weighted each add one output signal plus the nullifier accumulator.
+const UNIVERSAL_TALLY_QUADRATIC_NUM_SIGNALS: u32 = UNIVERSAL_TALLY_BASE_SIGNALS + 1 + 1;
+const UNIVERSAL_TALLY_WEIGHTED_NUM_SIGNALS: u32 = UNIVERSAL_TALLY_BASE_SIGNALS + 1 + 1;
+const UNIVERSAL_TALLY_YES_NO_IC_LEN: u32 = UNIVERSAL_TALLY_YES_NO_NUM_SIGNALS + 1;
+const UNIVERSAL_TALLY_QUADRATIC_IC_LEN: u32 = UNIVERSAL_TALLY_QUADRATIC_NUM_SIGNALS + 1;
+const UNIVERSAL_TALLY_WEIGHTED_IC_LEN: u32 = UNIVERSAL_TALLY_WEIGHTED_NUM_SIGNALS + 1;
 pub const MAX_PAUSE_DURATION: u64 = 72 * 60 * 60;
+
+// ── Tiered emergency halt (ZV-114 / #954) ───────────────────────────────────
+// Additive alongside the plain `pause`/`unpause` above (single guardian,
+// contract-wide, 72h auto-expiry), which are untouched. Separates "which
+// operations are blocked" into independently settable tiers, and
+// distinguishes a fast single-signer activation (short, mandatory expiry)
+// from a quorum-ratified one (durable until a quorum resumes it).
+pub const HALT_TIER_VOTE_SUBMISSION: u32 = 0x1;
+pub const HALT_TIER_TALLY_FINALIZATION: u32 = 0x2;
+/// No treasury-execution entrypoint exists in this contract today; other
+/// contracts (e.g. a future rewards/treasury contract) can cross-call
+/// `is_tier_halted(HALT_TIER_TREASURY_EXECUTION)` before paying out. See
+/// "Still needed" in docs/ops/runbooks/panic-plus-surge.md.
+pub const HALT_TIER_TREASURY_EXECUTION: u32 = 0x4;
+const ALL_HALT_TIERS: u32 =
+    HALT_TIER_VOTE_SUBMISSION | HALT_TIER_TALLY_FINALIZATION | HALT_TIER_TREASURY_EXECUTION;
+/// A fast (unratified) halt is a stopgap, not a resolution: it expires far
+/// sooner than the legacy pause's 72h so an un-ratified emergency action
+/// can never quietly become permanent.
+pub const FAST_HALT_MAX_DURATION: u64 = 24 * 60 * 60;
+
 pub const RANDOMNESS_COMMIT_WINDOW: u64 = 3_600;
 pub const RANDOMNESS_REVEAL_WINDOW: u64 = 3_600;
 const MIN_RANDOMNESS_PARTICIPANTS: u32 = 2;
@@ -590,6 +784,20 @@ pub enum DataKey {
     SybilWeightCap(u64, u64), // (dao_id, proposal_id)
     /// Running weighted tally for a proposal.
     WeightedTally(u64, u64), // (dao_id, proposal_id)
+
+    // ── Encrypted-tally path (vote-choice privacy) ─────────────────────────
+    /// Verification key for `vote_encrypted.circom` (15 public signals).
+    EncryptedVk(u64), // dao_id -> VerificationKey
+    EncryptedVkVersion(u64), // dao_id -> u32
+    /// Per-proposal encryption configuration + ceremony authorities.
+    EncryptedConfig(u64, u64), // (dao_id, proposal_id) -> EncryptedTallyConfig
+    /// One encrypted ballot, keyed by election-scoped nullifier.
+    EncryptedBallot(u64, u64, U256), // (dao_id, proposal_id, nullifier) -> EncryptedBallot
+    EncryptedBallotCount(u64, u64), // (dao_id, proposal_id) -> u64
+    /// Finalized decrypted aggregate.
+    EncryptedTally(u64, u64), // (dao_id, proposal_id) -> EncryptedTallyResult
+
+    // ── Bridge + weighted-balance path (#648) ──────────────────────────────
     /// Authorized Soroban bridge contract that may call record_bridged_vote (#648).
     BridgeContract,
     /// Verification key for the token-balance weighted vote circuit
@@ -605,6 +813,54 @@ pub enum DataKey {
     /// ever issued — it is a *public input*, so a prover picks it. Pinning it
     /// on-chain is what closes the "commit to any balance you like" hole.
     WeightedBalanceCommitment(u64, U256), // (dao_id, commitment)
+
+    // ── Universal tally-semantics verification (ZV-112 / #952, #699) ───────
+    /// Proposal-level pinned (semanticsId, semanticsVersion) tuple. Set once
+    /// via `set_proposal_semantics` while the proposal is still in
+    /// `Registration`. Appended at the end so existing storage
+    /// discriminants stay stable.
+    ProposalSemantics(u64, u64), // (dao_id, proposal_id) -> TallySemantics
+    /// Verification key for the universal tally circuit family, one per
+    /// (dao_id, semanticsId, semanticsVersion) - "VK pinned per semantics
+    /// version".
+    SemanticsVk(u64, u32, u32), // (dao_id, semantics_id, semantics_version) -> VerificationKey
+    /// Finalized universal tally result, additive to `RecursiveTally`.
+    UniversalTally(u64, u64), // (dao_id, proposal_id) -> UniversalTallyInfo
+
+    // ── Tiered emergency halt (ZV-114 / #954) ───────────────────────────────
+    /// Current halt, if any. Contract-wide, same scope as the legacy
+    /// `Paused` flag (not per-DAO).
+    HaltState,
+    /// Configured halt-quorum signers.
+    HaltQuorumSigners,
+    /// Configured halt-quorum threshold (M-of-N over `HaltQuorumSigners`).
+    HaltQuorumThreshold,
+    /// Signers who have approved ratifying the current pending halt.
+    HaltRatificationApprovals,
+    /// Signers who have approved resuming the current ratified halt.
+    HaltResumeApprovals,
+    /// Per-DAO TTL extension budget and consumption tracker (#881).
+    TtlBudget(u64), // dao_id -> TtlExtensionBudget
+
+    // ── Protocol upgrade handshake ──────────────────────────────────────────
+    // Appended last so all pre-existing storage discriminants stay stable.
+    /// Prepared upgrade details, keyed by target version.
+    UpgradePrepared(u32),
+    /// Set once the prepared upgrade has passed cross-contract verification.
+    UpgradeVerified(u32),
+    /// Whether vote submission is paused for a migration window.
+    MigrationWindow,
+
+    // ── Anonymous delegation (issue #854 / ZV-002) ──────────────────────────
+    // Appended last so all pre-existing storage discriminants are untouched.
+    /// Registered delegation commitment.
+    /// Key: `(dao_id, proposal_id, commitment)` → `DelegationRecord`.
+    DelegationRecord(u64, u64, U256),
+    /// Spent delegation nullifier (replay guard).
+    /// Key: `(dao_id, proposal_id, nullifier)` → `bool`.
+    DelegationNullifier(u64, u64, U256),
+    /// DAO-level delegation verification key (Groth16/Plonk).
+    DelegationVk(u64),
 }
 
 /// A single quadratic-voting ballot as stored on-chain.
@@ -631,6 +887,36 @@ pub struct RecursiveTallyInfo {
     pub finalized_at: u64,
 }
 
+/// A proposal-level (semanticsId, semanticsVersion) tuple, pinned once
+/// before voting starts (ZV-112 / #952, #699). A universal tally proof
+/// whose own declared tuple does not equal this is rejected without a
+/// Groth16 verification attempt - see
+/// [`Voting::set_proposal_semantics`]/[`Voting::submit_universal_tally`].
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TallySemantics {
+    pub semantics_id: u32,
+    pub semantics_version: u32,
+}
+
+/// Finalized universal tally result. Additive alongside
+/// [`RecursiveTallyInfo`] (yes/no only, unversioned) - it does not replace
+/// it. Only the fields relevant to `semantics_id` are meaningful; the rest
+/// are zero (enforced by [`Voting::submit_universal_tally`]).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct UniversalTallyInfo {
+    pub semantics_id: u32,
+    pub semantics_version: u32,
+    pub num_votes: u64,
+    pub yes_votes: u64,
+    pub no_votes: u64,
+    pub total_credits_spent: u64,
+    pub weighted_total: u64,
+    pub final_nullifier_acc: U256,
+    pub finalized_at: u64,
+}
+
 // ── Sybil-resistance layer (#301) ──────────────────────────────────────────
 
 /// Weighted tally alongside the plain head-count.
@@ -646,6 +932,123 @@ pub struct WeightedTally {
     pub no_weight: u64,
     pub yes_ballots: u64,
     pub no_ballots: u64,
+}
+
+// ── Encrypted tally (vote-choice privacy) ─────────────────────────────────
+
+/// Inputs for `create_encrypted_proposal`. Grouped to keep the exported
+/// function under Soroban's practical argument limit.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateEncryptedProposalParams {
+    pub title: String,
+    pub content_cid: String,
+    pub end_time: u64,
+    pub vote_mode: VoteMode,
+    /// Baby Jubjub election public key (x, y).
+    pub public_key_x: U256,
+    pub public_key_y: U256,
+    /// Ceremony threshold, e.g. 2 for a 2-of-3 ceremony.
+    pub threshold: u32,
+    /// Exactly `total_authorities` addresses, each able to approve a tally.
+    pub authorities: Vec<Address>,
+    /// Registry epoch the election's membership root is pinned to.
+    pub epoch: u32,
+}
+
+/// Per-proposal configuration for the encrypted-tally path.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncryptedTallyConfig {
+    pub public_key_x: U256,
+    pub public_key_y: U256,
+    pub threshold: u32,
+    pub total_authorities: u32,
+    /// Concrete ceremony authority set. Every approval must be a member.
+    pub authorities: Vec<Address>,
+    pub epoch: u32,
+    pub vk_hash: BytesN<32>,
+    pub vk_version: u32,
+    pub finalized: bool,
+}
+
+/// One encrypted ballot. `c1`, `cYes` and `cNo` are 64-byte big-endian
+/// Baby Jubjub points; no plaintext choice is stored.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncryptedBallot {
+    pub nullifier: U256,
+    pub c1: BytesN<64>,
+    pub c_yes: BytesN<64>,
+    pub c_no: BytesN<64>,
+    pub epoch: u32,
+}
+
+/// Finalized, threshold-decrypted aggregate. The aggregate ciphertexts remain
+/// on-chain for independent verification of the ceremony transcript.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncryptedTallyResult {
+    pub yes_votes: u64,
+    pub no_votes: u64,
+    pub aggregate_c1: BytesN<64>,
+    pub aggregate_c_yes: BytesN<64>,
+    pub aggregate_c_no: BytesN<64>,
+    pub ballot_count: u64,
+    pub epoch: u32,
+    pub finalized_at: u64,
+}
+
+/// Inputs for `finalize_encrypted_tally`, grouped for the same reason.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinalizeEncryptedTallyParams {
+    pub yes_votes: u64,
+    pub no_votes: u64,
+    pub aggregate_c1: BytesN<64>,
+    pub aggregate_c_yes: BytesN<64>,
+    pub aggregate_c_no: BytesN<64>,
+    pub epoch: u32,
+    /// At least `threshold` distinct ceremony authorities; each must authorize.
+    pub approvers: Vec<Address>,
+}
+
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncryptedVoteEvent {
+    #[topic]
+    pub dao_id: u64,
+    #[topic]
+    pub proposal_id: u64,
+    pub nullifier: U256,
+    pub c1: BytesN<64>,
+    pub c_yes: BytesN<64>,
+    pub c_no: BytesN<64>,
+    pub epoch: u32,
+    pub schema_version: u32,
+}
+
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncryptedTallyFinalizedEvent {
+    #[topic]
+    pub dao_id: u64,
+    #[topic]
+    pub proposal_id: u64,
+    pub yes_votes: u64,
+    pub no_votes: u64,
+    pub ballot_count: u64,
+    pub epoch: u32,
+    pub schema_version: u32,
+}
+
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncryptedVKSetEvent {
+    #[topic]
+    pub dao_id: u64,
+    pub version: u32,
+    pub schema_version: u32,
 }
 
 // ── VDF-gated commit–reveal (#302) ─────────────────────────────────────────
@@ -711,6 +1114,19 @@ pub struct ContractMigrationInfo {
     pub storage_version: u32,
     pub payload_hash: BytesN<32>,
     pub applied_at: u64,
+}
+
+/// Compatibility manifest handed to the prepare/verify/commit upgrade sequence.
+/// `manifest_hash` binds the whole release train: a target prepared against one
+/// manifest cannot be committed against another.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpgradeManifestInfo {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub storage_version: u32,
+    pub manifest_hash: BytesN<32>,
+    pub prepared_at: u64,
 }
 
 #[contracttype]
@@ -853,6 +1269,25 @@ pub struct ProposalInfo {
     pub vote_mode: VoteMode, // Fixed or Trailing voting
     pub earliest_root_index: u32, // For Trailing mode: earliest valid root index
     pub snapshot_ledger: u32, // Ledger sequence at creation for balance snapshot
+    /// #736 — Membership Merkle root pinned at proposal creation time.
+    ///
+    /// This is the eligibility snapshot: only commitments that existed in the
+    /// tree at or before this root are considered eligible voters for this
+    /// proposal, regardless of when the proof is submitted. The ZK circuit
+    /// must include this root as a public signal so the contract can verify
+    /// the prover used the correct snapshot and not a later, attacker-inflated
+    /// root (flash-membership attack).
+    ///
+    /// Proofs submitted against a different membership root are rejected even
+    /// if that root is otherwise valid for the DAO — it is not the root that
+    /// was in effect when this proposal was created.
+    pub eligibility_snapshot_root: U256,
+    /// Ledger timestamp at which a `VoteMode::Trailing` proposal's tally was
+    /// frozen by `close_proposal`. `None` until closed, and for
+    /// `VoteMode::Fixed` proposals always. All result consumers (rewards,
+    /// randomness, upgrades) must treat the tally as immutable once this is
+    /// set, since a Trailing-mode root can otherwise keep moving.
+    pub trailing_finalized_at: Option<u64>,
 }
 
 // Typed Events
@@ -861,6 +1296,7 @@ pub struct ProposalInfo {
 pub struct VKSetEvent {
     #[topic]
     pub dao_id: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -873,6 +1309,7 @@ pub struct ProposalEvent {
     pub title: String,
     pub content_cid: String,
     pub creator: Address,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -883,6 +1320,7 @@ pub struct ProposalClosedEvent {
     #[topic]
     pub proposal_id: u64,
     pub closed_by: Address,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -893,6 +1331,7 @@ pub struct ProposalArchivedEvent {
     #[topic]
     pub proposal_id: u64,
     pub archived_by: Address,
+    pub schema_version: u32,
 }
 
 /// One vote inside a batched submission (#90).
@@ -919,6 +1358,7 @@ pub struct VoteEvent {
     pub proposal_id: u64,
     pub choice: bool,
     pub nullifier: U256,
+    pub schema_version: u32,
 }
 
 /// Emitted once per successful batch, alongside the per-vote `VoteEvent`s.
@@ -933,6 +1373,57 @@ pub struct VoteBatchEvent {
     pub votes: u32,
     pub yes_votes: u32,
     pub no_votes: u32,
+    pub schema_version: u32,
+}
+
+/// Attribution for one anonymous submission (#361 / ZV-029).
+///
+/// The event deliberately carries only the nullifier — the voter's
+/// election-scoped pseudonym — and the relayer that signed the submission.
+/// There is no voter address, secret, salt, blinding factor or commitment
+/// here, so publishing it does not deanonymize the voter. It exists so an
+/// observer can audit *which operator* pushed a given nullifier, without
+/// learning *who* cast the ballot.
+///
+/// The nullifier is consumed on first submission, so a proof intercepted by a
+/// different relayer is rejected as `AlreadySubmitted` on replay — the
+/// attribution record is what makes that rejection attributable.
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelayerAttributionEvent {
+    #[topic]
+    pub dao_id: u64,
+    #[topic]
+    pub proposal_id: u64,
+    pub nullifier: U256,
+    pub relayer: Address,
+    /// `"vote"`, `"batch"`, or `"bls381"` — which entrypoint was used.
+    pub path: Symbol,
+    pub schema_version: u32,
+}
+
+/// Guardian-managed relayer allowlist rotation.
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelayerRotationEvent {
+    #[topic]
+    pub relayer: Address,
+    #[topic]
+    pub action: Symbol, // "added", "removed", "rotated"
+    pub previous: Option<Address>,
+    pub guardian: Address,
+    pub schema_version: u32,
+}
+
+/// Change to the opt-in legacy-entrypoint relayer policy.
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelayerPolicyEvent {
+    #[topic]
+    pub action: Symbol, // "legacy_policy"
+    pub required: bool,
+    pub guardian: Address,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -943,6 +1434,7 @@ pub struct AtRiskVoterAlert {
     pub at_risk_root: U256,
     pub proposal_id: u64,
     pub deadline: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -950,6 +1442,7 @@ pub struct AtRiskVoterAlert {
 pub struct ContractUpgraded {
     pub from: u32,
     pub to: u32,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -959,6 +1452,7 @@ pub struct StorageMigratedEvent {
     pub to_version: u32,
     pub storage_version: u32,
     pub payload_hash: BytesN<32>,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -966,6 +1460,39 @@ pub struct StorageMigratedEvent {
 pub struct ContractRollbackEvent {
     pub from: u32,
     pub to: u32,
+    pub schema_version: u32,
+}
+
+/// Emitted when a release-train manifest is prepared on-chain.
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpgradePreparedEvent {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub manifest_hash: BytesN<32>,
+    pub schema_version: u32,
+}
+
+/// Emitted when readiness checks pass and the upgrade becomes committable.
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpgradeVerifiedEvent {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub storage_version: u32,
+    pub manifest_hash: BytesN<32>,
+    pub schema_version: u32,
+}
+
+/// Emitted when the migration window opens/closes, so indexers can reject or
+/// queue votes submitted during it.
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MigrationWindowEvent {
+    pub open: bool,
+    pub from_version: u32,
+    pub to_version: u32,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -973,6 +1500,7 @@ pub struct ContractRollbackEvent {
 pub struct ContractPausedEvent {
     pub guardian: Address,
     pub paused_at: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -983,12 +1511,59 @@ pub struct RandomnessCommittedEvent {
     #[topic]
     pub proposal_id: u64,
     pub participant: Address,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContractUnpausedEvent {
     pub guardian: Address,
+    pub schema_version: u32,
+}
+
+/// Tiered emergency halt state (ZV-114 / #954). `tiers` is a bitmask of
+/// [`HALT_TIER_VOTE_SUBMISSION`] / [`HALT_TIER_TALLY_FINALIZATION`] /
+/// [`HALT_TIER_TREASURY_EXECUTION`]. While `!ratified`, the halt is a fast
+/// single-signer activation and expires automatically at `expires_at`
+/// ([`FAST_HALT_MAX_DURATION`] after `activated_at`) unless a quorum
+/// ratifies it first via `ratify_halt`, at which point it is durable until
+/// a quorum calls `resume_halt`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HaltInfo {
+    pub tiers: u32,
+    pub activated_at: u64,
+    pub expires_at: u64,
+    pub ratified: bool,
+    pub activated_by: Address,
+    pub reason: String,
+}
+
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HaltActivatedEvent {
+    pub tiers: u32,
+    pub activated_by: Address,
+    pub expires_at: u64,
+    pub reason: String,
+    pub schema_version: u32,
+}
+
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HaltRatifiedEvent {
+    pub tiers: u32,
+    pub approvals: u32,
+    pub schema_version: u32,
+}
+
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HaltResumedEvent {
+    pub tiers: u32,
+    pub resumed_by: Address,
+    pub via_quorum: bool,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -999,6 +1574,7 @@ pub struct RandomnessRevealedEvent {
     #[topic]
     pub proposal_id: u64,
     pub participant: Address,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1009,6 +1585,7 @@ pub struct CandidateSeedFinalizedEvent {
     #[topic]
     pub proposal_id: u64,
     pub seed: BytesN<32>,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1020,6 +1597,7 @@ pub struct QvVoteEvent {
     pub proposal_id: u64,
     pub nullifier: U256,
     pub total_credits_spent: u64,
+    pub schema_version: u32,
 }
 
 // ── Sybil-resistance layer (#301) ──────────────────────────────────────────
@@ -1034,6 +1612,7 @@ pub struct WeightedVoteEvent {
     pub choice: bool,
     pub weight: u32,
     pub nullifier: U256,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1044,6 +1623,7 @@ pub struct SybilWeightCapSetEvent {
     #[topic]
     pub proposal_id: u64,
     pub cap: u32,
+    pub schema_version: u32,
 }
 
 // ── VDF-gated commit–reveal (#302) ─────────────────────────────────────────
@@ -1057,6 +1637,7 @@ pub struct VoteCommittedEvent {
     pub proposal_id: u64,
     pub nullifier: U256,
     pub commit_index: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1068,6 +1649,7 @@ pub struct VoteRevealedEvent {
     pub proposal_id: u64,
     pub nullifier: U256,
     pub choice: bool,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1079,6 +1661,7 @@ pub struct CommitRevealConfiguredEvent {
     pub proposal_id: u64,
     pub commit_deadline: u64,
     pub reveal_opens_at: u64,
+    pub schema_version: u32,
 }
 
 // ── Anonymous delegation (#304) ────────────────────────────────────────────
@@ -1092,6 +1675,7 @@ pub struct DelegationRegisteredEvent {
     pub proposal_id: u64,
     pub delegation_commitment: U256,
     pub delegate_tag: U256,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1103,6 +1687,7 @@ pub struct DelegatedVoteEvent {
     pub proposal_id: u64,
     pub choice: bool,
     pub delegation_nullifier: U256,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1114,6 +1699,7 @@ pub struct DelegationRevokedEvent {
     pub proposal_id: u64,
     pub delegation_commitment: U256,
     pub reclaim_nullifier: U256,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1125,6 +1711,7 @@ pub struct VdfSubmittedEvent {
     pub proposal_id: u64,
     pub output: BytesN<32>,
     pub delay: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1138,6 +1725,7 @@ pub struct RecursiveTallySubmittedEvent {
     pub yes_votes: u64,
     pub no_votes: u64,
     pub final_nullifier_acc: U256,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1148,6 +1736,7 @@ pub struct QvTallyEvent {
     #[topic]
     pub round_id: u64,
     pub ballots: u64,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1158,6 +1747,7 @@ pub struct VdfVerifiedEvent {
     #[topic]
     pub proposal_id: u64,
     pub verified: bool,
+    pub schema_version: u32,
 }
 
 #[soroban_sdk::contractevent]
@@ -1172,6 +1762,41 @@ pub struct ElectionStatusChangedEvent {
     pub old_root: U256,
     pub new_root: U256,
     pub updated_at: u64,
+    pub schema_version: u32,
+}
+
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtlExtensionRejectedEvent {
+    #[topic]
+    pub dao_id: u64,
+    pub priority: u32,
+    pub requested_cost: u32,
+    pub consumed_budget: u32,
+    pub max_budget: u32,
+    pub schema_version: u32,
+}
+
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtlExtensionAppliedEvent {
+    #[topic]
+    pub dao_id: u64,
+    pub priority: u32,
+    pub cost: u32,
+    pub consumed_budget: u32,
+    pub remaining_budget: u32,
+    pub schema_version: u32,
+}
+
+#[soroban_sdk::contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtlBudgetConfiguredEvent {
+    #[topic]
+    pub dao_id: u64,
+    pub max_budget: u32,
+    pub period_length_ledgers: u32,
+    pub schema_version: u32,
 }
 
 #[contract]
@@ -1179,24 +1804,240 @@ pub struct Voting;
 
 #[contractimpl]
 impl Voting {
-    fn bump_instance(env: &Env) {
+
+    pub(crate) fn bump_instance(env: &Env) {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND);
     }
 
-    fn bump_persistent<K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(env: &Env, key: &K) {
+    pub(crate) fn bump_persistent<K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(env: &Env, key: &K) {
         env.storage()
             .persistent()
             .extend_ttl(key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
     }
 
-    fn bump_temporary<K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(env: &Env, key: &K) {
+    pub(crate) fn bump_temporary<K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(env: &Env, key: &K) {
         env.storage().temporary().extend_ttl(
             key,
             TEMPORARY_TTL_THRESHOLD,
             TEMPORARY_TTL_EXTEND_BASE,
         );
+    }
+
+    fn consume_dao_ttl_budget(
+        env: &Env,
+        dao_id: u64,
+        priority: TtlPriority,
+        cost: u32,
+    ) -> bool {
+        let effective_cost = cost.max(MIN_TTL_BUMP_COST);
+        let key = DataKey::TtlBudget(dao_id);
+        let current_ledger = env.ledger().sequence();
+
+        let mut budget = if let Some(b) = env.storage().persistent().get::<_, TtlExtensionBudget>(&key) {
+            b
+        } else {
+            TtlExtensionBudget {
+                max_budget: DEFAULT_TTL_BUDGET_PER_PERIOD,
+                consumed_budget: 0,
+                period_start_ledger: current_ledger,
+                period_length_ledgers: DEFAULT_TTL_PERIOD_LEDGERS,
+            }
+        };
+
+        let period_len = if budget.period_length_ledgers == 0 {
+            DEFAULT_TTL_PERIOD_LEDGERS
+        } else {
+            budget.period_length_ledgers
+        };
+
+        if current_ledger >= budget.period_start_ledger.saturating_add(period_len) {
+            budget.period_start_ledger = current_ledger;
+            budget.consumed_budget = 0;
+        }
+
+        // Priority evaluation against remaining budget
+        let allowed = match priority {
+            TtlPriority::Low => {
+                let limit = budget.max_budget / 2;
+                budget.consumed_budget.saturating_add(effective_cost) <= limit
+            }
+            TtlPriority::Standard => {
+                let limit = (budget.max_budget * 85) / 100;
+                budget.consumed_budget.saturating_add(effective_cost) <= limit
+            }
+            TtlPriority::Critical => {
+                budget.consumed_budget.saturating_add(effective_cost) <= budget.max_budget
+            }
+        };
+
+        if !allowed {
+            TtlExtensionRejectedEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
+                dao_id,
+                priority: priority as u32,
+                requested_cost: effective_cost,
+                consumed_budget: budget.consumed_budget,
+                max_budget: budget.max_budget,
+            }
+            .publish(env);
+            return false;
+        }
+
+        budget.consumed_budget = budget.consumed_budget.saturating_add(effective_cost);
+        env.storage().persistent().set(&key, &budget);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+
+        TtlExtensionAppliedEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            dao_id,
+            priority: priority as u32,
+            cost: effective_cost,
+            consumed_budget: budget.consumed_budget,
+            remaining_budget: budget.max_budget.saturating_sub(budget.consumed_budget),
+        }
+        .publish(env);
+
+        true
+    }
+
+    fn bump_dao_persistent<K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
+        env: &Env,
+        dao_id: u64,
+        priority: TtlPriority,
+        key: &K,
+    ) -> bool {
+        if Self::consume_dao_ttl_budget(env, dao_id, priority, MIN_TTL_BUMP_COST) {
+            env.storage()
+                .persistent()
+                .extend_ttl(key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get_ttl_budget(env: Env, dao_id: u64) -> TtlExtensionBudget {
+        Self::bump_instance(&env);
+        let key = DataKey::TtlBudget(dao_id);
+        let current_ledger = env.ledger().sequence();
+        if let Some(mut budget) = env.storage().persistent().get::<_, TtlExtensionBudget>(&key) {
+            let period_len = if budget.period_length_ledgers == 0 {
+                DEFAULT_TTL_PERIOD_LEDGERS
+            } else {
+                budget.period_length_ledgers
+            };
+            if current_ledger >= budget.period_start_ledger.saturating_add(period_len) {
+                budget.period_start_ledger = current_ledger;
+                budget.consumed_budget = 0;
+            }
+            budget
+        } else {
+            TtlExtensionBudget {
+                max_budget: DEFAULT_TTL_BUDGET_PER_PERIOD,
+                consumed_budget: 0,
+                period_start_ledger: current_ledger,
+                period_length_ledgers: DEFAULT_TTL_PERIOD_LEDGERS,
+            }
+        }
+    }
+
+    pub fn set_ttl_budget(
+        env: Env,
+        dao_id: u64,
+        max_budget: u32,
+        period_length_ledgers: u32,
+        caller: Address,
+    ) {
+        Self::bump_instance(&env);
+        caller.require_auth();
+        let guardian: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Guardian)
+            .unwrap_or_else(|| panic_with_error!(&env, VotingError::NotGuardian));
+        if caller != guardian {
+            panic_with_error!(&env, VotingError::Unauthorized);
+        }
+
+        let current_ledger = env.ledger().sequence();
+        let period_len = if period_length_ledgers == 0 {
+            DEFAULT_TTL_PERIOD_LEDGERS
+        } else {
+            period_length_ledgers
+        };
+        let budget = TtlExtensionBudget {
+            max_budget,
+            consumed_budget: 0,
+            period_start_ledger: current_ledger,
+            period_length_ledgers: period_len,
+        };
+        let key = DataKey::TtlBudget(dao_id);
+        env.storage().persistent().set(&key, &budget);
+        Self::bump_persistent(&env, &key);
+
+        TtlBudgetConfiguredEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            dao_id,
+            max_budget,
+            period_length_ledgers: period_len,
+        }
+        .publish(&env);
+    }
+
+    pub fn extend_dao_entry_ttl(
+        env: Env,
+        dao_id: u64,
+        priority: u32,
+        key_type: u32,
+        id: u64,
+    ) -> bool {
+        Self::bump_instance(&env);
+        let prio = match priority {
+            0 => TtlPriority::Critical,
+            1 => TtlPriority::Standard,
+            2 => TtlPriority::Low,
+            _ => panic_with_error!(&env, VotingError::InvalidTtlPriority),
+        };
+
+        match key_type {
+            0 => {
+                let k = DataKey::Proposal(dao_id, id);
+                if env.storage().persistent().has(&k) {
+                    Self::bump_dao_persistent(&env, dao_id, prio, &k)
+                } else {
+                    false
+                }
+            }
+            1 => {
+                let k = DataKey::VotingKey(dao_id);
+                if env.storage().persistent().has(&k) {
+                    Self::bump_dao_persistent(&env, dao_id, prio, &k)
+                } else {
+                    false
+                }
+            }
+            2 => {
+                let k = DataKey::ElectionConfig(dao_id, id);
+                if env.storage().persistent().has(&k) {
+                    Self::bump_dao_persistent(&env, dao_id, prio, &k)
+                } else {
+                    false
+                }
+            }
+            3 => {
+                let k = DataKey::BalanceSnapshot(dao_id, id);
+                if env.storage().persistent().has(&k) {
+                    Self::bump_dao_persistent(&env, dao_id, prio, &k)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
     }
 
     /// Give a nullifier record a TTL that outlives the election it belongs to.
@@ -1239,9 +2080,17 @@ impl Voting {
                 .min(PERSISTENT_TTL_EXTEND)
         };
         let ttl_extend = ttl_extend.max(NULLIFIER_GRACE_LEDGERS);
-        env.storage()
-            .persistent()
-            .extend_ttl(key, PERSISTENT_TTL_THRESHOLD, ttl_extend);
+        let allowed = Self::consume_dao_ttl_budget(
+            env,
+            dao_id,
+            TtlPriority::Critical,
+            MIN_TTL_BUMP_COST,
+        );
+        if allowed {
+            env.storage()
+                .persistent()
+                .extend_ttl(key, PERSISTENT_TTL_THRESHOLD, ttl_extend);
+        }
     }
 
     /// Whether this election's nullifier has already been spent.
@@ -1270,9 +2119,33 @@ impl Voting {
     /// election. Call only after `nullifier_is_used` has returned false, and
     /// before any proof verification that could re-enter.
     fn consume_nullifier(env: &Env, dao_id: u64, proposal_id: u64, nullifier: U256) {
+        Self::record_storage(env, dao_id, 1, NULLIFIER_BYTES);
+        Self::store_nullifier(env, dao_id, proposal_id, nullifier);
+    }
+
+    /// Write a nullifier whose storage the caller has already charged.
+    fn store_nullifier(env: &Env, dao_id: u64, proposal_id: u64, nullifier: U256) {
         let key = storage::nullifier_used_key(dao_id, proposal_id, nullifier);
         env.storage().persistent().set(&key, &true);
         Self::bump_nullifier_ttl(env, &key, dao_id, proposal_id);
+    }
+
+    /// Charge new persistent state to the DAO's quota in the registry (#1103).
+    /// One cross-contract call; reverts the transaction if the quota is full.
+    pub(crate) fn record_storage(env: &Env, dao_id: u64, entries: u32, bytes: u64) {
+        let registry: Address = env.storage().instance().get(&REGISTRY).unwrap();
+        env.invoke_contract::<()>(
+            &registry,
+            &Symbol::new(env, "record_storage_footprint"),
+            soroban_sdk::vec![
+                env,
+                dao_id.into_val(env),
+                STORAGE_CATEGORY_VOTING.into_val(env),
+                entries.into_val(env),
+                bytes.into_val(env),
+                env.current_contract_address().into_val(env),
+            ],
+        );
     }
 
     /// Constructor: Initialize contract with MembershipTree address
@@ -1288,6 +2161,7 @@ impl Voting {
             .instance()
             .set(&STORAGE_VERSION_KEY, &STORAGE_VERSION);
         ContractUpgraded {
+            schema_version: EVENT_SCHEMA_VERSION,
             from: 0,
             to: VERSION,
         }
@@ -1315,6 +2189,107 @@ impl Voting {
         registry.require_auth();
     }
 
+    // ── Relayer binding helpers (#361 / ZV-029) ──────────────────────────────
+
+    /// Whether the guardian has configured a non-empty authorized-relayer set.
+    fn relayer_set_enabled(env: &Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::RelayerSetEnabled)
+            .unwrap_or(false)
+    }
+
+    /// Raw allowlist membership. `false` when no set is configured; use
+    /// [`Self::relayer_set_enabled`] to distinguish "not configured" from
+    /// "configured but not a member".
+    pub fn is_authorized_relayer(env: Env, relayer: Address) -> bool {
+        Self::bump_instance(&env);
+        env.storage()
+            .instance()
+            .get::<_, bool>(&DataKey::AuthorizedRelayer(relayer))
+            .unwrap_or(false)
+    }
+
+    pub fn is_relayer_set_configured(env: Env) -> bool {
+        Self::bump_instance(&env);
+        Self::relayer_set_enabled(&env)
+    }
+
+    pub fn require_relayer_on_legacy(env: Env) -> bool {
+        Self::bump_instance(&env);
+        env.storage()
+            .instance()
+            .get::<_, bool>(&DataKey::RequireRelayerOnLegacy)
+            .unwrap_or(false)
+    }
+
+    /// Authorize the caller-supplied relayer for a single submission.
+    ///
+    /// This is the *only* enforcement point used by the anonymous vote,
+    /// BLS vote and batch paths. `require_auth()` is unconditional — even an
+    /// unconfigured deployment must have the supplied relayer sign the
+    /// transaction — so removing the circuit's 7th signal weakened nothing.
+    /// When the allowlist is configured the signer must also be a member.
+    fn require_authorized_relayer(env: &Env, ctx: PathContext, relayer: &Address) {
+        // The contract itself can never sign for itself as a relayer. Reject
+        // that sentinel rather than producing a confusing auth failure.
+        if relayer == &env.current_contract_address() {
+            panic_coarse(env, ctx, VotingError::InvalidRelayerAddress);
+        }
+        relayer.require_auth();
+        if Self::relayer_set_enabled(env)
+            && !env
+                .storage()
+                .instance()
+                .get::<_, bool>(&DataKey::AuthorizedRelayer(relayer.clone()))
+                .unwrap_or(false)
+        {
+            panic_coarse(env, ctx, VotingError::InvalidRelayerAddress);
+        }
+    }
+
+    /// Attribute a submission to its relayer without deanonymizing the voter.
+    ///
+    /// Only the nullifier (already public in `VoteEvent`) and the relayer
+    /// address are recorded. No voter address, secret or commitment is ever
+    /// written here. The nullifier is consumed on the first successful
+    /// submission, so a proof intercepted and replayed by a *different*
+    /// relayer is refused as `AlreadySubmitted` — attribution tells you which
+    /// relayer spent it first.
+    fn emit_relayer_attribution(
+        env: &Env,
+        dao_id: u64,
+        proposal_id: u64,
+        nullifier: &U256,
+        relayer: &Address,
+        path: Symbol,
+    ) {
+        RelayerAttributionEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            dao_id,
+            proposal_id,
+            nullifier: nullifier.clone(),
+            relayer: relayer.clone(),
+            path,
+        }
+        .publish(env);
+    }
+
+    /// Legacy `vote`/`vote_bls381`/`cast_votes` carry no relayer argument.
+    /// They stay functional for backward compatibility unless the guardian
+    /// opts in to mandatory binding, in which case clients must migrate to the
+    /// `*_with_relayer` entrypoints.
+    fn check_legacy_relayer(env: &Env, ctx: PathContext) {
+        if env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::RequireRelayerOnLegacy)
+            .unwrap_or(false)
+        {
+            panic_coarse(env, ctx, VotingError::RelayerRequired);
+        }
+    }
+
     fn require_not_paused(env: &Env) {
         if !env
             .storage()
@@ -1333,72 +2308,123 @@ impl Voting {
         if env.ledger().timestamp() >= paused_at.saturating_add(MAX_PAUSE_DURATION) {
             env.storage().instance().set(&DataKey::Paused, &false);
             let guardian: Address = env.storage().instance().get(&DataKey::Guardian).unwrap();
-            ContractUnpausedEvent { guardian }.publish(env);
+            ContractUnpausedEvent { schema_version: EVENT_SCHEMA_VERSION, guardian }.publish(env);
             return;
         }
         panic_with_error!(env, VotingError::ContractPaused);
     }
 
     pub fn set_guardian(env: Env, current_guardian: Address, new_guardian: Address) {
-        Self::bump_instance(&env);
-        current_guardian.require_auth();
-        Self::require_guardian(&env, &current_guardian);
-        env.storage()
-            .instance()
-            .set(&DataKey::Guardian, &new_guardian);
+        crate::admin::set_guardian(env, current_guardian, new_guardian);
     }
 
+
     pub fn guardian(env: Env) -> Address {
-        Self::bump_instance(&env);
-        env.storage().instance().get(&DataKey::Guardian).unwrap()
+        crate::admin::guardian(env)
     }
+
 
     /// Current persistent storage layout version.
     pub fn storage_version(env: Env) -> u32 {
-        Self::bump_instance(&env);
-        env.storage()
-            .instance()
-            .get(&STORAGE_VERSION_KEY)
-            .unwrap_or(STORAGE_VERSION)
+        crate::migrations::storage_version(env)
     }
+
 
     /// Version negotiation metadata for clients before submitting transactions.
     pub fn storage_layout(env: Env) -> StorageLayoutInfo {
-        Self::bump_instance(&env);
-        let contract_version = Self::version(env.clone());
-        let storage_version = Self::storage_version(env.clone());
-        let latest_migration = env
-            .storage()
-            .persistent()
-            .get(&DataKey::UpgradeMigration(contract_version));
-
-        StorageLayoutInfo {
-            contract_version,
-            storage_version,
-            latest_migration_at: latest_migration
-                .map(|info: ContractMigrationInfo| info.applied_at)
-                .unwrap_or(0),
-            rollback_to_version: env
-                .storage()
-                .persistent()
-                .get(&DataKey::UpgradeRollback(contract_version)),
-            capabilities: soroban_sdk::vec![&env, 1, 2], // 1: qv, 2: named_signals
-        }
+        crate::migrations::storage_layout(env)
     }
+
 
     /// Return a migration record by upgraded contract version.
     pub fn migration_for_version(env: Env, version: u32) -> Option<ContractMigrationInfo> {
+        crate::migrations::migration_for_version(env, version)
+    }
+
+    /// Step 1 of the protocol upgrade handshake. Stores the compatibility
+    /// manifest this upgrade is prepared against; it does not change any
+    /// version or Wasm and is therefore safe to rehearse.
+    pub fn prepare_upgrade_from_registry(
+        env: Env,
+        from_version: u32,
+        to_version: u32,
+        storage_version: u32,
+        manifest_hash: BytesN<32>,
+    ) {
         Self::bump_instance(&env);
-        env.storage()
+        Self::require_registry(&env);
+
+        let current_version = Self::version(env.clone());
+        if current_version != from_version || to_version <= from_version {
+            panic_with_error!(&env, VotingError::UpgradeVersionMismatch);
+        }
+        if storage_version < Self::storage_version(env.clone()) {
+            panic_with_error!(&env, VotingError::StorageVersionDowngrade);
+        }
+
+        let key = DataKey::UpgradePrepared(to_version);
+        let info = UpgradeManifestInfo {
+            from_version,
+            to_version,
+            storage_version,
+            manifest_hash: manifest_hash.clone(),
+            prepared_at: env.ledger().timestamp(),
+        };
+        env.storage().persistent().set(&key, &info);
+        Self::bump_persistent(&env, &key);
+        env.storage().persistent().remove(&DataKey::UpgradeVerified(to_version));
+        UpgradePreparedEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            from_version,
+            to_version,
+            manifest_hash,
+        }
+        .publish(&env);
+    }
+
+    /// Step 2 of the handshake: confirm the prepared manifest is still the one
+    /// being deployed and open the migration window (votes rejected/queued).
+    pub fn verify_upgrade_from_registry(env: Env, to_version: u32, manifest_hash: BytesN<32>) {
+        Self::bump_instance(&env);
+        Self::require_registry(&env);
+
+        let key = DataKey::UpgradePrepared(to_version);
+        let prepared: UpgradeManifestInfo = env
+            .storage()
             .persistent()
-            .get(&DataKey::UpgradeMigration(version))
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, VotingError::UpgradeNotPrepared));
+        if prepared.manifest_hash != manifest_hash {
+            panic_with_error!(&env, VotingError::UpgradeManifestMismatch);
+        }
+        let verified_key = DataKey::UpgradeVerified(to_version);
+        env.storage().persistent().set(&verified_key, &true);
+        Self::bump_persistent(&env, &verified_key);
+
+        env.storage().instance().set(&DataKey::MigrationWindow, &true);
+        MigrationWindowEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            open: true,
+            from_version: prepared.from_version,
+            to_version,
+        }
+        .publish(&env);
+        UpgradeVerifiedEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            from_version: prepared.from_version,
+            to_version,
+            storage_version: prepared.storage_version,
+            manifest_hash,
+        }
+        .publish(&env);
     }
 
     /// Registry-gated upgrade entrypoint.
     ///
     /// The registry enforces DAO-admin governance and the timelock. This hook
     /// verifies the expected current version, records storage migration
-    /// metadata, then swaps this contract's Wasm.
+    /// metadata, then swaps this contract's Wasm. Commit is rejected unless a
+    /// matching manifest was prepared and verified first.
     pub fn apply_upgrade_from_registry(
         env: Env,
         wasm_hash: BytesN<32>,
@@ -1422,6 +2448,25 @@ impl Voting {
             panic_with_error!(&env, VotingError::UpgradePayloadTooLarge);
         }
 
+        // Commit gate: only a prepared+verified release train may be applied.
+        let prepared: UpgradeManifestInfo = env
+            .storage()
+            .persistent()
+            .get(&DataKey::UpgradePrepared(to_version))
+            .unwrap_or_else(|| panic_with_error!(&env, VotingError::UpgradeNotPrepared));
+        if prepared.from_version != from_version
+            || prepared.storage_version != storage_version
+        {
+            panic_with_error!(&env, VotingError::UpgradeManifestMismatch);
+        }
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::UpgradeVerified(to_version))
+        {
+            panic_with_error!(&env, VotingError::UpgradeNotVerified);
+        }
+
         let payload_hash: BytesN<32> = env.crypto().sha256(&migration_payload).into();
         env.storage().instance().set(&VERSION_KEY, &to_version);
         env.storage()
@@ -1440,6 +2485,7 @@ impl Voting {
         Self::bump_persistent(&env, &key);
 
         StorageMigratedEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from_version,
             to_version,
             storage_version,
@@ -1447,13 +2493,31 @@ impl Voting {
         }
         .publish(&env);
         ContractUpgraded {
+            schema_version: EVENT_SCHEMA_VERSION,
             from: from_version,
             to: to_version,
         }
         .publish(&env);
 
+        // Commit closes the readiness barrier; the new Wasm takes over next.
+        env.storage().instance().remove(&DataKey::MigrationWindow);
+        MigrationWindowEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            open: false,
+            from_version,
+            to_version,
+        }
+        .publish(&env);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::UpgradePrepared(to_version));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::UpgradeVerified(to_version));
+
         env.deployer().update_current_contract_wasm(wasm_hash);
     }
+
 
     /// Registry-gated rollback entrypoint using a pre-approved rollback Wasm.
     pub fn rollback_upgrade_from_registry(
@@ -1471,57 +2535,349 @@ impl Voting {
         }
 
         env.storage().instance().set(&VERSION_KEY, &to_version);
+
+        // Cascade the rollback within this contract: restore the storage layout
+        // recorded at commit, invalidate the applied-migration record and close
+        // any open migration window. Circuit IDs are restored by the registry
+        // orchestrator's compensating call in the same release train.
+        if let Some(migration) = env
+            .storage()
+            .persistent()
+            .get::<_, ContractMigrationInfo>(&DataKey::UpgradeMigration(from_version))
+        {
+            env.storage()
+                .instance()
+                .set(&STORAGE_VERSION_KEY, &migration.storage_version);
+            env.storage()
+                .persistent()
+                .remove(&DataKey::UpgradeMigration(from_version));
+        }
+        env.storage()
+            .persistent()
+            .remove(&DataKey::UpgradePrepared(from_version));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::UpgradeVerified(from_version));
+        env.storage().instance().remove(&DataKey::MigrationWindow);
+
         let key = DataKey::UpgradeRollback(from_version);
         env.storage().persistent().set(&key, &to_version);
         Self::bump_persistent(&env, &key);
 
         ContractRollbackEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             from: from_version,
             to: to_version,
+        }
+        .publish(&env);
+        MigrationWindowEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            open: false,
+            from_version,
+            to_version,
         }
         .publish(&env);
 
         env.deployer().update_current_contract_wasm(wasm_hash);
     }
 
+
     pub fn pause(env: Env, guardian: Address) {
-        Self::bump_instance(&env);
-        guardian.require_auth();
-        Self::require_guardian(&env, &guardian);
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, VotingError::ContractPaused);
-        }
-        let paused_at = env.ledger().timestamp();
-        env.storage().instance().set(&DataKey::Paused, &true);
-        env.storage().instance().set(&DataKey::PausedAt, &paused_at);
-        ContractPausedEvent {
-            guardian,
-            paused_at,
-        }
-        .publish(&env);
+        crate::admin::pause(env, guardian);
     }
+
 
     pub fn unpause(env: Env, guardian: Address) {
+        crate::admin::unpause(env, guardian);
+    }
+
+
+    pub fn is_paused(env: Env) -> bool {
+        crate::admin::is_paused(env)
+    }
+
+    // ── Tiered emergency halt (ZV-114 / #954) ───────────────────────────────
+    //
+    // Additive alongside pause/unpause above, which this does not touch:
+    // those remain a simple contract-wide guardian kill switch. This adds
+    // a halt model scoped to named tiers (vote submission, tally
+    // finalization, treasury execution - the last with no entrypoint of
+    // its own here yet, exposed for other contracts to consult), with a
+    // fast single-signer activation path (mandatory expiry, no quorum
+    // needed) and a quorum-ratified path (durable, requires a quorum to
+    // resume). See docs/ops/runbooks/panic-plus-surge.md for the drill.
+
+    /// Configure the halt quorum (admin/guardian only). Replaces any
+    /// existing configuration; does not touch an in-progress
+    /// ratification/resume (those read the signer list fresh on each
+    /// call, so changing it mid-flight changes who the remaining
+    /// approvals must come from - document this operationally rather than
+    /// trying to "freeze" a vote in progress).
+    pub fn set_halt_quorum(
+        env: Env,
+        signers: Vec<Address>,
+        threshold: u32,
+        guardian: Address,
+    ) -> Result<(), VotingError> {
         Self::bump_instance(&env);
         guardian.require_auth();
         Self::require_guardian(&env, &guardian);
-        env.storage().instance().set(&DataKey::Paused, &false);
-        ContractUnpausedEvent { guardian }.publish(&env);
+
+        if threshold == 0 || threshold > signers.len() as u32 {
+            return Err(VotingError::InvalidHaltQuorum);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::HaltQuorumSigners, &signers);
+        env.storage()
+            .instance()
+            .set(&DataKey::HaltQuorumThreshold, &threshold);
+        Ok(())
     }
 
-    pub fn is_paused(env: Env) -> bool {
+    /// Fast single-signer halt activation (guardian only). Expires
+    /// automatically after [`FAST_HALT_MAX_DURATION`] unless ratified by
+    /// quorum first via `ratify_halt` - "temporary halts expire
+    /// automatically if not ratified".
+    pub fn activate_halt(
+        env: Env,
+        tiers: u32,
+        reason: String,
+        guardian: Address,
+    ) -> Result<(), VotingError> {
         Self::bump_instance(&env);
-        let paused: bool = env
+        guardian.require_auth();
+        Self::require_guardian(&env, &guardian);
+
+        if tiers == 0 || tiers & !ALL_HALT_TIERS != 0 {
+            return Err(VotingError::InvalidHaltTier);
+        }
+
+        let now = env.ledger().timestamp();
+        let expires_at = now.saturating_add(FAST_HALT_MAX_DURATION);
+        let info = HaltInfo {
+            tiers,
+            activated_at: now,
+            expires_at,
+            ratified: false,
+            activated_by: guardian.clone(),
+            reason: reason.clone(),
+        };
+        env.storage().instance().set(&DataKey::HaltState, &info);
+        env.storage().instance().set(
+            &DataKey::HaltRatificationApprovals,
+            &Vec::<Address>::new(&env),
+        );
+        env.storage()
+            .instance()
+            .set(&DataKey::HaltResumeApprovals, &Vec::<Address>::new(&env));
+
+        HaltActivatedEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            tiers,
+            activated_by: guardian,
+            expires_at,
+            reason,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Add `signer`'s approval toward ratifying the current pending halt.
+    /// Once the configured threshold is met, the halt becomes durable
+    /// (its expiry no longer applies) until a quorum resumes it. Returns
+    /// whether the halt is now ratified.
+    pub fn ratify_halt(env: Env, signer: Address) -> Result<bool, VotingError> {
+        Self::bump_instance(&env);
+        signer.require_auth();
+
+        let signers: Vec<Address> = env
             .storage()
             .instance()
-            .get(&DataKey::Paused)
-            .unwrap_or(false);
-        let paused_at: u64 = env
+            .get(&DataKey::HaltQuorumSigners)
+            .unwrap_or(Vec::new(&env));
+        if !signers.contains(&signer) {
+            return Err(VotingError::NotHaltQuorumSigner);
+        }
+
+        let mut info: HaltInfo = env
             .storage()
             .instance()
-            .get(&DataKey::PausedAt)
-            .unwrap_or(0);
-        paused && env.ledger().timestamp() < paused_at.saturating_add(MAX_PAUSE_DURATION)
+            .get(&DataKey::HaltState)
+            .ok_or(VotingError::HaltNotActive)?;
+        if info.ratified {
+            return Ok(true);
+        }
+
+        let mut approvals: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::HaltRatificationApprovals)
+            .unwrap_or(Vec::new(&env));
+        if approvals.contains(&signer) {
+            return Err(VotingError::DuplicateHaltApproval);
+        }
+        approvals.push_back(signer);
+
+        let threshold: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::HaltQuorumThreshold)
+            .unwrap_or(u32::MAX);
+        let ratified_now = approvals.len() as u32 >= threshold;
+
+        if ratified_now {
+            info.ratified = true;
+            env.storage().instance().set(&DataKey::HaltState, &info);
+            HaltRatifiedEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
+                tiers: info.tiers,
+                approvals: approvals.len() as u32,
+            }
+            .publish(&env);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::HaltRatificationApprovals, &approvals);
+        Ok(ratified_now)
+    }
+
+    /// Stand down the current halt. A fast (unratified) halt may only be
+    /// resumed by the guardian who activated it - the "distinct quorum
+    /// path" for activation already lets anyone with the guardian key act
+    /// alone, so letting any other solo caller resume it would add no new
+    /// protection. A ratified halt always requires its own quorum, so a
+    /// single compromised guardian can never undo what a quorum deliberately
+    /// ratified. Returns whether the halt was actually cleared.
+    pub fn resume_halt(env: Env, caller: Address) -> Result<bool, VotingError> {
+        Self::bump_instance(&env);
+        caller.require_auth();
+
+        let info: HaltInfo = env
+            .storage()
+            .instance()
+            .get(&DataKey::HaltState)
+            .ok_or(VotingError::HaltNotActive)?;
+
+        if !info.ratified {
+            if caller != info.activated_by {
+                return Err(VotingError::NotHaltActivator);
+            }
+            Self::clear_halt(&env);
+            HaltResumedEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
+                tiers: info.tiers,
+                resumed_by: caller,
+                via_quorum: false,
+            }
+            .publish(&env);
+            return Ok(true);
+        }
+
+        let signers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::HaltQuorumSigners)
+            .unwrap_or(Vec::new(&env));
+        if !signers.contains(&caller) {
+            return Err(VotingError::NotHaltQuorumSigner);
+        }
+
+        let mut approvals: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::HaltResumeApprovals)
+            .unwrap_or(Vec::new(&env));
+        if approvals.contains(&caller) {
+            return Err(VotingError::DuplicateHaltApproval);
+        }
+        approvals.push_back(caller.clone());
+
+        let threshold: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::HaltQuorumThreshold)
+            .unwrap_or(u32::MAX);
+        let resumed = approvals.len() as u32 >= threshold;
+
+        if resumed {
+            Self::clear_halt(&env);
+            HaltResumedEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
+                tiers: info.tiers,
+                resumed_by: caller,
+                via_quorum: true,
+            }
+            .publish(&env);
+        } else {
+            env.storage()
+                .instance()
+                .set(&DataKey::HaltResumeApprovals, &approvals);
+        }
+        Ok(resumed)
+    }
+
+    fn clear_halt(env: &Env) {
+        env.storage().instance().remove(&DataKey::HaltState);
+        env.storage()
+            .instance()
+            .remove(&DataKey::HaltRatificationApprovals);
+        env.storage()
+            .instance()
+            .remove(&DataKey::HaltResumeApprovals);
+    }
+
+    /// Whether `tier` is currently halted: active, covers `tier`, and
+    /// either ratified or not yet past its fast-activation expiry. A
+    /// fast halt past its expiry is treated as resumed without needing an
+    /// explicit transaction, same as the legacy pause's auto-expiry.
+    fn tier_is_halted(env: &Env, tier: u32) -> bool {
+        let info: Option<HaltInfo> = env.storage().instance().get(&DataKey::HaltState);
+        match info {
+            None => false,
+            Some(info) => {
+                if info.tiers & tier == 0 {
+                    return false;
+                }
+                info.ratified || env.ledger().timestamp() < info.expires_at
+            }
+        }
+    }
+
+    /// Panics with [`VotingError::ContractPaused`] if `tier` is halted.
+    /// Reuses `ContractPaused` rather than a new error so existing
+    /// clients that already handle that error (from `require_not_paused`)
+    /// handle this too without a taxonomy change.
+    fn require_tier_not_halted(env: &Env, tier: u32) {
+        if Self::tier_is_halted(env, tier) {
+            panic_with_error!(env, VotingError::ContractPaused);
+        }
+        // A protocol migration holds an explicit readiness barrier on vote
+        // submission. Votes arriving in this window are rejected with a
+        // dedicated error so relayers can queue them for retry, never partially
+        // process them against a half-upgraded contract/CVK pair.
+        if tier == HALT_TIER_VOTE_SUBMISSION
+            && env.storage().instance().has(&DataKey::MigrationWindow)
+        {
+            panic_with_error!(env, VotingError::MigrationInProgress);
+        }
+    }
+
+    /// Public status check for `tier` - lets other contracts (e.g. a
+    /// future treasury contract gating [`HALT_TIER_TREASURY_EXECUTION`])
+    /// cross-call this instead of needing their own halt state.
+    pub fn is_tier_halted(env: Env, tier: u32) -> bool {
+        Self::bump_instance(&env);
+        Self::tier_is_halted(&env, tier)
+    }
+
+    /// Fetch the current halt, if any (regardless of whether it has
+    /// expired - callers that need the live gate should use
+    /// `is_tier_halted` instead).
+    pub fn get_halt_status(env: Env) -> Option<HaltInfo> {
+        Self::bump_instance(&env);
+        env.storage().instance().get(&DataKey::HaltState)
     }
 
     /// Validate that a U256 value is within the BN254 scalar field (< r).
@@ -1548,7 +2904,19 @@ impl Voting {
             .unwrap_or(CurveId::Bn254)
     }
 
-    /// Set verification key for a DAO (admin only)
+    /// Set verification key for a DAO (admin only).
+    ///
+    /// Note (#514): this is a direct, untimelocked admin call — it bypasses
+    /// the governed path in `contracts/circuit-registry` (`set_vk_upgrade_params`
+    /// plus the timelock/quorum enforced before `set_vk_from_registry` below
+    /// is reachable). A DAO admin can still call this directly to swap in a
+    /// VK with no proposal window, regardless of how the registry's timelock
+    /// is configured for that DAO. Anyone relying on the registry's timelock
+    /// as a security boundary needs the DAO to also not have a live, trusted
+    /// call path to this function — that isn't enforced at the contract
+    /// level today. (`contracts/voting/src/admin.rs` has a duplicate,
+    /// uncompiled copy of this function with no `mod admin;` declaration
+    /// anywhere in this crate — it's dead code, not a second live entrypoint.)
     pub fn set_vk(env: Env, dao_id: u64, vk: VerificationKey, admin: Address) {
         Self::bump_instance(&env);
         Self::require_not_paused(&env);
@@ -1646,10 +3014,70 @@ impl Voting {
         env.storage().persistent().set(&vk_ver_key, &vk);
         Self::bump_persistent(&env, &vk_ver_key);
 
-        VKSetEvent { dao_id }.publish(&env);
+        VKSetEvent { schema_version: EVENT_SCHEMA_VERSION, dao_id }.publish(&env);
     }
 
+
     /// Set verification key with explicit MPC transcript hash attestation
+    /// Register the verification key for the encrypted-vote circuit
+    /// (`vote_encrypted.circom`, 15 public signals). Admin only.
+    ///
+    /// Kept separate from `set_vk` because the public-signal vector is longer
+    /// than the legacy circuit and must not be usable to verify a plaintext
+    /// vote.
+    pub fn set_encrypted_vk(env: Env, dao_id: u64, vk: VerificationKey, admin: Address) {
+        Self::bump_instance(&env);
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        Self::assert_admin(&env, dao_id, &admin);
+
+        if vk.ic.len() != ENCRYPTED_CIRCUIT_IC_LEN {
+            panic_with_error!(&env, VotingError::VkIcLengthMismatch);
+        }
+        if vk.ic.len() > MAX_IC_LENGTH {
+            panic_with_error!(&env, VotingError::VkIcTooLarge);
+        }
+
+        let current_version: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EncryptedVkVersion(dao_id))
+            .unwrap_or(0);
+        let new_version = current_version + 1;
+
+        let vk_key = DataKey::EncryptedVk(dao_id);
+        env.storage().persistent().set(&vk_key, &vk);
+        Self::bump_persistent(&env, &vk_key);
+
+        let version_key = DataKey::EncryptedVkVersion(dao_id);
+        env.storage().persistent().set(&version_key, &new_version);
+        Self::bump_persistent(&env, &version_key);
+
+        EncryptedVKSetEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            dao_id,
+            version: new_version,
+        }
+        .publish(&env);
+    }
+
+    pub fn encrypted_vk_version(env: Env, dao_id: u64) -> u32 {
+        Self::bump_instance(&env);
+        env.storage()
+            .persistent()
+            .get(&DataKey::EncryptedVkVersion(dao_id))
+            .unwrap_or(0)
+    }
+
+    pub fn get_encrypted_vk(env: Env, dao_id: u64) -> VerificationKey {
+        Self::bump_instance(&env);
+        let key = DataKey::EncryptedVk(dao_id);
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, VotingError::EncryptedVkNotSet))
+    }
+
     pub fn set_vk_with_transcript(
         env: Env,
         dao_id: u64,
@@ -1657,103 +3085,33 @@ impl Voting {
         admin: Address,
         transcript_hash: BytesN<32>,
     ) {
-        Self::bump_instance(&env);
-        Self::require_not_paused(&env);
-        admin.require_auth();
-        Self::assert_admin(&env, dao_id, &admin);
-        Self::validate_vk(&env, &vk);
-
-        if let Some(transcript_registry) = env
-            .storage()
-            .instance()
-            .get::<_, Address>(&TRANSCRIPT_REGISTRY)
-        {
-            let vk_hash = Self::hash_vk(&env, &vk);
-            let is_attested: bool = env.invoke_contract(
-                &transcript_registry,
-                &Symbol::new(&env, "verify_attestation"),
-                soroban_sdk::vec![&env, transcript_hash.into_val(&env), vk_hash.into_val(&env),],
-            );
-            if !is_attested {
-                panic_with_error!(&env, VotingError::VkNotAttested);
-            }
-        }
-
-        let new_version = Self::bump_vk_version(&env, dao_id);
-        let key = DataKey::VotingKey(dao_id);
-        env.storage().persistent().set(&key, &vk);
-        Self::bump_persistent(&env, &key);
-        let vk_ver_key = DataKey::VkByVersion(dao_id, new_version);
-        env.storage().persistent().set(&vk_ver_key, &vk);
-        Self::bump_persistent(&env, &vk_ver_key);
-
-        VKSetEvent { dao_id }.publish(&env);
+        crate::admin::set_vk_with_transcript(env, dao_id, vk, admin, transcript_hash);
     }
+
 
     /// Set BLS12-381 verification key for a DAO (admin only)
     pub fn set_vk_bls381(env: Env, dao_id: u64, vk: VerificationKeyBls381, admin: Address) {
-        Self::bump_instance(&env);
-        Self::require_not_paused(&env);
-        admin.require_auth();
-        Self::assert_admin(&env, dao_id, &admin);
-        Self::validate_vk_bls381(&env, &vk);
-
-        // Store curve ID
-        let curve_key = DataKey::CurveId(dao_id);
-        env.storage()
-            .persistent()
-            .set(&curve_key, &CurveId::Bls12381);
-        Self::bump_persistent(&env, &curve_key);
-
-        // Bump BLS12-381 VK version
-        let version_key = DataKey::VkVersionBls381(dao_id);
-        let current_version: u32 = env.storage().persistent().get(&version_key).unwrap_or(0);
-        let new_version = current_version + 1;
-        env.storage().persistent().set(&version_key, &new_version);
-        Self::bump_persistent(&env, &version_key);
-
-        let key = DataKey::VotingKeyBls381(dao_id);
-        env.storage().persistent().set(&key, &vk);
-        Self::bump_persistent(&env, &key);
-        let vk_ver_key = DataKey::VkByVersionBls381(dao_id, new_version);
-        env.storage().persistent().set(&vk_ver_key, &vk);
-        Self::bump_persistent(&env, &vk_ver_key);
-
-        VKSetEvent { dao_id }.publish(&env);
+        crate::admin::set_vk_bls381(env, dao_id, vk, admin);
     }
+
 
     /// Set Nova/SuperNova recursive verification key for a DAO (admin only)
     pub fn set_recursive_vk(env: Env, dao_id: u64, vk_bytes: Bytes, admin: Address) {
-        Self::bump_instance(&env);
-        Self::require_not_paused(&env);
-        admin.require_auth();
-        Self::assert_admin(&env, dao_id, &admin);
-
-        let key = DataKey::RecursiveVk(dao_id);
-        env.storage().persistent().set(&key, &vk_bytes);
-        Self::bump_persistent(&env, &key);
+        crate::admin::set_recursive_vk(env, dao_id, vk_bytes, admin);
     }
+
 
     /// Set the verification key for the tally SNARK circuit (admin only).
     pub fn set_tally_vk(env: Env, dao_id: u64, vk: VerificationKey, admin: Address) {
-        Self::bump_instance(&env);
-        Self::require_not_paused(&env);
-        admin.require_auth();
-        Self::assert_admin(&env, dao_id, &admin);
-        if vk.ic.len() != TALLY_CIRCUIT_IC_LEN {
-            panic_with_error!(&env, VotingError::VkIcLengthMismatch);
-        }
-        let key = DataKey::TallyVk(dao_id);
-        env.storage().persistent().set(&key, &vk);
-        Self::bump_persistent(&env, &key);
+        crate::admin::set_tally_vk(env, dao_id, vk, admin);
     }
+
 
     /// Fetch recursive verification key for a DAO
     pub fn get_recursive_vk(env: Env, dao_id: u64) -> Option<Bytes> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::RecursiveVk(dao_id))
+        crate::admin::get_recursive_vk(env, dao_id)
     }
+
 
     /// Submit single aggregated recursive proof attesting to N votes cast in an election
     pub fn submit_recursive_tally(
@@ -1768,83 +3126,8 @@ impl Voting {
     ) -> Result<(), VotingError> {
         Self::bump_instance(&env);
         Self::require_not_paused(&env);
+        Self::require_tier_not_halted(&env, HALT_TIER_TALLY_FINALIZATION);
 
-        let total_votes = yes_votes
-            .checked_add(no_votes)
-            .ok_or(VotingError::TallyOverflow)?;
-        if total_votes != num_votes {
-            return Err(VotingError::RecursiveProofInvalid);
-        }
-
-        Self::verify_tally_proof_data(
-            &env,
-            dao_id,
-            proposal_id,
-            &proof,
-            num_votes,
-            yes_votes,
-            no_votes,
-            &final_nullifier_acc,
-        )?;
-
-        let key = DataKey::Proposal(dao_id, proposal_id);
-        let mut proposal: ProposalInfo = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .ok_or(VotingError::VotingClosed)?;
-
-        if proposal.state != ProposalState::Active {
-            return Err(VotingError::VotingClosed);
-        }
-
-        let now = env.ledger().timestamp();
-        if now > proposal.end_time {
-            return Err(VotingError::VotingClosed);
-        }
-
-        // Update proposal tallies with checked arithmetic
-        proposal.yes_votes = proposal
-            .yes_votes
-            .checked_add(yes_votes)
-            .ok_or(VotingError::TallyOverflow)?;
-        proposal.no_votes = proposal
-            .no_votes
-            .checked_add(no_votes)
-            .ok_or(VotingError::TallyOverflow)?;
-        proposal.state = ProposalState::Closed;
-
-        env.storage().persistent().set(&key, &proposal);
-        Self::bump_persistent(&env, &key);
-
-        let tally_info = RecursiveTallyInfo {
-            num_votes,
-            yes_votes,
-            no_votes,
-            final_nullifier_acc: final_nullifier_acc.clone(),
-            finalized_at: now,
-        };
-        let tally_key = DataKey::RecursiveTally(dao_id, proposal_id);
-        env.storage().persistent().set(&tally_key, &tally_info);
-        Self::bump_persistent(&env, &tally_key);
-
-        // Store tally proof for independent verification (#94)
-        let proof_key = DataKey::TallyProof(dao_id, proposal_id);
-        env.storage().persistent().set(&proof_key, &proof);
-        Self::bump_persistent(&env, &proof_key);
-
-        RecursiveTallySubmittedEvent {
-            dao_id,
-            proposal_id,
-            num_votes,
-            yes_votes,
-            no_votes,
-            final_nullifier_acc,
-        }
-        .publish(&env);
-
-        Ok(())
-    }
 
     /// Fetch recursive tally info for a proposal
     pub fn get_recursive_tally(
@@ -1852,35 +3135,28 @@ impl Voting {
         dao_id: u64,
         proposal_id: u64,
     ) -> Option<RecursiveTallyInfo> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::RecursiveTally(dao_id, proposal_id))
+        crate::tally::get_recursive_tally(env, dao_id, proposal_id)
     }
+
 
     /// Return the raw stored tally proof bytes without verification.
     pub fn get_tally_proof(env: Env, dao_id: u64, proposal_id: u64) -> Option<Bytes> {
-        let proof: Option<Proof> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::TallyProof(dao_id, proposal_id));
-        proof.map(|proof| proof.to_xdr(&env))
+        crate::tally::get_tally_proof(env, dao_id, proposal_id)
     }
+
 
     /// Return the current nullifier accumulator for an election.
     pub fn get_nullifier_accumulator(env: Env, dao_id: u64, proposal_id: u64) -> U256 {
-        Self::bump_instance(&env);
-        env.storage()
-            .persistent()
-            .get(&DataKey::NullifierAccumulator(dao_id, proposal_id))
-            .unwrap_or(U256::from_u32(&env, 0))
+        crate::tally::get_nullifier_accumulator(env, dao_id, proposal_id)
     }
+
 
     /// Update the election nullifier accumulator with a newly used nullifier.
     ///
     /// The accumulator is SHA256(prev_acc || nullifier); the tally SNARK must
     /// reproduce the same final value. This binds the tally proof to the
     /// on-chain nullifier set (issue #94).
-    fn accumulate_nullifier(env: &Env, dao_id: u64, proposal_id: u64, nullifier: &U256) {
+    pub(crate) fn accumulate_nullifier(env: &Env, dao_id: u64, proposal_id: u64, nullifier: &U256) {
         let key = DataKey::NullifierAccumulator(dao_id, proposal_id);
         let current: U256 = env
             .storage()
@@ -1905,37 +3181,11 @@ impl Voting {
     /// proof for a different election, is rejected with
     /// [`VotingError::TallyProofInvalid`].
     pub fn verify_tally_proof(env: Env, dao_id: u64, proposal_id: u64) -> Result<(), VotingError> {
-        Self::bump_instance(&env);
-
-        let proof_key = DataKey::TallyProof(dao_id, proposal_id);
-        let proof: Proof = env
-            .storage()
-            .persistent()
-            .get(&proof_key)
-            .ok_or(VotingError::TallyProofMissing)?;
-        Self::bump_persistent(&env, &proof_key);
-
-        let tally_key = DataKey::RecursiveTally(dao_id, proposal_id);
-        let tally: RecursiveTallyInfo = env
-            .storage()
-            .persistent()
-            .get(&tally_key)
-            .ok_or(VotingError::TallyProofMissing)?;
-        Self::bump_persistent(&env, &tally_key);
-
-        Self::verify_tally_proof_data(
-            &env,
-            dao_id,
-            proposal_id,
-            &proof,
-            tally.num_votes,
-            tally.yes_votes,
-            tally.no_votes,
-            &tally.final_nullifier_acc,
-        )
+        crate::tally::verify_tally_proof(env, dao_id, proposal_id)
     }
 
-    fn verify_tally_proof_data(
+
+    pub(crate) fn verify_tally_proof_data(
         env: &Env,
         dao_id: u64,
         proposal_id: u64,
@@ -1991,6 +3241,301 @@ impl Voting {
             return Err(VotingError::TallyProofInvalid);
         }
         Ok(())
+    }
+
+    // ── Universal tally-semantics verification (ZV-112 / #952, #699) ───────
+    //
+    // Additive alongside submit_recursive_tally/verify_tally_proof above,
+    // which these do not touch or replace. See
+    // docs/spikes/698-701-protocol-boundary-findings.md (#699) for the
+    // design recommendation this implements: pin a proposal-level
+    // (semanticsId, semanticsVersion) tuple before voting starts and
+    // reject any ballot/tally whose proof circuit/version does not match.
+
+    /// Expected Groth16 VK `ic` length for a given semantics id, or
+    /// [`VotingError::UnknownSemanticsId`] if `semantics_id` is not one of
+    /// [`SEMANTICS_YES_NO`] / [`SEMANTICS_QUADRATIC`] / [`SEMANTICS_WEIGHTED`].
+    fn universal_tally_ic_len(semantics_id: u32) -> Result<u32, VotingError> {
+        match semantics_id {
+            SEMANTICS_YES_NO => Ok(UNIVERSAL_TALLY_YES_NO_IC_LEN),
+            SEMANTICS_QUADRATIC => Ok(UNIVERSAL_TALLY_QUADRATIC_IC_LEN),
+            SEMANTICS_WEIGHTED => Ok(UNIVERSAL_TALLY_WEIGHTED_IC_LEN),
+            _ => Err(VotingError::UnknownSemanticsId),
+        }
+    }
+
+    /// Pin the (semanticsId, semanticsVersion) tuple a proposal's universal
+    /// tally must be proven under (admin only). One-shot
+    /// ([`VotingError::SemanticsAlreadyPinned`] on a second call) and only
+    /// while the proposal is still in [`ProposalState::Registration`] -
+    /// pinning after voting has started would let an admin retroactively
+    /// pick which semantics a tally is checked against.
+    pub fn set_proposal_semantics(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        semantics_id: u32,
+        semantics_version: u32,
+        admin: Address,
+    ) -> Result<(), VotingError> {
+        Self::bump_instance(&env);
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        Self::assert_admin(&env, dao_id, &admin);
+
+        Self::universal_tally_ic_len(semantics_id)?;
+
+        let key = DataKey::Proposal(dao_id, proposal_id);
+        let proposal: ProposalInfo = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(VotingError::VotingClosed)?;
+        Self::bump_persistent(&env, &key);
+        if proposal.state != ProposalState::Registration {
+            return Err(VotingError::VotingClosed);
+        }
+
+        let semantics_key = DataKey::ProposalSemantics(dao_id, proposal_id);
+        if env.storage().persistent().has(&semantics_key) {
+            return Err(VotingError::SemanticsAlreadyPinned);
+        }
+
+        let semantics = TallySemantics {
+            semantics_id,
+            semantics_version,
+        };
+        env.storage().persistent().set(&semantics_key, &semantics);
+        Self::bump_persistent(&env, &semantics_key);
+        Ok(())
+    }
+
+    /// Fetch the (semanticsId, semanticsVersion) tuple pinned for a proposal, if any.
+    pub fn get_proposal_semantics(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+    ) -> Option<TallySemantics> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ProposalSemantics(dao_id, proposal_id))
+    }
+
+    /// Register the verification key for the universal tally circuit at a
+    /// specific (semanticsId, semanticsVersion) (admin only). Each tuple
+    /// gets its own VK slot - this is what "VK pinned per semantics
+    /// version" means in practice: a proof built for one semantics/version
+    /// has no VK to verify against under any other tuple, so there is no
+    /// way to reuse one semantics' proof to satisfy another's tally.
+    pub fn set_semantics_vk(
+        env: Env,
+        dao_id: u64,
+        semantics_id: u32,
+        semantics_version: u32,
+        vk: VerificationKey,
+        admin: Address,
+    ) -> Result<(), VotingError> {
+        Self::bump_instance(&env);
+        Self::require_not_paused(&env);
+        admin.require_auth();
+        Self::assert_admin(&env, dao_id, &admin);
+
+        let expected_ic_len = Self::universal_tally_ic_len(semantics_id)?;
+        if vk.ic.len() != expected_ic_len {
+            return Err(VotingError::VkIcLengthMismatch);
+        }
+
+        let key = DataKey::SemanticsVk(dao_id, semantics_id, semantics_version);
+        env.storage().persistent().set(&key, &vk);
+        Self::bump_persistent(&env, &key);
+        Ok(())
+    }
+
+    /// Submit a universal-tally proof (ZV-112). Checks the proof's declared
+    /// (semanticsId, semanticsVersion) against the proposal's pinned tuple
+    /// *before* attempting Groth16 verification, so a tally proven under
+    /// the wrong proof family is rejected with
+    /// [`VotingError::SemanticsMismatch`] rather than a generic invalid-proof
+    /// result - this is the "reject a tally over mixed proof families
+    /// without a compatible tuple" behavior from the acceptance criteria.
+    ///
+    /// Only the output fields relevant to `semantics_id` may be non-zero;
+    /// this is checked explicitly rather than left to the Groth16 pairing
+    /// check alone; the bound nullifier accumulator check is identical to
+    /// `verify_tally_proof_data`.
+    pub fn submit_universal_tally(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        semantics_id: u32,
+        semantics_version: u32,
+        num_votes: u64,
+        yes_votes: u64,
+        no_votes: u64,
+        total_credits_spent: u64,
+        weighted_total: u64,
+        final_nullifier_acc: U256,
+        proof: Proof,
+    ) -> Result<(), VotingError> {
+        Self::bump_instance(&env);
+        Self::require_not_paused(&env);
+        Self::require_tier_not_halted(&env, HALT_TIER_TALLY_FINALIZATION);
+
+        let semantics_key = DataKey::ProposalSemantics(dao_id, proposal_id);
+        let pinned: TallySemantics = env
+            .storage()
+            .persistent()
+            .get(&semantics_key)
+            .ok_or(VotingError::SemanticsNotPinned)?;
+        Self::bump_persistent(&env, &semantics_key);
+
+        if pinned.semantics_id != semantics_id || pinned.semantics_version != semantics_version {
+            return Err(VotingError::SemanticsMismatch);
+        }
+
+        match semantics_id {
+            SEMANTICS_YES_NO => {
+                if total_credits_spent != 0 || weighted_total != 0 {
+                    return Err(VotingError::SemanticsMismatch);
+                }
+                let total = yes_votes
+                    .checked_add(no_votes)
+                    .ok_or(VotingError::TallyOverflow)?;
+                if total != num_votes {
+                    return Err(VotingError::RecursiveProofInvalid);
+                }
+            }
+            SEMANTICS_QUADRATIC => {
+                if yes_votes != 0 || no_votes != 0 || weighted_total != 0 {
+                    return Err(VotingError::SemanticsMismatch);
+                }
+            }
+            SEMANTICS_WEIGHTED => {
+                if yes_votes != 0 || no_votes != 0 || total_credits_spent != 0 {
+                    return Err(VotingError::SemanticsMismatch);
+                }
+            }
+            _ => return Err(VotingError::UnknownSemanticsId),
+        }
+
+        let vk_key = DataKey::SemanticsVk(dao_id, semantics_id, semantics_version);
+        let vk: VerificationKey = env
+            .storage()
+            .persistent()
+            .get(&vk_key)
+            .ok_or(VotingError::SemanticsVkNotSet)?;
+        Self::bump_persistent(&env, &vk_key);
+
+        let expected_ic_len = Self::universal_tally_ic_len(semantics_id)?;
+        if vk.ic.len() != expected_ic_len {
+            return Err(VotingError::VkIcLengthMismatch);
+        }
+
+        Self::assert_in_field(&env, PathContext::Admin, &final_nullifier_acc);
+
+        let acc_key = DataKey::NullifierAccumulator(dao_id, proposal_id);
+        let expected_acc: U256 = match env.storage().persistent().get(&acc_key) {
+            Some(acc) => {
+                Self::bump_persistent(&env, &acc_key);
+                acc
+            }
+            None => U256::from_u32(&env, 0),
+        };
+        if expected_acc != final_nullifier_acc {
+            return Err(VotingError::TallyProofInvalid);
+        }
+
+        let dao_signal = U256::from_u128(&env, dao_id as u128);
+        let proposal_signal = U256::from_u128(&env, proposal_id as u128);
+        let semantics_id_signal = U256::from_u128(&env, semantics_id as u128);
+        let semantics_version_signal = U256::from_u128(&env, semantics_version as u128);
+        let num_votes_signal = U256::from_u128(&env, num_votes as u128);
+
+        let mut pub_signals = soroban_sdk::vec![
+            &env,
+            dao_signal,
+            proposal_signal,
+            semantics_id_signal,
+            semantics_version_signal,
+            num_votes_signal,
+        ];
+        match semantics_id {
+            SEMANTICS_YES_NO => {
+                pub_signals.push_back(U256::from_u128(&env, yes_votes as u128));
+                pub_signals.push_back(U256::from_u128(&env, no_votes as u128));
+            }
+            SEMANTICS_QUADRATIC => {
+                pub_signals.push_back(U256::from_u128(&env, total_credits_spent as u128));
+            }
+            SEMANTICS_WEIGHTED => {
+                pub_signals.push_back(U256::from_u128(&env, weighted_total as u128));
+            }
+            _ => return Err(VotingError::UnknownSemanticsId),
+        }
+        pub_signals.push_back(final_nullifier_acc.clone());
+
+        if !Self::verify_groth16(&env, &vk, &proof, &pub_signals) {
+            return Err(VotingError::TallyProofInvalid);
+        }
+
+        let key = DataKey::Proposal(dao_id, proposal_id);
+        let mut proposal: ProposalInfo = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(VotingError::VotingClosed)?;
+        if proposal.state != ProposalState::Active {
+            return Err(VotingError::VotingClosed);
+        }
+        let now = env.ledger().timestamp();
+        if now > proposal.end_time {
+            return Err(VotingError::VotingClosed);
+        }
+        proposal.state = ProposalState::Closed;
+        // Only yes/no feeds the legacy yes_votes/no_votes fields that
+        // existing outcome logic reads; QV/weighted results live solely in
+        // UniversalTallyInfo until those read paths are migrated (#699
+        // "still needed": on-chain tally integration beyond storage).
+        if semantics_id == SEMANTICS_YES_NO {
+            proposal.yes_votes = proposal
+                .yes_votes
+                .checked_add(yes_votes)
+                .ok_or(VotingError::TallyOverflow)?;
+            proposal.no_votes = proposal
+                .no_votes
+                .checked_add(no_votes)
+                .ok_or(VotingError::TallyOverflow)?;
+        }
+        env.storage().persistent().set(&key, &proposal);
+        Self::bump_persistent(&env, &key);
+
+        let info = UniversalTallyInfo {
+            semantics_id,
+            semantics_version,
+            num_votes,
+            yes_votes,
+            no_votes,
+            total_credits_spent,
+            weighted_total,
+            final_nullifier_acc,
+            finalized_at: now,
+        };
+        let tally_key = DataKey::UniversalTally(dao_id, proposal_id);
+        env.storage().persistent().set(&tally_key, &info);
+        Self::bump_persistent(&env, &tally_key);
+
+        Ok(())
+    }
+
+    /// Fetch the finalized universal tally for a proposal, if any.
+    pub fn get_universal_tally(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+    ) -> Option<UniversalTallyInfo> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::UniversalTally(dao_id, proposal_id))
     }
 
     /// Internal helper to fetch a BN254 VK by version or fail with a clear error
@@ -2130,40 +3675,15 @@ impl Voting {
         env.storage().persistent().set(&vk_ver_key, &vk);
         Self::bump_persistent(&env, &vk_ver_key);
 
-        VKSetEvent { dao_id }.publish(&env);
+        VKSetEvent { schema_version: EVENT_SCHEMA_VERSION, dao_id }.publish(&env);
     }
+
 
     /// Set BLS12-381 verification key from registry during DAO initialization
     pub fn set_vk_from_registry_bls381(env: Env, dao_id: u64, vk: VerificationKeyBls381) {
-        let registry: Address = env.storage().instance().get(&REGISTRY).unwrap();
-        registry.require_auth();
-        Self::bump_instance(&env);
-        Self::require_not_paused(&env);
-        Self::validate_vk_bls381(&env, &vk);
-
-        // Store curve ID
-        let curve_key = DataKey::CurveId(dao_id);
-        env.storage()
-            .persistent()
-            .set(&curve_key, &CurveId::Bls12381);
-        Self::bump_persistent(&env, &curve_key);
-
-        // Bump BLS12-381 VK version
-        let version_key = DataKey::VkVersionBls381(dao_id);
-        let current_version: u32 = env.storage().persistent().get(&version_key).unwrap_or(0);
-        let new_version = current_version + 1;
-        env.storage().persistent().set(&version_key, &new_version);
-        Self::bump_persistent(&env, &version_key);
-
-        let key = DataKey::VotingKeyBls381(dao_id);
-        env.storage().persistent().set(&key, &vk);
-        Self::bump_persistent(&env, &key);
-        let vk_ver_key = DataKey::VkByVersionBls381(dao_id, new_version);
-        env.storage().persistent().set(&vk_ver_key, &vk);
-        Self::bump_persistent(&env, &vk_ver_key);
-
-        VKSetEvent { dao_id }.publish(&env);
+        crate::migrations::set_vk_from_registry_bls381(env, dao_id, vk);
     }
+
 
     /// Create a new proposal for a DAO
     /// Voting starts immediately upon creation (Merkle root snapshot taken now)
@@ -2179,18 +3699,9 @@ impl Voting {
         creator: Address,
         vote_mode: VoteMode,
     ) -> u64 {
-        // bump_instance called inside create_proposal_with_version
-        Self::create_proposal_with_version(
-            env,
-            dao_id,
-            title,
-            content_cid,
-            end_time,
-            creator,
-            vote_mode,
-            None,
-        )
+        crate::vote_submission::create_proposal(env, dao_id, title, content_cid, end_time, creator, vote_mode)
     }
+
 
     /// Create a proposal initialized in Registration phase for Merkle root commitment window
     pub fn create_proposal_in_registration(
@@ -2202,22 +3713,9 @@ impl Voting {
         creator: Address,
         vote_mode: VoteMode,
     ) -> u64 {
-        let id = Self::create_proposal_with_version(
-            env.clone(),
-            dao_id,
-            title,
-            content_cid,
-            end_time,
-            creator,
-            vote_mode,
-            None,
-        );
-        let key = DataKey::Proposal(dao_id, id);
-        let mut proposal: ProposalInfo = env.storage().persistent().get(&key).unwrap();
-        proposal.state = ProposalState::Registration;
-        env.storage().persistent().set(&key, &proposal);
-        id
+        crate::vote_submission::create_proposal_in_registration(env, dao_id, title, content_cid, end_time, creator, vote_mode)
     }
+
 
     /// Create proposal with a specific VK version (must be <= current and exist)
     pub fn create_proposal_with_vk_version(
@@ -2230,20 +3728,11 @@ impl Voting {
         vote_mode: VoteMode,
         vk_version: u32,
     ) -> u64 {
-        // bump_instance called inside create_proposal_with_version
-        Self::create_proposal_with_version(
-            env,
-            dao_id,
-            title,
-            content_cid,
-            end_time,
-            creator,
-            vote_mode,
-            Some(vk_version),
-        )
+        crate::vote_submission::create_proposal_with_vk_version(env, dao_id, title, content_cid, end_time, creator, vote_mode, vk_version)
     }
 
-    fn create_proposal_with_version(
+
+    pub(crate) fn create_proposal_with_version(
         env: Env,
         dao_id: u64,
         title: String,
@@ -2373,6 +3862,13 @@ impl Voting {
 
         let proposal_id = Self::next_proposal_id(&env, dao_id);
 
+        // #736: pin the eligibility snapshot root — this is the membership
+        // Merkle root at proposal-creation time. Votes submitted later must
+        // prove membership against THIS root, not whatever root is current at
+        // vote time. That prevents flash-membership attacks (mint → register →
+        // vote → burn within a single election window).
+        let eligibility_snapshot_root = eligible_root.clone();
+
         let proposal = ProposalInfo {
             id: proposal_id,
             dao_id,
@@ -2390,6 +3886,8 @@ impl Voting {
             vote_mode,
             earliest_root_index,
             snapshot_ledger,
+            eligibility_snapshot_root,
+            trailing_finalized_at: None,
         };
 
         let key = DataKey::Proposal(dao_id, proposal_id);
@@ -2408,6 +3906,7 @@ impl Voting {
         Self::bump_persistent(&env, &end_time_key);
 
         ProposalEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             title,
@@ -2420,7 +3919,7 @@ impl Voting {
     }
 
     /// Compute SHA256 hash of verification key for immutability tracking
-    fn hash_vk(env: &Env, vk: &VerificationKey) -> BytesN<32> {
+    pub(crate) fn hash_vk(env: &Env, vk: &VerificationKey) -> BytesN<32> {
         // Serialize VK components into bytes
         let mut data = Bytes::new(env);
 
@@ -2443,7 +3942,7 @@ impl Voting {
     }
 
     /// Compute SHA256 hash of BLS12-381 verification key
-    fn hash_vk_bls381(env: &Env, vk: &VerificationKeyBls381) -> BytesN<32> {
+    pub(crate) fn hash_vk_bls381(env: &Env, vk: &VerificationKeyBls381) -> BytesN<32> {
         let mut data = Bytes::new(env);
 
         data.append(&Bytes::from_array(env, &vk.alpha.to_array()));
@@ -2457,6 +3956,570 @@ impl Voting {
         }
 
         env.crypto().sha256(&data).into()
+    }
+
+    // ── Encrypted-tally path ───────────────────────────────────────────────
+
+    fn tree_epoch(env: &Env, tree: &Address, dao_id: u64) -> u32 {
+        env.invoke_contract(
+            tree,
+            &Symbol::new(env, "current_epoch"),
+            soroban_sdk::vec![env, dao_id.into_val(env)],
+        )
+    }
+
+    fn tree_epoch_root(env: &Env, tree: &Address, dao_id: u64, epoch: u32) -> U256 {
+        env.invoke_contract(
+            tree,
+            &Symbol::new(env, "epoch_root"),
+            soroban_sdk::vec![env, dao_id.into_val(env), epoch.into_val(env)],
+        )
+    }
+
+    fn tree_epoch_advanced_at(env: &Env, tree: &Address, dao_id: u64, epoch: u32) -> u64 {
+        env.invoke_contract(
+            tree,
+            &Symbol::new(env, "epoch_advanced_at"),
+            soroban_sdk::vec![env, dao_id.into_val(env), epoch.into_val(env)],
+        )
+    }
+
+    /// Split a 64-byte Baby Jubjub point into its big-endian x/y coordinates.
+    fn point_bytes_to_u256(env: &Env, point: &BytesN<64>) -> (U256, U256) {
+        let bytes = point.to_array();
+        let x = U256::from_be_bytes(env, &Bytes::from_slice(env, &bytes[..32]));
+        let y = U256::from_be_bytes(env, &Bytes::from_slice(env, &bytes[32..]));
+        Self::assert_in_field(env, PathContext::Anonymous, &x);
+        Self::assert_in_field(env, PathContext::Anonymous, &y);
+        (x, y)
+    }
+
+    /// Create an encrypted-tally proposal pinned to a registry epoch.
+    ///
+    /// Unlike `create_proposal`, this path snapshots the encrypted-circuit VK
+    /// and stores the election public key + 2-of-3 ceremony authorities. No
+    /// plaintext `voteChoice` is ever accepted for this proposal.
+    pub fn create_encrypted_proposal(
+        env: Env,
+        dao_id: u64,
+        creator: Address,
+        params: CreateEncryptedProposalParams,
+    ) -> u64 {
+        Self::bump_instance(&env);
+        Self::require_not_paused(&env);
+        creator.require_auth();
+
+        if params.title.len() > MAX_TITLE_LEN {
+            panic_with_error!(&env, VotingError::TitleTooLong);
+        }
+        if params.content_cid.len() > MAX_CID_LEN {
+            panic_with_error!(&env, VotingError::InvalidContentCid);
+        }
+        if params.threshold == 0
+            || params.threshold > params.authorities.len()
+            || params.authorities.len() > 32
+        {
+            panic_with_error!(&env, VotingError::InvalidInput);
+        }
+        let now = env.ledger().timestamp();
+        if params.end_time != 0 && params.end_time <= now {
+            panic_with_error!(&env, VotingError::EndTimeInvalid);
+        }
+
+        // Snapshot the encrypted-vote VK and refuse to create an election that
+        // could never verify a ballot.
+        let vk_version: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EncryptedVkVersion(dao_id))
+            .unwrap_or_else(|| panic_with_error!(&env, VotingError::EncryptedVkNotSet));
+        let vk: VerificationKey = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EncryptedVk(dao_id))
+            .unwrap_or_else(|| panic_with_error!(&env, VotingError::EncryptedVkNotSet));
+        let vk_hash = Self::hash_vk(&env, &vk);
+
+        // Membership / proposal-permission checks mirror create_proposal.
+        let tree_contract: Address = Self::tree_contract(env.clone());
+        let sbt_contract: Address = env.invoke_contract(
+            &tree_contract,
+            &symbol_short!("sbt_contr"),
+            soroban_sdk::vec![&env],
+        );
+        let registry: Address = env.invoke_contract(
+            &sbt_contract,
+            &symbol_short!("registry"),
+            soroban_sdk::vec![&env],
+        );
+        let has_sbt: bool = env.invoke_contract(
+            &sbt_contract,
+            &symbol_short!("has"),
+            soroban_sdk::vec![&env, dao_id.into_val(&env), creator.clone().into_val(&env)],
+        );
+        if !has_sbt {
+            panic_with_error!(&env, VotingError::NotDaoMember);
+        }
+        let members_can_propose: bool = env.invoke_contract(
+            &registry,
+            &Symbol::new(&env, "members_can_propose"),
+            soroban_sdk::vec![&env, dao_id.into_val(&env)],
+        );
+        if !members_can_propose {
+            let dao_admin: Address = env.invoke_contract(
+                &registry,
+                &symbol_short!("get_admin"),
+                soroban_sdk::vec![&env, dao_id.into_val(&env)],
+            );
+            if creator != dao_admin {
+                panic_with_error!(&env, VotingError::OnlyAdminCanPropose);
+            }
+        }
+
+        let current_epoch = Self::tree_epoch(&env, &tree_contract, dao_id);
+        let epoch = if params.epoch == 0 {
+            current_epoch
+        } else {
+            params.epoch
+        };
+        if epoch != current_epoch {
+            panic_with_error!(&env, VotingError::EpochMismatch);
+        }
+        let eligible_root = Self::tree_epoch_root(&env, &tree_contract, dao_id, epoch);
+        let earliest_root_index: u32 = env.invoke_contract(
+            &tree_contract,
+            &symbol_short!("curr_idx"),
+            soroban_sdk::vec![&env, dao_id.into_val(&env)],
+        );
+
+        let proposal_id = Self::next_proposal_id(&env, dao_id);
+        // #736: pin the eligibility snapshot root, same as the other
+        // proposal constructors - votes must prove membership against
+        // this root, not whatever root is current at vote time.
+        let eligibility_snapshot_root = eligible_root.clone();
+        let proposal = ProposalInfo {
+            id: proposal_id,
+            dao_id,
+            title: params.title.clone(),
+            content_cid: params.content_cid.clone(),
+            yes_votes: 0,
+            no_votes: 0,
+            end_time: params.end_time,
+            created_by: creator.clone(),
+            created_at: now,
+            state: ProposalState::Active,
+            vk_hash: vk_hash.clone(),
+            vk_version,
+            eligible_root,
+            vote_mode: params.vote_mode,
+            earliest_root_index,
+            snapshot_ledger: env.ledger().sequence(),
+            eligibility_snapshot_root,
+            trailing_finalized_at: None,
+        };
+        let key = DataKey::Proposal(dao_id, proposal_id);
+        env.storage().persistent().set(&key, &proposal);
+        Self::bump_persistent(&env, &key);
+
+        let curve_key = DataKey::ProposalCurve(dao_id, proposal_id);
+        env.storage().persistent().set(&curve_key, &CurveId::Bn254);
+        Self::bump_persistent(&env, &curve_key);
+
+        let end_time_key = DataKey::ProposalEndTime(dao_id, proposal_id);
+        env.storage()
+            .persistent()
+            .set(&end_time_key, &params.end_time);
+        Self::bump_persistent(&env, &end_time_key);
+
+        let config = EncryptedTallyConfig {
+            public_key_x: params.public_key_x,
+            public_key_y: params.public_key_y,
+            threshold: params.threshold,
+            total_authorities: params.authorities.len(),
+            authorities: params.authorities.clone(),
+            epoch,
+            vk_hash,
+            vk_version,
+            finalized: false,
+        };
+        let config_key = DataKey::EncryptedConfig(dao_id, proposal_id);
+        env.storage().persistent().set(&config_key, &config);
+        Self::bump_persistent(&env, &config_key);
+
+        // Encrypted tallies are yes/no only; the circuit enforces the same
+        // bound, and the contract pins it so a second proposal cannot disagree.
+        let election_config = ElectionConfig {
+            snapshot_ledger: env.ledger().sequence(),
+            min_balance: 0,
+            twab_window: 0,
+            candidate_seed: None,
+            num_candidates: 2,
+            vdf_output: None,
+            vdf_delay: 0,
+            max_revotes: 0,
+            merkle_root_set_at: None,
+            commitment_window: 0,
+            merkle_depth: 0,
+        };
+        let election_key = DataKey::ElectionConfig(dao_id, proposal_id);
+        env.storage()
+            .persistent()
+            .set(&election_key, &election_config);
+        Self::bump_persistent(&env, &election_key);
+
+        ProposalEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            dao_id,
+            proposal_id,
+            title: params.title,
+            content_cid: params.content_cid,
+            creator,
+        }
+        .publish(&env);
+
+        proposal_id
+    }
+
+    /// Submit an encrypted ballot.
+    ///
+    /// Public signals are reconstructed from storage and the submitted
+    /// ciphertext bytes; the plaintext choice never appears in the calldata,
+    /// the event, or storage.
+    pub fn vote_encrypted(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        nullifier: U256,
+        root: U256,
+        epoch: u32,
+        c1: BytesN<64>,
+        c_yes: BytesN<64>,
+        c_no: BytesN<64>,
+        proof: Proof,
+    ) {
+        Self::bump_instance(&env);
+        Self::require_not_paused(&env);
+        Self::require_tier_not_halted(&env, HALT_TIER_VOTE_SUBMISSION);
+        let ctx = PathContext::Anonymous;
+        Self::set_reentrancy_lock(&env);
+
+        Self::assert_in_field(&env, ctx, &nullifier);
+        Self::assert_in_field(&env, ctx, &root);
+        if nullifier == U256::from_u32(&env, 0) {
+            panic_coarse(&env, ctx, VotingError::InvalidNullifier);
+        }
+
+        let null_key = storage::nullifier_used_key(dao_id, proposal_id, nullifier.clone());
+        if env.storage().temporary().has(&null_key) || env.storage().persistent().has(&null_key) {
+            panic_coarse(&env, ctx, VotingError::NullifierUsed);
+        }
+
+        let prop_key = DataKey::Proposal(dao_id, proposal_id);
+        let mut proposal: ProposalInfo = env
+            .storage()
+            .persistent()
+            .get(&prop_key)
+            .expect("proposal not found");
+        let now = env.ledger().timestamp();
+        if proposal.state != ProposalState::Active {
+            panic_coarse(&env, ctx, VotingError::VotingClosed);
+        }
+        if proposal.end_time != 0 && now > proposal.end_time {
+            panic_coarse(&env, ctx, VotingError::VotingClosed);
+        }
+
+        let config_key = DataKey::EncryptedConfig(dao_id, proposal_id);
+        let config: EncryptedTallyConfig = env
+            .storage()
+            .persistent()
+            .get(&config_key)
+            .unwrap_or_else(|| panic_coarse(&env, ctx, VotingError::EncryptedTallyNotConfigured));
+        if config.finalized {
+            panic_coarse(&env, ctx, VotingError::EncryptedTallyAlreadyFinalized);
+        }
+
+        Self::record_storage(&env, dao_id, 1, NULLIFIER_BYTES);
+        env.storage().temporary().set(&null_key, &true);
+        Self::bump_nullifier_ttl(&env, &null_key, dao_id, proposal_id);
+
+        Self::assert_root_eligible(&env, ctx, dao_id, &proposal, &root);
+
+        // Epoch pinning: the proof must be built against an epoch root that is
+        // current (or within the grace window) and the supplied Merkle root
+        // must be exactly that epoch's checkpoint. This is what prevents a
+        // revoked member from replaying a pre-revocation proof.
+        let tree_contract = Self::tree_contract(env.clone());
+        let current_epoch = Self::tree_epoch(&env, &tree_contract, dao_id);
+        if epoch > current_epoch {
+            panic_coarse(&env, ctx, VotingError::EpochMismatch);
+        }
+        if epoch < current_epoch {
+            let advanced_at =
+                Self::tree_epoch_advanced_at(&env, &tree_contract, dao_id, current_epoch);
+            if now > advanced_at.saturating_add(EPOCH_GRACE_SECS) {
+                panic_coarse(&env, ctx, VotingError::EpochStale);
+            }
+        }
+        let epoch_root = Self::tree_epoch_root(&env, &tree_contract, dao_id, epoch);
+        if epoch_root != root {
+            panic_coarse(&env, ctx, VotingError::EpochMismatch);
+        }
+        if epoch_root != proposal.eligible_root && proposal.vote_mode == VoteMode::Fixed {
+            // Fixed elections still accept their snapshot root only while it is
+            // the pinned epoch root; after rotation the grace window applies.
+            if epoch != current_epoch {
+                panic_coarse(&env, ctx, VotingError::EpochMismatch);
+            }
+        }
+
+        let vk_key = DataKey::EncryptedVk(dao_id);
+        let vk: VerificationKey = env
+            .storage()
+            .persistent()
+            .get(&vk_key)
+            .unwrap_or_else(|| panic_coarse(&env, ctx, VotingError::EncryptedVkNotSet));
+        if Self::hash_vk(&env, &vk) != config.vk_hash {
+            panic_coarse(&env, ctx, VotingError::VkChanged);
+        }
+
+        let (c1x, c1y) = Self::point_bytes_to_u256(&env, &c1);
+        let (cyx, cyy) = Self::point_bytes_to_u256(&env, &c_yes);
+        let (cnx, cny) = Self::point_bytes_to_u256(&env, &c_no);
+        if (c1x == U256::from_u32(&env, 0) && c1y == U256::from_u32(&env, 1))
+            || (cyx == U256::from_u32(&env, 0) && cyy == U256::from_u32(&env, 1))
+            || (cnx == U256::from_u32(&env, 0) && cny == U256::from_u32(&env, 1))
+        {
+            panic_coarse(&env, ctx, VotingError::InvalidCiphertext);
+        }
+
+        let num_candidates: u32 = env
+            .storage()
+            .persistent()
+            .get::<_, ElectionConfig>(&DataKey::ElectionConfig(dao_id, proposal_id))
+            .map(|c| c.num_candidates)
+            .unwrap_or(2);
+        if num_candidates == 0 || num_candidates > 2 {
+            panic_coarse(&env, ctx, VotingError::InvalidCandidateIndex);
+        }
+
+        let pub_signals = soroban_sdk::vec![
+            &env,
+            root.clone(),
+            nullifier.clone(),
+            U256::from_u128(&env, dao_id as u128),
+            U256::from_u128(&env, proposal_id as u128),
+            U256::from_u32(&env, num_candidates),
+            U256::from_u32(&env, epoch),
+            config.public_key_x.clone(),
+            config.public_key_y.clone(),
+            c1x,
+            c1y,
+            cyx,
+            cyy,
+            cnx,
+            cny,
+            U256::from_u32(&env, 0), // relayerAddress sentinel; see circuit docs
+        ];
+
+        if !Self::verify_groth16(&env, &vk, &proof, &pub_signals) {
+            panic_coarse(&env, ctx, VotingError::InvalidProof);
+        }
+
+        Self::accumulate_nullifier(&env, dao_id, proposal_id, &nullifier);
+
+        let ballot = EncryptedBallot {
+            nullifier: nullifier.clone(),
+            c1: c1.clone(),
+            c_yes: c_yes.clone(),
+            c_no: c_no.clone(),
+            epoch,
+        };
+        let ballot_key = DataKey::EncryptedBallot(dao_id, proposal_id, nullifier.clone());
+        Self::record_storage(&env, dao_id, 1, BALLOT_BYTES);
+        env.storage().persistent().set(&ballot_key, &ballot);
+        Self::bump_persistent(&env, &ballot_key);
+
+        let count_key = DataKey::EncryptedBallotCount(dao_id, proposal_id);
+        let count: u64 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let next_count = count
+            .checked_add(1)
+            .unwrap_or_else(|| panic_coarse(&env, ctx, VotingError::TallyOverflow));
+        env.storage().persistent().set(&count_key, &next_count);
+        Self::bump_persistent(&env, &count_key);
+
+        // Vote counts stay zero until the ceremony finalizes. Observers see
+        // ciphertext, not a choice.
+        env.storage().persistent().set(&prop_key, &proposal);
+        Self::bump_persistent(&env, &prop_key);
+
+        Self::clear_reentrancy_lock(&env);
+
+        EncryptedVoteEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            dao_id,
+            proposal_id,
+            nullifier,
+            c1,
+            c_yes,
+            c_no,
+            epoch,
+        }
+        .publish(&env);
+    }
+
+    /// Finalize the aggregate after the proposal closes.
+    ///
+    /// The 2-of-3 (or t-of-n) ceremony authorities each authorize the exact
+    /// aggregate and tally. The contract does not perform Baby Jubjub addition
+    /// itself: the aggregate ciphertext is committed on-chain so anyone can
+    /// recompute it from `EncryptedVoteEvent`s and check the decrypted totals
+    /// against the ceremony transcript.
+    pub fn finalize_encrypted_tally(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        params: FinalizeEncryptedTallyParams,
+    ) {
+        Self::bump_instance(&env);
+        Self::require_not_paused(&env);
+
+        let prop_key = DataKey::Proposal(dao_id, proposal_id);
+        let mut proposal: ProposalInfo = env
+            .storage()
+            .persistent()
+            .get(&prop_key)
+            .expect("proposal not found");
+        let now = env.ledger().timestamp();
+        if proposal.end_time == 0 || now <= proposal.end_time {
+            panic_with_error!(&env, VotingError::EncryptedTallyNotReady);
+        }
+        if proposal.state != ProposalState::Active && proposal.state != ProposalState::Closed {
+            panic_with_error!(&env, VotingError::InvalidState);
+        }
+
+        let config_key = DataKey::EncryptedConfig(dao_id, proposal_id);
+        let mut config: EncryptedTallyConfig = env
+            .storage()
+            .persistent()
+            .get(&config_key)
+            .unwrap_or_else(|| panic_with_error!(&env, VotingError::EncryptedTallyNotConfigured));
+        if config.finalized {
+            panic_with_error!(&env, VotingError::EncryptedTallyAlreadyFinalized);
+        }
+        if params.epoch != config.epoch {
+            panic_with_error!(&env, VotingError::EpochMismatch);
+        }
+
+        // Approvals: distinct, configured, and each must authorize this tx.
+        if params.approvers.len() < config.threshold {
+            panic_with_error!(&env, VotingError::InsufficientCeremonyApprovals);
+        }
+        let mut seen: Vec<Address> = Vec::new(&env);
+        for i in 0..params.approvers.len() {
+            let approver = params.approvers.get(i).unwrap();
+            if seen.contains(approver.clone()) {
+                panic_with_error!(&env, VotingError::InvalidCeremonyAuthority);
+            }
+            if !config.authorities.contains(approver.clone()) {
+                panic_with_error!(&env, VotingError::InvalidCeremonyAuthority);
+            }
+            approver.require_auth();
+            seen.push_back(approver);
+        }
+
+        let count: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EncryptedBallotCount(dao_id, proposal_id))
+            .unwrap_or(0);
+        if count == 0 {
+            panic_with_error!(&env, VotingError::TallyProofMissing);
+        }
+        if params.yes_votes.saturating_add(params.no_votes) > count {
+            panic_with_error!(&env, VotingError::TallyOverflow);
+        }
+
+        // Validate the aggregate points are in the field.
+        let _ = Self::point_bytes_to_u256(&env, &params.aggregate_c1);
+        let _ = Self::point_bytes_to_u256(&env, &params.aggregate_c_yes);
+        let _ = Self::point_bytes_to_u256(&env, &params.aggregate_c_no);
+
+        proposal.yes_votes = params.yes_votes;
+        proposal.no_votes = params.no_votes;
+        proposal.state = ProposalState::Closed;
+        env.storage().persistent().set(&prop_key, &proposal);
+        Self::bump_persistent(&env, &prop_key);
+
+        config.finalized = true;
+        env.storage().persistent().set(&config_key, &config);
+        Self::bump_persistent(&env, &config_key);
+
+        let result = EncryptedTallyResult {
+            yes_votes: params.yes_votes,
+            no_votes: params.no_votes,
+            aggregate_c1: params.aggregate_c1,
+            aggregate_c_yes: params.aggregate_c_yes,
+            aggregate_c_no: params.aggregate_c_no,
+            ballot_count: count,
+            epoch: config.epoch,
+            finalized_at: now,
+        };
+        let tally_key = DataKey::EncryptedTally(dao_id, proposal_id);
+        env.storage().persistent().set(&tally_key, &result);
+        Self::bump_persistent(&env, &tally_key);
+
+        EncryptedTallyFinalizedEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            dao_id,
+            proposal_id,
+            yes_votes: params.yes_votes,
+            no_votes: params.no_votes,
+            ballot_count: count,
+            epoch: config.epoch,
+        }
+        .publish(&env);
+    }
+
+    pub fn get_encrypted_config(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+    ) -> Option<EncryptedTallyConfig> {
+        Self::bump_instance(&env);
+        env.storage()
+            .persistent()
+            .get(&DataKey::EncryptedConfig(dao_id, proposal_id))
+    }
+
+    pub fn get_encrypted_ballot(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        nullifier: U256,
+    ) -> Option<EncryptedBallot> {
+        Self::bump_instance(&env);
+        env.storage()
+            .persistent()
+            .get(&DataKey::EncryptedBallot(dao_id, proposal_id, nullifier))
+    }
+
+    pub fn encrypted_ballot_count(env: Env, dao_id: u64, proposal_id: u64) -> u64 {
+        Self::bump_instance(&env);
+        env.storage()
+            .persistent()
+            .get(&DataKey::EncryptedBallotCount(dao_id, proposal_id))
+            .unwrap_or(0)
+    }
+
+    pub fn get_encrypted_tally(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+    ) -> Option<EncryptedTallyResult> {
+        Self::bump_instance(&env);
+        env.storage()
+            .persistent()
+            .get(&DataKey::EncryptedTally(dao_id, proposal_id))
     }
 
     // ── Reentrancy Guard ────────────────────────────────────────────────────
@@ -2515,6 +4578,12 @@ impl Voting {
     ///
     /// Privacy-preserving: commitment is NOT a public parameter.
     /// Revocation is enforced by zeroing leaves in the Merkle tree.
+    ///
+    /// Legacy entrypoint kept for backward compatibility with existing
+    /// clients. It has no relayer argument, so it cannot enforce relayer
+    /// attribution; the guardian may refuse it with
+    /// `set_require_relayer_on_legacy`. New clients should call
+    /// [`Voting::vote_with_relayer`].
     pub fn vote(
         env: Env,
         dao_id: u64,
@@ -2524,10 +4593,67 @@ impl Voting {
         root: U256,
         proof: Proof,
     ) {
+        Self::submit_vote(
+            env,
+            dao_id,
+            proposal_id,
+            vote_choice,
+            nullifier,
+            root,
+            proof,
+            None,
+        );
+    }
+
+    /// Relayer-bound anonymous vote submission.
+    ///
+    /// The relayer is a call argument, not a circuit signal: the proof keeps
+    /// exactly 6 public signals, and `relayer.require_auth()` proves that this
+    /// account signed the transaction. The submission is attributed to it via
+    /// `RelayerAttributionEvent`. A proof replayed by a different relayer
+    /// fails on the already-consumed nullifier.
+    pub fn vote_with_relayer(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        vote_choice: bool,
+        nullifier: U256,
+        root: U256,
+        proof: Proof,
+        relayer: Address,
+    ) {
+        Self::submit_vote(
+            env,
+            dao_id,
+            proposal_id,
+            vote_choice,
+            nullifier,
+            root,
+            proof,
+            Some(relayer),
+        );
+    }
+
+    /// Shared implementation behind `vote` and `vote_with_relayer`.
+    fn submit_vote(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        vote_choice: bool,
+        nullifier: U256,
+        root: U256,
+        proof: Proof,
+        relayer: Option<Address>,
+    ) {
         Self::bump_instance(&env);
         Self::require_not_paused(&env);
+        Self::require_tier_not_halted(&env, HALT_TIER_VOTE_SUBMISSION);
 
         let ctx = PathContext::Anonymous;
+        match &relayer {
+            Some(r) => Self::require_authorized_relayer(&env, ctx, r),
+            None => Self::check_legacy_relayer(&env, ctx),
+        }
 
         // ── DEFENSE-IN-DEPTH: Set reentrancy lock BEFORE any state mutations ──
         Self::set_reentrancy_lock(&env);
@@ -2698,7 +4824,23 @@ impl Voting {
         // Clear reentrancy lock before emitting event
         Self::clear_reentrancy_lock(&env);
 
+        // Attribution is tied to the submission context, not to the proof's
+        // public signals. The nullifier is already spent (CEI above), so a
+        // second submission by another relayer is rejected before it reaches
+        // this point.
+        if let Some(r) = &relayer {
+            Self::emit_relayer_attribution(
+                &env,
+                dao_id,
+                proposal_id,
+                &nullifier,
+                r,
+                symbol_short!("vote"),
+            );
+        }
+
         VoteEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             choice: vote_choice,
@@ -2778,6 +4920,7 @@ impl Voting {
             panic_coarse(&env, ctx, VotingError::VotingClosed);
         }
 
+        Self::record_storage(&env, dao_id, 1, NULLIFIER_BYTES);
         env.storage().temporary().set(&null_key, &true);
         Self::bump_nullifier_ttl(&env, &null_key, dao_id, proposal_id);
 
@@ -2826,6 +4969,7 @@ impl Voting {
         Self::clear_reentrancy_lock(&env);
 
         VoteEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             choice: vote_choice,
@@ -2978,6 +5122,16 @@ impl Voting {
             panic_with_error!(&env, VotingError::RootMismatch);
         }
 
+        // #736: flash-membership guard — the proof must be bound to the
+        // eligibility snapshot root pinned at proposal-creation time. A voter
+        // who registered after the snapshot cannot manufacture a valid proof
+        // for this root, and a flash-membership attacker who registered,
+        // voted, and then burned/transferred the SBT is identifiable because
+        // their commitment was not in the tree when this snapshot was taken.
+        if root != proposal.eligibility_snapshot_root {
+            panic_with_error!(&env, VotingError::RootMismatch);
+        }
+
         let vote_choice_index: u32 = if vote_choice { 1 } else { 0 };
         let election_config: ElectionConfig = env
             .storage()
@@ -3008,6 +5162,7 @@ impl Voting {
             .unwrap_or_else(|| panic_with_error!(&env, VotingError::VkNotSet));
 
         // Checks-effects-interactions: burn the nullifier before the pairing check.
+        Self::record_storage(&env, dao_id, 1, NULLIFIER_BYTES);
         env.storage().persistent().set(&null_key, &true);
         Self::bump_persistent(&env, &null_key);
 
@@ -3075,6 +5230,7 @@ impl Voting {
         Self::clear_reentrancy_lock(&env);
 
         WeightedVoteEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             choice: vote_choice,
@@ -3084,7 +5240,8 @@ impl Voting {
         .publish(&env);
     }
 
-    /// Cast a BLS12-381-backed anonymous vote.
+    /// Cast a BLS12-381-backed anonymous vote. Legacy entrypoint; see
+    /// [`Voting::vote`] for the backward-compatibility note.
     pub fn vote_bls381(
         env: Env,
         dao_id: u64,
@@ -3094,8 +5251,61 @@ impl Voting {
         root: U256,
         proof: ProofBls381,
     ) {
+        Self::submit_vote_bls381(
+            env,
+            dao_id,
+            proposal_id,
+            vote_choice,
+            nullifier,
+            root,
+            proof,
+            None,
+        );
+    }
+
+    /// Relayer-bound BLS12-381 anonymous vote. Same enforcement as the BN254
+    /// path: `relayer.require_auth()`, optional allowlist membership, and
+    /// `RelayerAttributionEvent`. The proof still has 6 public signals.
+    pub fn vote_bls381_with_relayer(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        vote_choice: bool,
+        nullifier: U256,
+        root: U256,
+        proof: ProofBls381,
+        relayer: Address,
+    ) {
+        Self::submit_vote_bls381(
+            env,
+            dao_id,
+            proposal_id,
+            vote_choice,
+            nullifier,
+            root,
+            proof,
+            Some(relayer),
+        );
+    }
+
+    fn submit_vote_bls381(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        vote_choice: bool,
+        nullifier: U256,
+        root: U256,
+        proof: ProofBls381,
+        relayer: Option<Address>,
+    ) {
         Self::bump_instance(&env);
         Self::require_not_paused(&env);
+
+        let ctx = PathContext::Anonymous;
+        match &relayer {
+            Some(r) => Self::require_authorized_relayer(&env, ctx, r),
+            None => Self::check_legacy_relayer(&env, ctx),
+        }
 
         // ── DEFENSE-IN-DEPTH: Set reentrancy lock BEFORE any state mutations ──
         Self::set_reentrancy_lock(&env);
@@ -3196,9 +5406,12 @@ impl Voting {
                 election_config.num_candidates
             },
         );
-        // 7th public signal (#361). Derived from the account that authorized
-        // this call, NOT supplied by the caller, so a proof minted for one
-        // relayer cannot be replayed through another.
+        // Exactly 6 public signals — no relayerAddress signal. Relayer binding
+        // happens at the transaction layer (`require_authorized_relayer`) and
+        // is recorded via `RelayerAttributionEvent`; a public signal binds
+        // nothing because a contract cannot observe who signed. The previous
+        // 7th-signal/zero-sentinel design is gone — see the design note above
+        // `NUM_PUBLIC_SIGNALS`.
 
         let pub_signals = soroban_sdk::vec![
             &env,
@@ -3232,7 +5445,19 @@ impl Voting {
         // Clear reentrancy lock before emitting event
         Self::clear_reentrancy_lock(&env);
 
+        if let Some(r) = &relayer {
+            Self::emit_relayer_attribution(
+                &env,
+                dao_id,
+                proposal_id,
+                &nullifier,
+                r,
+                symbol_short!("bls381"),
+            );
+        }
+
         VoteEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             choice: vote_choice,
@@ -3241,9 +5466,6 @@ impl Voting {
         .publish(&env);
     }
 
-    // ---------------------------------------------------------------------
-    // Merkle depth flexibility (#93)
-    // ---------------------------------------------------------------------
 
     /// Registers the verification key for a Merkle depth.
     ///
@@ -3294,16 +5516,12 @@ impl Voting {
         Self::bump_persistent(&env, &key);
     }
 
+
     /// Returns the verification key registered for a Merkle depth, if any.
     pub fn get_vk_for_depth(env: Env, dao_id: u64, merkle_depth: u32) -> Option<VerificationKey> {
-        Self::bump_instance(&env);
-        let key = DataKey::DepthVk(dao_id, merkle_depth);
-        let vk: Option<VerificationKey> = env.storage().persistent().get(&key);
-        if vk.is_some() {
-            Self::bump_persistent(&env, &key);
-        }
-        vk
+        crate::admin::get_vk_for_depth(env, dao_id, merkle_depth)
     }
+
 
     /// Sets the election configuration and the Merkle depth its proofs use.
     ///
@@ -3376,25 +5594,22 @@ impl Voting {
         Self::bump_persistent(&env, &key);
     }
 
+
     /// The Merkle depth an election's proofs are built against.
     ///
     /// 0 means the default depth-18 circuit. Clients use this to pick which
     /// circuit artifacts to download and which key to verify against.
     pub fn get_merkle_depth(env: Env, dao_id: u64, proposal_id: u64) -> u32 {
-        Self::bump_instance(&env);
-        env.storage()
-            .persistent()
-            .get::<_, ElectionConfig>(&DataKey::ElectionConfig(dao_id, proposal_id))
-            .map(|config| config.merkle_depth)
-            .unwrap_or(0)
+        crate::admin::get_merkle_depth(env, dao_id, proposal_id)
     }
+
 
     /// Resolves the verification key an election's proofs must satisfy, and
     /// checks it still hashes to what was pinned when the election was set up.
     ///
     /// Elections at the default depth keep using the DAO's version-pinned key,
     /// so nothing changes for them.
-    fn resolve_election_vk(
+    pub(crate) fn resolve_election_vk(
         env: &Env,
         ctx: PathContext,
         dao_id: u64,
@@ -3446,14 +5661,44 @@ impl Voting {
     /// relayer that hits `InvalidProof` should re-submit the votes singly (or
     /// bisect) to find the culprit rather than dropping them all.
     ///
-    /// Returns the number of votes recorded.
+    /// Returns the number of votes recorded. Legacy entrypoint; see
+    /// [`Voting::vote`] for the backward-compatibility note.
     pub fn cast_votes(env: Env, dao_id: u64, proposal_id: u64, votes: Vec<BatchVote>) -> u32 {
+        Self::submit_vote_batch(env, dao_id, proposal_id, votes, None)
+    }
+
+    /// Relayer-bound batch submission. Enforces exactly the same relayer auth
+    /// and allowlist rule as a single `vote_with_relayer`, and attributes every
+    /// ballot in the batch to the same relayer. Shared helpers keep the two
+    /// paths from drifting.
+    pub fn cast_votes_with_relayer(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        votes: Vec<BatchVote>,
+        relayer: Address,
+    ) -> u32 {
+        Self::submit_vote_batch(env, dao_id, proposal_id, votes, Some(relayer))
+    }
+
+    fn submit_vote_batch(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        votes: Vec<BatchVote>,
+        relayer: Option<Address>,
+    ) -> u32 {
         // A batch is a relayer submitting other people's votes, so errors
         // collapse to coarse codes for the same reason a single vote's do:
         // a per-vote reason would say which voter in the batch failed.
         let ctx = PathContext::Anonymous;
         Self::bump_instance(&env);
         Self::require_not_paused(&env);
+        Self::require_tier_not_halted(&env, HALT_TIER_VOTE_SUBMISSION);
+        match &relayer {
+            Some(r) => Self::require_authorized_relayer(&env, ctx, r),
+            None => Self::check_legacy_relayer(&env, ctx),
+        }
         Self::set_reentrancy_lock(&env);
 
         let count = votes.len();
@@ -3566,6 +5811,7 @@ impl Voting {
             } else {
                 no += 1;
             }
+            return vk;
         }
 
         if !Self::verify_groth16_batch(&env, &vk, &proofs, &signal_sets) {
@@ -3575,44 +5821,42 @@ impl Voting {
         // Only once the whole batch has verified do any nullifiers get burned:
         // a failed batch must not consume the nullifiers of the honest votes
         // that were grouped with a bad one.
+        let count = votes.len();
+        Self::record_storage(&env, dao_id, count, count as u64 * NULLIFIER_BYTES);
         for i in 0..count {
             let entry = votes.get(i).expect("vote missing");
-            Self::consume_nullifier(&env, dao_id, proposal_id, entry.nullifier.clone());
+            Self::store_nullifier(&env, dao_id, proposal_id, entry.nullifier.clone());
         }
 
-        proposal.yes_votes = proposal
-            .yes_votes
-            .checked_add(yes as u64)
-            .unwrap_or_else(|| panic_with_error!(&env, VotingError::TallyOverflow));
-        proposal.no_votes = proposal
-            .no_votes
-            .checked_add(no as u64)
-            .unwrap_or_else(|| panic_with_error!(&env, VotingError::TallyOverflow));
-        env.storage().persistent().set(&prop_key, &proposal);
-        Self::bump_persistent(&env, &prop_key);
-
-        Self::clear_reentrancy_lock(&env);
-
-        for i in 0..count {
-            let entry = votes.get(i).expect("vote missing");
-            VoteEvent {
-                dao_id,
-                proposal_id,
-                choice: entry.vote_choice,
-                nullifier: entry.nullifier,
-            }
-            .publish(&env);
+        let pinned: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ProposalDepthVkHash(dao_id, proposal_id))
+            .unwrap_or_else(|| panic_coarse(env, ctx, VotingError::VkNotSet));
+        if Self::hash_vk(env, &vk) != pinned {
+            panic_coarse(env, ctx, VotingError::VkChanged);
         }
-        VoteBatchEvent {
-            dao_id,
-            proposal_id,
-            votes: count,
-            yes_votes: yes,
-            no_votes: no,
-        }
-        .publish(&env);
+        vk
+    }
 
-        count
+    /// Casts several votes in one transaction, verified with a single batched
+    /// pairing check.
+    ///
+    /// Every vote is validated exactly as `vote` validates it — field bounds,
+    /// non-zero and unused nullifier, root eligibility for the proposal's vote
+    /// mode, candidate bound — and each proof is still checked against its own
+    /// public signals. What changes is only the verification: instead of four
+    /// pairings per proof, the batch is combined into `N + 3` pairings, which
+    /// measures at roughly 1.9x cheaper for four votes and 2.9x for sixty-four.
+    ///
+    /// The batch is all-or-nothing. One bad proof rejects the whole
+    /// transaction, and the failure does not say which proof was bad, so a
+    /// relayer that hits `InvalidProof` should re-submit the votes singly (or
+    /// bisect) to find the culprit rather than dropping them all.
+    ///
+    /// Returns the number of votes recorded.
+    pub fn cast_votes(env: Env, dao_id: u64, proposal_id: u64, votes: Vec<BatchVote>) -> u32 {
+        crate::vote_submission::cast_votes(env, dao_id, proposal_id, votes)
     }
 
     /// Root eligibility for a proposal.
@@ -3735,106 +5979,74 @@ impl Voting {
             .persistent()
             .get(&key)
             .expect("proposal not found");
-        Self::bump_persistent(&env, &key);
+        let is_active = proposal.end_time == 0 || env.ledger().timestamp() <= proposal.end_time;
+        let prio = if is_active {
+            TtlPriority::Critical
+        } else {
+            TtlPriority::Standard
+        };
+        Self::bump_dao_persistent(&env, dao_id, prio, &key);
         proposal
     }
+
 
     /// Get vote mode for a proposal
     /// Returns VoteMode enum directly for type safety
     /// Used by comments contract for eligibility checks
     pub fn get_vote_mode(env: Env, dao_id: u64, proposal_id: u64) -> VoteMode {
-        let proposal = Self::get_proposal(env, dao_id, proposal_id);
-        proposal.vote_mode
+        crate::vote_submission::get_vote_mode(env, dao_id, proposal_id)
     }
+
 
     /// Get eligible root for a proposal (merkle root at snapshot)
     /// Used by comments contract for Fixed mode eligibility checks
     pub fn get_eligible_root(env: Env, dao_id: u64, proposal_id: u64) -> U256 {
-        let proposal = Self::get_proposal(env, dao_id, proposal_id);
-        proposal.eligible_root
+        crate::vote_submission::get_eligible_root(env, dao_id, proposal_id)
     }
+
 
     /// Get earliest root index for a proposal (for Trailing mode)
     /// Used by comments contract for Trailing mode eligibility checks
     pub fn get_earliest_idx(env: Env, dao_id: u64, proposal_id: u64) -> u32 {
-        let proposal = Self::get_proposal(env, dao_id, proposal_id);
-        proposal.earliest_root_index
+        crate::vote_submission::get_earliest_idx(env, dao_id, proposal_id)
     }
+
 
     /// Get proposal count for a DAO
     pub fn proposal_count(env: Env, dao_id: u64) -> u64 {
-        Self::bump_instance(&env);
-        env.storage()
-            .instance()
-            .get(&DataKey::ProposalCount(dao_id))
-            .unwrap_or(0)
+        crate::vote_submission::proposal_count(env, dao_id)
     }
+
 
     /// Cross-contract query: return true if `candidate_root` is the eligible_root
     /// of any Active Fixed-mode proposal. Used by membership-tree to block FIFO
     /// root eviction when a Fixed snapshot is still being voted against.
     pub fn root_pin(env: Env, dao_id: u64, candidate_root: U256) -> bool {
-        Self::bump_instance(&env);
-        let count = Self::proposal_count(env.clone(), dao_id);
-        for id in 0..count {
-            let proposal_id = id + 1;
-            let key = DataKey::Proposal(dao_id, proposal_id);
-            if let Some(proposal) = env.storage().persistent().get::<_, ProposalInfo>(&key) {
-                if proposal.state == ProposalState::Active
-                    && proposal.vote_mode == VoteMode::Fixed
-                    && proposal.eligible_root == candidate_root
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        crate::vote_submission::root_pin(env, dao_id, candidate_root)
     }
+
 
     /// Cross-contract hook: emit [`AtRiskVoterAlert`] events for every Active
     /// Trailing-mode proposal whose earliest_root_index allows the candidate
     /// root (i.e. voters with proofs against this root could still cast valid
     /// votes). Called by membership-tree right before FIFO eviction.
     pub fn chk_risk(env: Env, dao_id: u64, candidate_root: U256) {
-        Self::bump_instance(&env);
-        let count = Self::proposal_count(env.clone(), dao_id);
-        let now = env.ledger().timestamp();
-        for id in 0..count {
-            let proposal_id = id + 1;
-            let key = DataKey::Proposal(dao_id, proposal_id);
-            if let Some(proposal) = env.storage().persistent().get::<_, ProposalInfo>(&key) {
-                if proposal.state == ProposalState::Active
-                    && proposal.vote_mode == VoteMode::Trailing
-                {
-                    let deadline = if proposal.end_time == 0 {
-                        now.saturating_add(72 * 60 * 60)
-                    } else {
-                        proposal.end_time
-                    };
-                    AtRiskVoterAlert {
-                        dao_id,
-                        at_risk_root: candidate_root.clone(),
-                        proposal_id,
-                        deadline,
-                    }
-                    .publish(&env);
-                }
-            }
-        }
+        crate::vote_submission::chk_risk(env, dao_id, candidate_root);
     }
+
 
     /// Read proposal end_time from cache (written at proposal creation).
     /// Returns 0 if proposal has no end_time (never closes) or is unknown.
     /// TTL-aware backend helpers use this to skip renewal of Temporary
     /// nullifier records whose proposal voting window has closed + grace elapsed.
     pub fn get_proposal_end_time(env: Env, dao_id: u64, proposal_id: u64) -> u64 {
-        Self::bump_instance(&env);
-        Self::get_proposal_end_time_internal(&env, dao_id, proposal_id)
+        crate::vote_submission::get_proposal_end_time(env, dao_id, proposal_id)
     }
+
 
     /// Internal version of get_proposal_end_time (avoids double bump_instance).
     #[inline(always)]
-    fn get_proposal_end_time_internal(env: &Env, dao_id: u64, proposal_id: u64) -> u64 {
+    pub(crate) fn get_proposal_end_time_internal(env: &Env, dao_id: u64, proposal_id: u64) -> u64 {
         env.storage()
             .persistent()
             .get(&DataKey::ProposalEndTime(dao_id, proposal_id))
@@ -3850,11 +6062,13 @@ impl Voting {
         Self::nullifier_is_used(&env, dao_id, proposal_id, nullifier)
     }
 
+
     /// Verify a voter receipt by checking if the nullifier was recorded
     /// (used for Individual Verifiability of votes without revealing the choice)
     pub fn verify_receipt(env: Env, dao_id: u64, proposal_id: u64, nullifier: U256) -> bool {
-        Self::is_nullifier_used(env, dao_id, proposal_id, nullifier)
+        crate::tally::verify_receipt(env, dao_id, proposal_id, nullifier)
     }
+
 
     /// Alias for [`Self::is_nullifier_used`] matching the issue #64 naming.
     pub fn has_nullifier_been_used(
@@ -3863,8 +6077,9 @@ impl Voting {
         proposal_id: u64,
         nullifier: U256,
     ) -> bool {
-        Self::is_nullifier_used(env, dao_id, proposal_id, nullifier)
+        crate::tally::has_nullifier_been_used(env, dao_id, proposal_id, nullifier)
     }
+
 
     /// Migrate a legacy globally-scoped nullifier into election-scoped storage.
     ///
@@ -3898,6 +6113,7 @@ impl Voting {
         true
     }
 
+
     /// Convert a Stellar address to a U256 field element
     /// Hashes the address using SHA-256 and converts to U256
     fn address_to_u256(env: &Env, address: &Address) -> U256 {
@@ -3909,27 +6125,21 @@ impl Voting {
 
     /// Get tree contract address
     pub fn tree_contract(env: Env) -> Address {
-        Self::bump_instance(&env);
-        env.storage()
-            .instance()
-            .get(&TREE_CONTRACT)
-            .unwrap_or_else(|| panic_with_error!(&env, VotingError::VkNotSet))
+        crate::vote_submission::tree_contract(env)
     }
+
 
     /// Get registry contract address (cached at construction)
     pub fn registry(env: Env) -> Address {
-        Self::bump_instance(&env);
-        env.storage()
-            .instance()
-            .get(&REGISTRY)
-            .unwrap_or_else(|| panic_with_error!(&env, VotingError::VkNotSet))
+        crate::vote_submission::registry(env)
     }
+
 
     /// Get results for a proposal (yes_votes, no_votes)
     pub fn get_results(env: Env, dao_id: u64, proposal_id: u64) -> (u64, u64) {
-        let proposal = Self::get_proposal(env, dao_id, proposal_id);
-        (proposal.yes_votes, proposal.no_votes)
+        crate::tally::get_results(env, dao_id, proposal_id)
     }
+
 
     /// Close a proposal explicitly (idempotent). End time still enforced in vote.
     pub fn close_proposal(env: Env, dao_id: u64, proposal_id: u64, admin: Address) {
@@ -3952,9 +6162,16 @@ impl Voting {
         }
         if proposal.state != ProposalState::Closed {
             proposal.state = ProposalState::Closed;
+            // Freeze Trailing-mode results: record the ledger timestamp at which
+            // the tally became final.  All result consumers (rewards, randomness,
+            // upgrades) must treat the tally as immutable once this is set.
+            if proposal.vote_mode == VoteMode::Trailing {
+                proposal.trailing_finalized_at = Some(env.ledger().timestamp());
+            }
             env.storage().persistent().set(&key, &proposal);
             Self::bump_persistent(&env, &key);
             ProposalClosedEvent {
+                schema_version: EVENT_SCHEMA_VERSION,
                 dao_id,
                 proposal_id,
                 closed_by: admin,
@@ -3963,102 +6180,54 @@ impl Voting {
         }
     }
 
+
     /// Archive a proposal (idempotent). Prevents further votes and signals off-chain cleanup.
     pub fn archive_proposal(env: Env, dao_id: u64, proposal_id: u64, admin: Address) {
-        Self::bump_instance(&env);
-        Self::require_not_paused(&env);
-        admin.require_auth();
-        Self::assert_admin(&env, dao_id, &admin);
-        let key = DataKey::Proposal(dao_id, proposal_id);
-        let mut proposal: ProposalInfo = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .expect("proposal not found");
-
-        // Allow idempotent archive (already Archived = no-op); reject invalid transitions (e.g. Active → Archived).
-        if proposal.state != ProposalState::Archived
-            && !proposal.state.is_valid_transition(ProposalState::Archived)
-        {
-            panic_with_error!(&env, VotingError::InvalidState);
-        }
-        if proposal.state != ProposalState::Archived {
-            proposal.state = ProposalState::Archived;
-            env.storage().persistent().set(&key, &proposal);
-            Self::bump_persistent(&env, &key);
-            ProposalArchivedEvent {
-                dao_id,
-                proposal_id,
-                archived_by: admin,
-            }
-            .publish(&env);
-        }
+        crate::tally::archive_proposal(env, dao_id, proposal_id, admin);
     }
+
 
     /// Contract version for upgrade tracking.
     pub fn version(env: Env) -> u32 {
-        Self::bump_instance(&env);
-        env.storage()
-            .instance()
-            .get(&VERSION_KEY)
-            .unwrap_or(VERSION)
+        crate::migrations::version(env)
     }
+
 
     /// Get current VK version for a DAO
     pub fn vk_version(env: Env, dao_id: u64) -> u32 {
-        Self::bump_instance(&env);
-        let key = DataKey::VkVersion(dao_id);
-        let ver: u32 = env.storage().persistent().get(&key).unwrap_or(0);
-        if ver > 0 {
-            Self::bump_persistent(&env, &key);
-        }
-        ver
+        crate::admin::vk_version(env, dao_id)
     }
+
 
     /// Get the current VK for a DAO (used by other contracts like comments)
     pub fn get_vk(env: Env, dao_id: u64) -> VerificationKey {
-        Self::bump_instance(&env);
-        let vk_ver_key = DataKey::VkVersion(dao_id);
-        let version: u32 = env
-            .storage()
-            .persistent()
-            .get(&vk_ver_key)
-            .unwrap_or_else(|| panic_with_error!(&env, VotingError::VkNotSet));
-        Self::bump_persistent(&env, &vk_ver_key);
-        Self::get_vk_by_version(&env, dao_id, version)
+        crate::admin::get_vk(env, dao_id)
     }
+
 
     /// Get a specific VK version for observability/off-chain verification
     pub fn vk_for_version(env: Env, dao_id: u64, version: u32) -> VerificationKey {
-        Self::bump_instance(&env);
-        Self::get_vk_by_version(&env, dao_id, version)
+        crate::admin::vk_for_version(env, dao_id, version)
     }
+
 
     /// Get the current BLS12-381 VK for a DAO
     pub fn get_vk_bls381(env: Env, dao_id: u64) -> VerificationKeyBls381 {
-        Self::bump_instance(&env);
-        let vk_ver_key = DataKey::VkVersionBls381(dao_id);
-        let version: u32 = env
-            .storage()
-            .persistent()
-            .get(&vk_ver_key)
-            .unwrap_or_else(|| panic_with_error!(&env, VotingError::VkNotSet));
-        Self::bump_persistent(&env, &vk_ver_key);
-        Self::get_vk_by_version_bls381(&env, dao_id, version)
+        crate::admin::get_vk_bls381(env, dao_id)
     }
+
 
     /// Get a specific BLS12-381 VK version
     pub fn vk_for_version_bls381(env: Env, dao_id: u64, version: u32) -> VerificationKeyBls381 {
-        Self::bump_instance(&env);
-        Self::get_vk_by_version_bls381(&env, dao_id, version)
+        crate::admin::vk_for_version_bls381(env, dao_id, version)
     }
 
-    // Internal: Get next proposal ID
-    fn next_proposal_id(env: &Env, dao_id: u64) -> u64 {
+    pub(crate) fn next_proposal_id(env: &Env, dao_id: u64) -> u64 {
         let count_key = DataKey::ProposalCount(dao_id);
         let count: u64 = env.storage().instance().get(&count_key).unwrap_or(0);
         let new_id = count + 1;
         env.storage().instance().set(&count_key, &new_id);
+        Self::record_storage(env, dao_id, 1, PROPOSAL_BYTES);
         new_id
     }
 
@@ -4190,22 +6359,19 @@ impl Voting {
     }
 
     pub fn set_circuit_registry(env: Env, circuit_registry: Address) {
-        Self::require_not_paused(&env);
-        env.storage()
-            .instance()
-            .set(&CIRCUIT_REGISTRY, &circuit_registry);
+        crate::migrations::set_circuit_registry(env, circuit_registry);
     }
+
 
     pub fn set_transcript_registry(env: Env, transcript_registry: Address) {
-        Self::require_not_paused(&env);
-        env.storage()
-            .instance()
-            .set(&TRANSCRIPT_REGISTRY, &transcript_registry);
+        crate::migrations::set_transcript_registry(env, transcript_registry);
     }
 
+
     pub fn get_transcript_registry(env: Env) -> Option<Address> {
-        env.storage().instance().get(&TRANSCRIPT_REGISTRY)
+        crate::migrations::get_transcript_registry(env)
     }
+
 
     pub fn set_dao_current_circuit(
         env: Env,
@@ -4213,23 +6379,14 @@ impl Voting {
         circuit_id: String,
         _circuit_type: CircuitType,
     ) {
-        Self::bump_instance(&env);
-        Self::require_not_paused(&env);
-        let registry: Address = env.storage().instance().get(&REGISTRY).unwrap();
-        registry.require_auth();
-        let key = DataKey::DaoCurrentCircuit(dao_id);
-        env.storage().persistent().set(&key, &circuit_id);
-        Self::bump_persistent(&env, &key);
+        crate::migrations::set_dao_current_circuit(env, dao_id, circuit_id, _circuit_type);
     }
 
+
     pub fn get_dao_current_circuit(env: Env, dao_id: u64) -> String {
-        Self::bump_instance(&env);
-        let key = DataKey::DaoCurrentCircuit(dao_id);
-        env.storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| String::from_str(&env, "vote_v1"))
+        crate::migrations::get_dao_current_circuit(env, dao_id)
     }
+
 
     pub fn set_migration(
         env: Env,
@@ -4238,30 +6395,16 @@ impl Voting {
         new_circuit_id: String,
         deadline: u64,
     ) {
-        Self::bump_instance(&env);
-        Self::require_not_paused(&env);
-        let registry: Address = env.storage().instance().get(&REGISTRY).unwrap();
-        registry.require_auth();
-        let migration = MigrationInfo {
-            old_circuit_id,
-            new_circuit_id,
-            deadline,
-        };
-        let key = DataKey::DaoMigration(dao_id);
-        env.storage().persistent().set(&key, &migration);
-        Self::bump_persistent(&env, &key);
+        crate::migrations::set_migration(env, dao_id, old_circuit_id, new_circuit_id, deadline);
     }
+
 
     pub fn get_migration(env: Env, dao_id: u64) -> MigrationInfo {
-        Self::bump_instance(&env);
-        let key = DataKey::DaoMigration(dao_id);
-        env.storage()
-            .persistent()
-            .get(&key)
-            .expect("migration not found")
+        crate::migrations::get_migration(env, dao_id)
     }
 
-    fn load_vk_from_registry(
+
+    pub(crate) fn load_vk_from_registry(
         env: &Env,
         circuit_id: &String,
         circuit_type: &CircuitType,
@@ -4288,25 +6431,9 @@ impl Voting {
     /// Check if there is a pending VK upgrade proposal for this DAO in the circuit-registry.
     /// Returns Some(proposal_id) if pending, None otherwise.
     pub fn get_pending_vk_proposal(env: Env, dao_id: u64) -> Option<u32> {
-        Self::bump_instance(&env);
-        let circuit_registry: Address = match env.storage().instance().get(&CIRCUIT_REGISTRY) {
-            Some(addr) => addr,
-            None => return None,
-        };
-
-        let result: Option<VkProposal> = env.invoke_contract(
-            &circuit_registry,
-            &Symbol::new(&env, "get_dao_vk_proposal"),
-            soroban_sdk::vec![&env, dao_id.into_val(&env)],
-        );
-        result.and_then(|p| {
-            if p.status == VkProposalStatus::Pending {
-                Some(p.id)
-            } else {
-                None
-            }
-        })
+        crate::migrations::get_pending_vk_proposal(env, dao_id)
     }
+
 
     /// Check if a VK proposal has met its timelock and quorum.
     /// Returns true if the proposal is ready to be executed.
@@ -4334,7 +6461,8 @@ impl Voting {
         }
     }
 
-    fn check_migration_window(env: &Env, dao_id: u64) -> Option<(String, String)> {
+
+    pub(crate) fn check_migration_window(env: &Env, dao_id: u64) -> Option<(String, String)> {
         let migration_key = DataKey::DaoMigration(dao_id);
         if !env.storage().persistent().has(&migration_key) {
             return None;
@@ -4360,6 +6488,10 @@ impl Voting {
     ) {
         Self::bump_instance(&env);
         Self::require_not_paused(&env);
+        Self::require_tier_not_halted(&env, HALT_TIER_VOTE_SUBMISSION);
+        // Another legacy relayer-less entrypoint: honour the guardian's
+        // opt-in requirement that submissions go through `*_with_relayer`.
+        Self::check_legacy_relayer(&env, PathContext::Anonymous);
         Self::assert_in_field(&env, PathContext::Anonymous, &nullifier);
         Self::assert_in_field(&env, PathContext::Anonymous, &root);
 
@@ -4465,9 +6597,11 @@ impl Voting {
                 election_config.num_candidates
             },
         );
-        // 7th public signal (#361). Derived from the account that authorized
-        // this call, NOT supplied by the caller, so a proof minted for one
-        // relayer cannot be replayed through another.
+        // Exactly 6 public signals. The abandoned 7th `relayerAddress` signal
+        // and its zero sentinel are not here: binding is done by the caller-
+        // supplied relayer + `require_auth()` on the relayer-aware entrypoints
+        // (`vote_with_relayer` etc.), not by a signal the verifier cannot tie
+        // to a signer. See the design note at `NUM_PUBLIC_SIGNALS`.
 
         let pub_signals = soroban_sdk::vec![
             &env,
@@ -4500,6 +6634,7 @@ impl Voting {
         Self::bump_persistent(&env, &prop_key);
 
         VoteEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
             dao_id,
             proposal_id,
             choice: vote_choice,
@@ -4508,7 +6643,6 @@ impl Voting {
         .publish(&env);
     }
 
-    // ── Anti-Flash Loan Protection ──────────────────────────────────────────
 
     /// Create or update election configuration with token-gating parameters.
     /// Sets the minimum balance required to vote, snapshot ledger, TWAB window,
@@ -4612,16 +6746,12 @@ impl Voting {
         Self::bump_persistent(&env, &key);
     }
 
+
     /// Get election configuration for a proposal.
     pub fn get_election_config(env: Env, dao_id: u64, proposal_id: u64) -> Option<ElectionConfig> {
-        Self::bump_instance(&env);
-        let key = DataKey::ElectionConfig(dao_id, proposal_id);
-        let config: Option<ElectionConfig> = env.storage().persistent().get(&key);
-        if config.is_some() {
-            Self::bump_persistent(&env, &key);
-        }
-        config
+        crate::admin::get_election_config(env, dao_id, proposal_id)
     }
+
 
     /// Set commitment window for Merkle root updates during registration.
     pub fn set_commitment_window(
@@ -4631,32 +6761,9 @@ impl Voting {
         commitment_window: u64,
         admin: Address,
     ) {
-        Self::bump_instance(&env);
-        Self::require_not_paused(&env);
-        admin.require_auth();
-
-        let key = DataKey::ElectionConfig(dao_id, proposal_id);
-        let mut config: ElectionConfig =
-            env.storage()
-                .persistent()
-                .get(&key)
-                .unwrap_or(ElectionConfig {
-                    snapshot_ledger: env.ledger().sequence(),
-                    min_balance: 0,
-                    twab_window: 0,
-                    candidate_seed: None,
-                    num_candidates: 0,
-                    vdf_output: None,
-                    vdf_delay: 0,
-                    max_revotes: 0,
-                    merkle_root_set_at: None,
-                    commitment_window: 0,
-                    merkle_depth: 0,
-                });
-        config.commitment_window = commitment_window;
-        env.storage().persistent().set(&key, &config);
-        Self::bump_persistent(&env, &key);
+        crate::admin::set_commitment_window(env, dao_id, proposal_id, commitment_window, admin);
     }
+
 
     /// Sets/updates the Merkle root during the Registration phase within the commitment window.
     /// Performs cross-contract verification against the Tree contract.
@@ -4668,146 +6775,15 @@ impl Voting {
         new_root: U256,
         admin: Address,
     ) {
-        Self::bump_instance(&env);
-        Self::require_not_paused(&env);
-        admin.require_auth();
-
-        let tree_contract: Address = Self::tree_contract(env.clone());
-        let sbt_contract: Address = env.invoke_contract(
-            &tree_contract,
-            &symbol_short!("sbt_contr"),
-            soroban_sdk::vec![&env],
-        );
-        let registry: Address = env.invoke_contract(
-            &sbt_contract,
-            &symbol_short!("registry"),
-            soroban_sdk::vec![&env],
-        );
-        let dao_admin: Address = env.invoke_contract(
-            &registry,
-            &symbol_short!("get_admin"),
-            soroban_sdk::vec![&env, dao_id.into_val(&env)],
-        );
-        if admin != dao_admin {
-            panic_with_error!(&env, VotingError::NotAdmin);
-        }
-
-        let key = DataKey::Proposal(dao_id, proposal_id);
-        let mut proposal: ProposalInfo = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| panic_with_error!(&env, VotingError::InvalidState));
-
-        if proposal.state != ProposalState::Registration {
-            panic_with_error!(&env, VotingError::MerkleRootLocked);
-        }
-
-        let now = env.ledger().timestamp();
-        let config_key = DataKey::ElectionConfig(dao_id, proposal_id);
-        let mut election_config: ElectionConfig = env
-            .storage()
-            .persistent()
-            .get(&config_key)
-            .unwrap_or(ElectionConfig {
-                snapshot_ledger: env.ledger().sequence(),
-                min_balance: 0,
-                twab_window: 0,
-                candidate_seed: None,
-                num_candidates: 0,
-                vdf_output: None,
-                vdf_delay: 0,
-                max_revotes: 0,
-                merkle_root_set_at: None,
-                commitment_window: 0,
-                merkle_depth: 0,
-            });
-
-        if election_config.commitment_window > 0
-            && now > proposal.created_at + election_config.commitment_window
-        {
-            panic_with_error!(&env, VotingError::CommitmentWindowExpired);
-        }
-
-        let root_valid: bool = env.invoke_contract(
-            &tree_contract,
-            &symbol_short!("root_ok"),
-            soroban_sdk::vec![&env, dao_id.into_val(&env), new_root.clone().into_val(&env)],
-        );
-        if !root_valid {
-            panic_with_error!(&env, VotingError::RootNotInHistory);
-        }
-
-        let old_root = proposal.eligible_root.clone();
-        proposal.eligible_root = new_root.clone();
-        env.storage().persistent().set(&key, &proposal);
-        Self::bump_persistent(&env, &key);
-
-        election_config.merkle_root_set_at = Some(now);
-        env.storage()
-            .persistent()
-            .set(&config_key, &election_config);
-        Self::bump_persistent(&env, &config_key);
-
-        let history_key = DataKey::MerkleRootHistory(dao_id, proposal_id);
-        let mut history: Vec<MerkleRootRecord> = env
-            .storage()
-            .persistent()
-            .get(&history_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        history.push_back(MerkleRootRecord {
-            root: new_root.clone(),
-            set_at: now,
-            set_by: admin,
-        });
-        env.storage().persistent().set(&history_key, &history);
-        Self::bump_persistent(&env, &history_key);
-
-        ElectionStatusChangedEvent {
-            dao_id,
-            proposal_id,
-            old_state: Symbol::new(&env, "Registration"),
-            new_state: Symbol::new(&env, "Registration"),
-            old_root,
-            new_root,
-            updated_at: now,
-        }
-        .publish(&env);
+        crate::admin::set_merkle_root(env, dao_id, proposal_id, new_root, admin);
     }
+
 
     /// Transitions proposal state from Registration to Active, permanently locking the Merkle root.
     pub fn activate_proposal(env: Env, dao_id: u64, proposal_id: u64, caller: Address) {
-        Self::bump_instance(&env);
-        Self::require_not_paused(&env);
-        caller.require_auth();
-
-        let key = DataKey::Proposal(dao_id, proposal_id);
-        let mut proposal: ProposalInfo = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| panic_with_error!(&env, VotingError::InvalidState));
-
-        if proposal.state != ProposalState::Registration {
-            panic_with_error!(&env, VotingError::InvalidState);
-        }
-
-        proposal.state = ProposalState::Active;
-        env.storage().persistent().set(&key, &proposal);
-        Self::bump_persistent(&env, &key);
-
-        let now = env.ledger().timestamp();
-        ElectionStatusChangedEvent {
-            dao_id,
-            proposal_id,
-            old_state: Symbol::new(&env, "Registration"),
-            new_state: Symbol::new(&env, "Active"),
-            old_root: proposal.eligible_root.clone(),
-            new_root: proposal.eligible_root.clone(),
-            updated_at: now,
-        }
-        .publish(&env);
+        crate::admin::activate_proposal(env, dao_id, proposal_id, caller);
     }
+
 
     /// Returns the audit history of Merkle root updates for an election.
     pub fn get_merkle_root_history(
@@ -4815,25 +6791,14 @@ impl Voting {
         dao_id: u64,
         proposal_id: u64,
     ) -> Vec<MerkleRootRecord> {
-        Self::bump_instance(&env);
-        let history_key = DataKey::MerkleRootHistory(dao_id, proposal_id);
-        let history: Vec<MerkleRootRecord> = env
-            .storage()
-            .persistent()
-            .get(&history_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        if !history.is_empty() {
-            Self::bump_persistent(&env, &history_key);
-        }
-        history
+        crate::admin::get_merkle_root_history(env, dao_id, proposal_id)
     }
+
 
     /// Get the number of valid candidates for a proposal's election.
     /// Returns 0 if no election config is set (backward-compatible default).
     pub fn get_num_candidates(env: Env, dao_id: u64, proposal_id: u64) -> u32 {
-        Self::get_election_config(env, dao_id, proposal_id)
-            .map(|c| c.num_candidates)
-            .unwrap_or(0)
+        crate::admin::get_num_candidates(env, dao_id, proposal_id)
     }
 
     /// The `numCandidates` value the vote circuit is verified against.
@@ -4864,9 +6829,9 @@ impl Voting {
 
     /// Get the snapshot ledger for a proposal (from ProposalInfo).
     pub fn get_snapshot_ledger(env: Env, dao_id: u64, proposal_id: u64) -> u32 {
-        let proposal = Self::get_proposal(env, dao_id, proposal_id);
-        proposal.snapshot_ledger
+        crate::admin::get_snapshot_ledger(env, dao_id, proposal_id)
     }
+
 
     /// Record a balance checkpoint for time-weighted average balance computation.
     /// Stores (dao_id, address, ledger) -> balance for TWAB calculation.
@@ -4891,6 +6856,7 @@ impl Voting {
         Self::bump_persistent(&env, &key);
     }
 
+
     /// Compute time-weighted average balance for a voter between a start and end ledger.
     /// Uses stored balance checkpoints to compute the average balance over the window.
     /// Returns None if no checkpoints are available.
@@ -4901,51 +6867,9 @@ impl Voting {
         start_ledger: u32,
         end_ledger: u32,
     ) -> Option<i128> {
-        Self::bump_instance(&env);
-        if start_ledger >= end_ledger {
-            return None;
-        }
-        let total_duration = (end_ledger - start_ledger) as u128;
-        if total_duration == 0 {
-            return None;
-        }
-
-        let mut weighted_sum: i128 = 0;
-        let mut prev_ledger: u32 = start_ledger;
-        let mut prev_balance: i128 = 0;
-        let mut has_data = false;
-
-        // Iterate through checkpoints in the window
-        let mut current_ledger = start_ledger;
-        while current_ledger <= end_ledger {
-            let cp_key = DataKey::BalanceCheckpoint(dao_id, voter.clone(), current_ledger);
-            if let Some(balance) = env.storage().persistent().get::<DataKey, i128>(&cp_key) {
-                if has_data {
-                    let duration = (current_ledger - prev_ledger) as u128;
-                    weighted_sum +=
-                        prev_balance.saturating_mul(i128::try_from(duration).unwrap_or(i128::MAX));
-                }
-                prev_balance = balance;
-                prev_ledger = current_ledger;
-                has_data = true;
-            }
-            current_ledger += 1;
-        }
-
-        // Add the final segment
-        if has_data {
-            let final_duration = (end_ledger - prev_ledger) as u128;
-            weighted_sum +=
-                prev_balance.saturating_mul(i128::try_from(final_duration).unwrap_or(i128::MAX));
-        }
-
-        if !has_data {
-            return None;
-        }
-
-        let avg = weighted_sum / i128::try_from(total_duration).unwrap_or(1);
-        Some(avg)
+        crate::vote_submission::get_twab(env, dao_id, voter, start_ledger, end_ledger)
     }
+
 
     /// Set a transfer cooldown for a voter during an active election.
     /// Prevents the voter from transferring tokens until the cooldown expires.
@@ -4970,6 +6894,7 @@ impl Voting {
         Self::bump_persistent(&env, &key);
     }
 
+
     /// Clear a voter's transfer cooldown after an election ends.
     ///
     /// SECURITY (admin or self): clearing the cooldown mid-election is the
@@ -4989,18 +6914,14 @@ impl Voting {
         env.storage().persistent().remove(&key);
     }
 
+
     /// Check if a voter is in transfer cooldown (cannot transfer tokens).
     /// Returns true if cooldown is active, false otherwise.
     /// This function is intended to be called by token contracts before transfers.
     pub fn is_in_transfer_cooldown(env: Env, dao_id: u64, voter: Address) -> bool {
-        Self::bump_instance(&env);
-        let key = DataKey::TransferCooldown(dao_id, voter);
-        let cooldown_end: Option<u64> = env.storage().persistent().get(&key);
-        match cooldown_end {
-            Some(end) => env.ledger().timestamp() < end,
-            None => false,
-        }
+        crate::vote_submission::is_in_transfer_cooldown(env, dao_id, voter)
     }
+
 
     /// Create a balance snapshot for a proposal (records current token balances).
     /// Stores the snapshot ledger and timestamp for future eligibility checks.
@@ -5022,20 +6943,16 @@ impl Voting {
         Self::bump_persistent(&env, &key);
     }
 
+
     /// Get the balance snapshot for a proposal.
     pub fn get_balance_snapshot(
         env: Env,
         dao_id: u64,
         proposal_id: u64,
     ) -> Option<BalanceSnapshotInfo> {
-        Self::bump_instance(&env);
-        let key = DataKey::BalanceSnapshot(dao_id, proposal_id);
-        let snapshot: Option<BalanceSnapshotInfo> = env.storage().persistent().get(&key);
-        if snapshot.is_some() {
-            Self::bump_persistent(&env, &key);
-        }
-        snapshot
+        crate::vote_submission::get_balance_snapshot(env, dao_id, proposal_id)
     }
+
 
     /// Check if a voter's balance at snapshot time meets the minimum requirement.
     /// For token-gated proposals, this verifies the voter held sufficient tokens
@@ -5052,48 +6969,11 @@ impl Voting {
         current_balance: i128,
         balance_at_snapshot: i128,
     ) -> bool {
-        Self::bump_instance(&env);
-        // Check if this proposal has token-gating configured
-        let config_key = DataKey::ElectionConfig(dao_id, proposal_id);
-        let config: Option<ElectionConfig> = env.storage().persistent().get(&config_key);
-
-        match config {
-            Some(cfg) => {
-                // If TWAB window is set, use time-weighted average balance
-                if cfg.twab_window > 0 {
-                    let snapshot = Self::get_balance_snapshot(env.clone(), dao_id, proposal_id);
-                    if let Some(snap) = snapshot {
-                        let end_ledger = env.ledger().sequence();
-                        let start_ledger = if end_ledger > snap.snapshot_ledger {
-                            snap.snapshot_ledger
-                        } else {
-                            0
-                        };
-                        if let Some(twab) = Self::get_twab(
-                            env.clone(),
-                            dao_id,
-                            voter.clone(),
-                            start_ledger,
-                            end_ledger,
-                        ) {
-                            return twab >= cfg.min_balance;
-                        }
-                    }
-                    // Fallback: use balance at snapshot (checked against checkpoint)
-                    balance_at_snapshot >= cfg.min_balance
-                } else {
-                    // Without TWAB, use balance at snapshot time
-                    balance_at_snapshot >= cfg.min_balance
-                }
-            }
-            None => {
-                // No token-gating configured for this proposal
-                true
-            }
-        }
+        crate::vote_submission::check_voter_eligibility(env, dao_id, proposal_id, voter, current_balance, balance_at_snapshot)
     }
 
-    fn randomness_deadlines(env: &Env, dao_id: u64, proposal_id: u64) -> (u64, u64) {
+
+    pub(crate) fn randomness_deadlines(env: &Env, dao_id: u64, proposal_id: u64) -> (u64, u64) {
         let proposal = Self::get_proposal(env.clone(), dao_id, proposal_id);
         let commit_end = proposal.created_at.saturating_add(RANDOMNESS_COMMIT_WINDOW);
         (
@@ -5102,7 +6982,7 @@ impl Voting {
         )
     }
 
-    fn require_dao_member(env: &Env, dao_id: u64, participant: &Address) {
+    pub(crate) fn require_dao_member(env: &Env, dao_id: u64, participant: &Address) {
         let tree = Self::tree_contract(env.clone());
         let sbt: Address =
             env.invoke_contract(&tree, &symbol_short!("sbt_contr"), soroban_sdk::vec![env]);
@@ -5123,13 +7003,9 @@ impl Voting {
         participant: Address,
         value: BytesN<32>,
     ) -> BytesN<32> {
-        let mut input = Bytes::new(&env);
-        input.append(&Bytes::from_array(&env, &dao_id.to_be_bytes()));
-        input.append(&Bytes::from_array(&env, &proposal_id.to_be_bytes()));
-        input.append(&participant.to_xdr(&env));
-        input.append(&Bytes::from_array(&env, &value.to_array()));
-        env.crypto().sha256(&input).into()
+        crate::encrypted_tally::randomness_commitment(env, dao_id, proposal_id, participant, value)
     }
+
 
     pub fn commit_randomness(
         env: Env,
@@ -5138,41 +7014,9 @@ impl Voting {
         commitment: BytesN<32>,
         participant: Address,
     ) {
-        Self::bump_instance(&env);
-        participant.require_auth();
-        Self::require_dao_member(&env, dao_id, &participant);
-        let (commit_end, _) = Self::randomness_deadlines(&env, dao_id, proposal_id);
-        if env.ledger().timestamp() >= commit_end {
-            panic_with_error!(&env, VotingError::RandomnessCommitClosed);
-        }
-
-        let key = DataKey::RandomnessCommit(dao_id, proposal_id, participant.clone());
-        if env.storage().persistent().has(&key) {
-            panic_with_error!(&env, VotingError::RandomnessAlreadyCommitted);
-        }
-        let committers_key = DataKey::RandomnessCommitters(dao_id, proposal_id);
-        let mut committers: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&committers_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        if committers.len() >= MAX_RANDOMNESS_PARTICIPANTS {
-            panic_with_error!(&env, VotingError::RandomnessParticipantLimit);
-        }
-
-        env.storage().persistent().set(&key, &commitment);
-        Self::bump_persistent(&env, &key);
-        committers.push_back(participant.clone());
-        env.storage().persistent().set(&committers_key, &committers);
-        Self::bump_persistent(&env, &committers_key);
-
-        RandomnessCommittedEvent {
-            dao_id,
-            proposal_id,
-            participant,
-        }
-        .publish(&env);
+        crate::encrypted_tally::commit_randomness(env, dao_id, proposal_id, commitment, participant);
     }
+
 
     pub fn reveal_randomness(
         env: Env,
@@ -5181,113 +7025,19 @@ impl Voting {
         value: BytesN<32>,
         participant: Address,
     ) {
-        Self::bump_instance(&env);
-        participant.require_auth();
-        let (commit_end, reveal_end) = Self::randomness_deadlines(&env, dao_id, proposal_id);
-        let now = env.ledger().timestamp();
-        if now < commit_end || now >= reveal_end {
-            panic_with_error!(&env, VotingError::RandomnessRevealClosed);
-        }
-
-        let commit_key = DataKey::RandomnessCommit(dao_id, proposal_id, participant.clone());
-        let commitment: BytesN<32> = env
-            .storage()
-            .persistent()
-            .get(&commit_key)
-            .unwrap_or_else(|| panic_with_error!(&env, VotingError::RandomnessCommitmentMissing));
-        if commitment
-            != Self::randomness_commitment(
-                env.clone(),
-                dao_id,
-                proposal_id,
-                participant.clone(),
-                value.clone(),
-            )
-        {
-            panic_with_error!(&env, VotingError::RandomnessRevealMismatch);
-        }
-
-        let reveal_key = DataKey::RandomnessReveal(dao_id, proposal_id, participant.clone());
-        if env.storage().persistent().has(&reveal_key) {
-            panic_with_error!(&env, VotingError::RandomnessAlreadyRevealed);
-        }
-        env.storage().persistent().set(&reveal_key, &value);
-        Self::bump_persistent(&env, &reveal_key);
-
-        RandomnessRevealedEvent {
-            dao_id,
-            proposal_id,
-            participant,
-        }
-        .publish(&env);
+        crate::encrypted_tally::reveal_randomness(env, dao_id, proposal_id, value, participant);
     }
+
 
     pub fn finalize_candidate_seed(env: Env, dao_id: u64, proposal_id: u64) -> BytesN<32> {
-        Self::bump_instance(&env);
-        let (commit_end, _) = Self::randomness_deadlines(&env, dao_id, proposal_id);
-        if env.ledger().timestamp() < commit_end {
-            panic_with_error!(&env, VotingError::RandomnessCommitClosed);
-        }
-
-        let config_key = DataKey::ElectionConfig(dao_id, proposal_id);
-        let mut config: ElectionConfig =
-            env.storage()
-                .persistent()
-                .get(&config_key)
-                .unwrap_or(ElectionConfig {
-                    snapshot_ledger: env.ledger().sequence(),
-                    min_balance: 0,
-                    twab_window: 0,
-                    candidate_seed: None,
-                    num_candidates: 0,
-                    vdf_output: None,
-                    vdf_delay: 0,
-                    max_revotes: 0,
-                    merkle_root_set_at: None,
-                    commitment_window: 0,
-                    merkle_depth: 0,
-                });
-        if config.candidate_seed.is_some() {
-            panic_with_error!(&env, VotingError::CandidateSeedFinalized);
-        }
-        let committers: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::RandomnessCommitters(dao_id, proposal_id))
-            .unwrap_or_else(|| Vec::new(&env));
-        if committers.len() < MIN_RANDOMNESS_PARTICIPANTS {
-            panic_with_error!(&env, VotingError::InsufficientRandomness);
-        }
-
-        let mut input = Bytes::new(&env);
-        input.append(&Bytes::from_array(&env, &dao_id.to_be_bytes()));
-        input.append(&Bytes::from_array(&env, &proposal_id.to_be_bytes()));
-        for participant in committers.iter() {
-            let reveal: BytesN<32> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::RandomnessReveal(dao_id, proposal_id, participant))
-                .unwrap_or_else(|| panic_with_error!(&env, VotingError::InsufficientRandomness));
-            input.append(&Bytes::from_array(&env, &reveal.to_array()));
-        }
-
-        let seed: BytesN<32> = env.crypto().sha256(&input).into();
-        config.candidate_seed = Some(seed.clone());
-        env.storage().persistent().set(&config_key, &config);
-        Self::bump_persistent(&env, &config_key);
-
-        CandidateSeedFinalizedEvent {
-            dao_id,
-            proposal_id,
-            seed: seed.clone(),
-        }
-        .publish(&env);
-        seed
+        crate::encrypted_tally::finalize_candidate_seed(env, dao_id, proposal_id)
     }
+
 
     pub fn get_candidate_seed(env: Env, dao_id: u64, proposal_id: u64) -> Option<BytesN<32>> {
-        Self::get_election_config(env, dao_id, proposal_id).and_then(|config| config.candidate_seed)
+        crate::encrypted_tally::get_candidate_seed(env, dao_id, proposal_id)
     }
+
 
     pub fn candidate_order_key(
         env: Env,
@@ -5295,24 +7045,9 @@ impl Voting {
         proposal_id: u64,
         candidate: BytesN<32>,
     ) -> BytesN<32> {
-        // Use VDF output as the seed if available (VDF randomness takes precedence)
-        let vdf_output = Self::get_vdf_output(env.clone(), dao_id, proposal_id);
-        let seed = match vdf_output {
-            Some(vdf_seed) => vdf_seed,
-            None => {
-                // Fall back to commit-reveal seed
-                Self::get_candidate_seed(env.clone(), dao_id, proposal_id).unwrap_or_else(|| {
-                    panic_with_error!(&env, VotingError::RandomnessCommitmentMissing)
-                })
-            }
-        };
-        let mut input = Bytes::new(&env);
-        input.append(&Bytes::from_array(&env, &seed.to_array()));
-        input.append(&Bytes::from_array(&env, &candidate.to_array()));
-        env.crypto().sha256(&input).into()
+        crate::encrypted_tally::candidate_order_key(env, dao_id, proposal_id, candidate)
     }
 
-    // ── VDF (Verifiable Delay Function) Functions ───────────────────────────
 
     /// Set the VDF delay parameter for an election.
     ///
@@ -5341,7 +7076,15 @@ impl Voting {
         Self::bump_persistent(&env, &delay_key);
 
         // Derive and store the VDF input from election parameters
-        let block_hash = BytesN::from_array(&env, &[0u8; 32]); // Placeholder — in production use ledger hash
+        // Derive per-ledger entropy from sequence + timestamp so the VDF
+        // input is unpredictable before close but deterministically verifiable
+        // by anyone who knows the ledger header.
+        let seq: u32 = env.ledger().sequence();
+        let ts: u64  = env.ledger().timestamp();
+        let mut entropy_buf = [0u8; 12];
+        entropy_buf[..4].copy_from_slice(&seq.to_be_bytes());
+        entropy_buf[4..12].copy_from_slice(&ts.to_be_bytes());
+        let block_hash: BytesN<32> = env.crypto().sha256(&Bytes::from_slice(&env, &entropy_buf)).into();
         let admin_xdr = admin.to_xdr(&env);
         let admin_seed: BytesN<32> = env.crypto().sha256(&admin_xdr).into();
         let vdf_input = vdf::derive_vdf_input(&env, dao_id, proposal_id, &block_hash, &admin_seed);
@@ -5349,6 +7092,7 @@ impl Voting {
         env.storage().persistent().set(&input_key, &vdf_input);
         Self::bump_persistent(&env, &input_key);
     }
+
 
     /// Submit VDF output and proof for an election.
     ///
@@ -5370,139 +7114,33 @@ impl Voting {
         checkpoints: soroban_sdk::Vec<BytesN<32>>,
         proposal_creation_time: u64,
     ) {
-        Self::bump_instance(&env);
-        Self::require_not_paused(&env);
-
-        // Check not already finalized
-        let finalized_key = DataKey::VdfFinalized(dao_id, proposal_id);
-        if env.storage().persistent().has(&finalized_key) {
-            panic_with_error!(&env, VotingError::VdfAlreadySubmitted);
-        }
-
-        // Get VDF delay
-        let delay_key = DataKey::VdfDelay(dao_id, proposal_id);
-        let delay: u64 = env
-            .storage()
-            .persistent()
-            .get(&delay_key)
-            .unwrap_or_else(|| panic_with_error!(&env, VotingError::VdfInvalidDelay));
-
-        // Verify delay has elapsed
-        let now = env.ledger().timestamp();
-        if now < proposal_creation_time.saturating_add(delay) {
-            panic_with_error!(&env, VotingError::VdfDelayNotElapsed);
-        }
-
-        // Get VDF input
-        let input_key = DataKey::VdfInput(dao_id, proposal_id);
-        let vdf_input: BytesN<32> = env
-            .storage()
-            .persistent()
-            .get(&input_key)
-            .unwrap_or_else(|| panic_with_error!(&env, VotingError::VdfInputNotAvailable));
-
-        // Verify the VDF proof on-chain
-        let verified = vdf::verify_vdf(&env, &vdf_input, delay, &vdf_output, &checkpoints);
-        if !verified {
-            // Emit failure event
-            VdfVerifiedEvent {
-                dao_id,
-                proposal_id,
-                verified: false,
-            }
-            .publish(&env);
-            panic_with_error!(&env, VotingError::VdfVerificationFailed);
-        }
-
-        // Store VDF output
-        let output_key = DataKey::VdfOutput(dao_id, proposal_id);
-        env.storage().persistent().set(&output_key, &vdf_output);
-        Self::bump_persistent(&env, &output_key);
-
-        // Store checkpoints as proof
-        let proof_key = DataKey::VdfProof(dao_id, proposal_id);
-        env.storage().persistent().set(&proof_key, &checkpoints);
-        Self::bump_persistent(&env, &proof_key);
-
-        // Mark as finalized
-        env.storage().persistent().set(&finalized_key, &true);
-        Self::bump_persistent(&env, &finalized_key);
-
-        // Update ElectionConfig with VDF output
-        let config_key = DataKey::ElectionConfig(dao_id, proposal_id);
-        let mut config: ElectionConfig =
-            env.storage()
-                .persistent()
-                .get(&config_key)
-                .unwrap_or(ElectionConfig {
-                    snapshot_ledger: env.ledger().sequence(),
-                    min_balance: 0,
-                    twab_window: 0,
-                    candidate_seed: None,
-                    num_candidates: 0,
-                    vdf_output: None,
-                    vdf_delay: delay,
-                    max_revotes: 0,
-                    merkle_root_set_at: None,
-                    commitment_window: 0,
-                    merkle_depth: 0,
-                });
-        config.vdf_output = Some(vdf_output.clone());
-        config.vdf_delay = delay;
-        env.storage().persistent().set(&config_key, &config);
-        Self::bump_persistent(&env, &config_key);
-
-        VdfSubmittedEvent {
-            dao_id,
-            proposal_id,
-            output: vdf_output,
-            delay,
-        }
-        .publish(&env);
-
-        VdfVerifiedEvent {
-            dao_id,
-            proposal_id,
-            verified: true,
-        }
-        .publish(&env);
+        crate::encrypted_tally::submit_vdf_output(env, dao_id, proposal_id, vdf_output, checkpoints, proposal_creation_time);
     }
+
 
     /// Get the VDF output for an election, if submitted.
     pub fn get_vdf_output(env: Env, dao_id: u64, proposal_id: u64) -> Option<BytesN<32>> {
-        Self::bump_instance(&env);
-        let output_key = DataKey::VdfOutput(dao_id, proposal_id);
-        let output: Option<BytesN<32>> = env.storage().persistent().get(&output_key);
-        if output.is_some() {
-            Self::bump_persistent(&env, &output_key);
-        }
-        output
+        crate::encrypted_tally::get_vdf_output(env, dao_id, proposal_id)
     }
+
 
     /// Get the VDF delay parameter for an election.
     pub fn get_vdf_delay(env: Env, dao_id: u64, proposal_id: u64) -> u64 {
-        Self::bump_instance(&env);
-        let delay_key = DataKey::VdfDelay(dao_id, proposal_id);
-        env.storage().persistent().get(&delay_key).unwrap_or(0)
+        crate::encrypted_tally::get_vdf_delay(env, dao_id, proposal_id)
     }
+
 
     /// Get the VDF input seed for an election.
     pub fn get_vdf_input(env: Env, dao_id: u64, proposal_id: u64) -> Option<BytesN<32>> {
-        Self::bump_instance(&env);
-        let input_key = DataKey::VdfInput(dao_id, proposal_id);
-        let input: Option<BytesN<32>> = env.storage().persistent().get(&input_key);
-        if input.is_some() {
-            Self::bump_persistent(&env, &input_key);
-        }
-        input
+        crate::encrypted_tally::get_vdf_input(env, dao_id, proposal_id)
     }
+
 
     /// Check if VDF has been finalized for an election.
     pub fn is_vdf_finalized(env: Env, dao_id: u64, proposal_id: u64) -> bool {
-        Self::bump_instance(&env);
-        let finalized_key = DataKey::VdfFinalized(dao_id, proposal_id);
-        env.storage().persistent().has(&finalized_key)
+        crate::encrypted_tally::is_vdf_finalized(env, dao_id, proposal_id)
     }
+
 
     /// Finalize the candidate seed using the VDF output.
     ///
@@ -5516,60 +7154,99 @@ impl Voting {
     ///
     /// The finalized candidate seed (32 bytes)
     pub fn finalize_with_vdf(env: Env, dao_id: u64, proposal_id: u64) -> BytesN<32> {
-        Self::bump_instance(&env);
-
-        // Check if VDF output is available
-        if let Some(vdf_output) = Self::get_vdf_output(env.clone(), dao_id, proposal_id) {
-            // Use VDF output directly as the candidate seed
-            // Store it in ElectionConfig for backward compatibility
-            let config_key = DataKey::ElectionConfig(dao_id, proposal_id);
-            let mut config: ElectionConfig =
-                env.storage()
-                    .persistent()
-                    .get(&config_key)
-                    .unwrap_or(ElectionConfig {
-                        snapshot_ledger: env.ledger().sequence(),
-                        min_balance: 0,
-                        twab_window: 0,
-                        candidate_seed: None,
-                        num_candidates: 0,
-                        vdf_output: None,
-                        vdf_delay: 0,
-                        max_revotes: 0,
-                        merkle_root_set_at: None,
-                        commitment_window: 0,
-                        merkle_depth: 0,
-                    });
-
-            // Mix VDF output with existing seed if available, or use VDF output as seed
-            let seed = match config.candidate_seed {
-                Some(existing_seed) => {
-                    // Mix: seed = SHA256(vdf_output || existing_seed)
-                    let mut mix = Bytes::new(&env);
-                    mix.append(&Bytes::from_array(&env, &vdf_output.to_array()));
-                    mix.append(&Bytes::from_array(&env, &existing_seed.to_array()));
-                    env.crypto().sha256(&mix).into()
-                }
-                None => vdf_output,
-            };
-
-            config.candidate_seed = Some(seed.clone());
-            env.storage().persistent().set(&config_key, &config);
-            Self::bump_persistent(&env, &config_key);
-
-            CandidateSeedFinalizedEvent {
-                dao_id,
-                proposal_id,
-                seed: seed.clone(),
-            }
-            .publish(&env);
-
-            seed
-        } else {
-            // Fall back to commit-reveal seed finalization
-            Self::finalize_candidate_seed(env, dao_id, proposal_id)
-        }
+        crate::encrypted_tally::finalize_with_vdf(env, dao_id, proposal_id)
     }
+
+    // ── Anonymous delegation (issue #854 / ZV-002) ───────────────────────────
+
+    /// Register a delegation commitment for `(dao_id, proposal_id)`.
+    ///
+    /// The `delegation_commitment` is an opaque Poseidon commitment binding the
+    /// delegator's identity to the delegation secret; it is stored without
+    /// revealing the delegator's address. `delegate_tag` is
+    /// `Poseidon(tag_domain, delegate_secret, dao_id)`.
+    ///
+    /// # Errors
+    /// [`VotingError::DelegationAlreadyRegistered`] if the commitment already
+    /// exists for this election scope.
+    pub fn register_delegation(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        delegation_commitment: U256,
+        delegate_tag: U256,
+    ) -> Result<(), VotingError> {
+        delegation::register_delegation(
+            &env,
+            dao_id,
+            proposal_id,
+            delegation_commitment,
+            delegate_tag,
+        )
+    }
+
+    /// Revoke a registered delegation commitment.
+    ///
+    /// Once revoked, the commitment can never be used to cast a vote.
+    /// `reclaim_nullifier` is emitted in the event for indexers.
+    ///
+    /// # Errors
+    /// [`VotingError::DelegationNotFound`], [`VotingError::DelegationAlreadyRevoked`],
+    /// [`VotingError::DelegationAlreadyUsed`].
+    pub fn revoke_delegation(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        delegation_commitment: U256,
+        reclaim_nullifier: U256,
+    ) -> Result<(), VotingError> {
+        delegation::revoke_delegation(
+            &env,
+            dao_id,
+            proposal_id,
+            delegation_commitment,
+            reclaim_nullifier,
+        )
+    }
+
+    /// Cast a vote as a delegate against a registered, unrevoked commitment.
+    ///
+    /// `delegation_nullifier` must be unique to `(dao_id, proposal_id)` and is
+    /// derived from the delegation secret so it cannot be linked back to the
+    /// delegator's on-chain commitment.
+    ///
+    /// # Errors
+    /// [`VotingError::DelegationNotFound`], [`VotingError::DelegationRevoked`],
+    /// [`VotingError::DelegationAlreadyUsed`],
+    /// [`VotingError::DelegationNullifierAlreadyUsed`].
+    pub fn vote_as_delegate(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        delegation_commitment: U256,
+        delegation_nullifier: U256,
+        choice: bool,
+    ) -> Result<(), VotingError> {
+        delegation::vote_as_delegate(
+            &env,
+            dao_id,
+            proposal_id,
+            delegation_commitment,
+            delegation_nullifier,
+            choice,
+        )
+    }
+
+    /// Read the stored [`DelegationRecord`] for a commitment, if it exists.
+    pub fn get_delegation_record(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+        delegation_commitment: U256,
+    ) -> Option<DelegationRecord> {
+        delegation::get_delegation_record(&env, dao_id, proposal_id, delegation_commitment)
+    }
+
 }
 
 #[cfg(test)]

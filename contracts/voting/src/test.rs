@@ -1,5 +1,8 @@
 use super::*;
-use soroban_sdk::{testutils::Address as _, testutils::Ledger as _, Env, String};
+use soroban_sdk::{
+    testutils::{Address as _, Events as _, Ledger as _},
+    Env, InvokeError, String,
+};
 
 // The crate is `#![no_std]`; `std::panic::catch_unwind` is needed so a single
 // test can assert that a call is rejected *and* then inspect the state it left
@@ -179,6 +182,16 @@ mod mock_registry {
 
     #[contractimpl]
     impl MockRegistry {
+        pub fn record_storage_footprint(
+            _env: Env,
+            _dao_id: u64,
+            _category: u32,
+            _entries: u32,
+            _bytes: u64,
+            _writer: Address,
+        ) {
+        }
+
         pub fn set_admin(env: Env, dao_id: u64, admin: Address) {
             env.storage()
                 .persistent()
@@ -295,12 +308,6 @@ mod mock_transcript_registry {
             env.storage()
                 .persistent()
                 .set(&DataKey::Attestation(transcript_hash, vk_hash), &attested);
-        }
-
-        pub fn set_attest_all(env: Env, attest_all: bool) {
-            env.storage()
-                .persistent()
-                .set(&DataKey::AttestAll(attest_all), &attest_all);
         }
 
         pub fn is_vk_attested(env: Env, vk_hash: BytesN<32>) -> bool {
@@ -3094,6 +3101,310 @@ fn test_non_guardian_cannot_pause() {
     VotingClient::new(&env, &voting_id).pause(&Address::generate(&env));
 }
 
+// ── Tiered emergency halt tests (ZV-114 / #954) ─────────────────────────────
+
+/// Set up a DAO with one member, a VK, and a proposal ready to vote on.
+/// Returns (env, client, guardian, member, proposal_id, nullifier, proof).
+fn setup_halt_vote_env() -> (
+    Env,
+    VotingClient<'static>,
+    Address,
+    Address,
+    u64,
+    U256,
+    Proof,
+) {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+
+    sbt_client.set_member(&1u64, &member, &true);
+    let root = U256::from_u32(&env, 12345);
+    tree_client.set_root(&1u64, &root);
+    registry_client.set_admin(&1u64, &admin);
+    client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let now = env.ledger().timestamp();
+    // Long enough to outlive a FAST_HALT_MAX_DURATION time jump in the
+    // expiry/ratification tests below, so those are actually exercising
+    // the halt gate rather than incidentally hitting VotingClosed.
+    let proposal_id = client.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Halt Test"),
+        &String::from_str(&env, ""),
+        &(now + FAST_HALT_MAX_DURATION * 3),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    let guardian = client.guardian();
+    let nullifier = U256::from_u32(&env, 424242);
+    let proof = create_dummy_proof(&env);
+    (env, client, guardian, member, proposal_id, nullifier, proof)
+}
+
+#[test]
+fn test_activate_halt_blocks_vote_submission_tier_only() {
+    let (env, client, guardian, _member, proposal_id, nullifier, proof) = setup_halt_vote_env();
+
+    client.activate_halt(
+        &HALT_TIER_VOTE_SUBMISSION,
+        &String::from_str(&env, "suspected exploit"),
+        &guardian,
+    );
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+    // A different, unhalted tier must remain unaffected.
+    assert!(!client.is_tier_halted(&HALT_TIER_TALLY_FINALIZATION));
+
+    let proposal = client.get_proposal(&1u64, &proposal_id);
+    let res = client.try_vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_fast_halt_expires_automatically_if_not_ratified() {
+    let (env, client, guardian, _member, proposal_id, nullifier, proof) = setup_halt_vote_env();
+
+    client.activate_halt(
+        &HALT_TIER_VOTE_SUBMISSION,
+        &String::from_str(&env, "temporary"),
+        &guardian,
+    );
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + FAST_HALT_MAX_DURATION);
+    assert!(!client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    // And voting actually works again - the gate, not just the getter, sees the expiry.
+    let proposal = client.get_proposal(&1u64, &proposal_id);
+    client.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+}
+
+#[test]
+fn test_fast_halt_resumed_early_by_its_activator() {
+    let (env, client, guardian, _member, proposal_id, nullifier, proof) = setup_halt_vote_env();
+
+    client.activate_halt(
+        &HALT_TIER_VOTE_SUBMISSION,
+        &String::from_str(&env, "false alarm"),
+        &guardian,
+    );
+    let resumed = client.resume_halt(&guardian);
+    assert!(resumed);
+    assert!(!client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    let proposal = client.get_proposal(&1u64, &proposal_id);
+    client.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+}
+
+#[test]
+fn test_fast_halt_cannot_be_resumed_by_a_non_activator() {
+    let (env, client, guardian, _member, _proposal_id, _nullifier, _proof) = setup_halt_vote_env();
+    client.activate_halt(
+        &HALT_TIER_VOTE_SUBMISSION,
+        &String::from_str(&env, "x"),
+        &guardian,
+    );
+
+    let someone_else = Address::generate(&env);
+    let res = client.try_resume_halt(&someone_else);
+    assert!(res.is_err());
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+}
+
+#[test]
+fn test_ratified_halt_survives_fast_expiry_and_requires_quorum_to_resume() {
+    let (env, client, guardian, _member, proposal_id, nullifier, proof) = setup_halt_vote_env();
+
+    let signer_a = Address::generate(&env);
+    let signer_b = Address::generate(&env);
+    let signer_c = Address::generate(&env);
+    client.set_halt_quorum(
+        &soroban_sdk::vec![&env, signer_a.clone(), signer_b.clone(), signer_c.clone()],
+        &2u32,
+        &guardian,
+    );
+
+    client.activate_halt(
+        &HALT_TIER_VOTE_SUBMISSION,
+        &String::from_str(&env, "under investigation"),
+        &guardian,
+    );
+
+    // One approval is not enough to ratify.
+    assert!(!client.ratify_halt(&signer_a));
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    // A second, distinct signer's approval ratifies it.
+    assert!(client.ratify_halt(&signer_b));
+
+    // Ratified: survives past what would have been the fast-halt expiry.
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + FAST_HALT_MAX_DURATION + 1);
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    let proposal = client.get_proposal(&1u64, &proposal_id);
+    let res = client.try_vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+    assert!(res.is_err());
+
+    // The original activator alone cannot resume a ratified halt.
+    let res = client.try_resume_halt(&guardian);
+    assert!(res.is_err());
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    // Quorum resume: one approval isn't enough either.
+    assert!(!client.resume_halt(&signer_a));
+    assert!(client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+    assert!(client.resume_halt(&signer_c));
+    assert!(!client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+
+    client.vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &proposal.eligible_root,
+        &proof,
+    );
+}
+
+#[test]
+fn test_halt_ratification_rejects_duplicate_and_unknown_signer() {
+    let (env, client, guardian, _member, _proposal_id, _nullifier, _proof) = setup_halt_vote_env();
+    let signer_a = Address::generate(&env);
+    let signer_b = Address::generate(&env);
+    client.set_halt_quorum(
+        &soroban_sdk::vec![&env, signer_a.clone(), signer_b.clone()],
+        &2u32,
+        &guardian,
+    );
+    client.activate_halt(
+        &HALT_TIER_VOTE_SUBMISSION,
+        &String::from_str(&env, "x"),
+        &guardian,
+    );
+
+    assert!(!client.ratify_halt(&signer_a));
+    let dup = client.try_ratify_halt(&signer_a);
+    assert!(dup.is_err());
+
+    let unknown = Address::generate(&env);
+    let res = client.try_ratify_halt(&unknown);
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_invalid_halt_tier_and_quorum_rejected() {
+    let (env, client, guardian, ..) = setup_halt_vote_env();
+
+    // Zero tiers / a bit outside the known mask.
+    assert!(client
+        .try_activate_halt(&0u32, &String::from_str(&env, "x"), &guardian)
+        .is_err());
+    assert!(client
+        .try_activate_halt(&0x8u32, &String::from_str(&env, "x"), &guardian)
+        .is_err());
+
+    // Threshold above signer count.
+    let signer_a = Address::generate(&env);
+    assert!(client
+        .try_set_halt_quorum(&soroban_sdk::vec![&env, signer_a], &2u32, &guardian)
+        .is_err());
+}
+
+#[test]
+fn test_treasury_execution_tier_has_no_gated_entrypoint_but_is_queryable() {
+    let (env, client, guardian, ..) = setup_halt_vote_env();
+    assert!(!client.is_tier_halted(&HALT_TIER_TREASURY_EXECUTION));
+    client.activate_halt(
+        &HALT_TIER_TREASURY_EXECUTION,
+        &String::from_str(&env, "pending review"),
+        &guardian,
+    );
+    assert!(client.is_tier_halted(&HALT_TIER_TREASURY_EXECUTION));
+    // Other tiers remain independently unaffected.
+    assert!(!client.is_tier_halted(&HALT_TIER_VOTE_SUBMISSION));
+}
+
+#[test]
+fn test_tally_finalization_tier_blocks_submit_recursive_tally() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    sbt_client.set_member(&1u64, &member, &true);
+    let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
+    tree_client.set_root(&1u64, &U256::from_u32(&env, 12345));
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry_client.set_admin(&1u64, &admin);
+    client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let dao_id = 1u64;
+    client.set_recursive_vk(&dao_id, &Bytes::from_slice(&env, &[1, 2, 3, 4]), &admin);
+    client.set_tally_vk(&dao_id, &create_dummy_vk(&env), &admin);
+
+    let end_time = env.ledger().timestamp() + 3600;
+    let prop_id = client.create_proposal(
+        &dao_id,
+        &String::from_str(&env, "Tally Halt Test"),
+        &String::from_str(&env, "ipfs://QmTest"),
+        &end_time,
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    let guardian = client.guardian();
+    client.activate_halt(
+        &HALT_TIER_TALLY_FINALIZATION,
+        &String::from_str(&env, "tally dispute"),
+        &guardian,
+    );
+
+    let proof = create_dummy_proof(&env);
+    let res = client.try_submit_recursive_tally(
+        &dao_id,
+        &prop_id,
+        &1000u64,
+        &650u64,
+        &350u64,
+        &U256::from_u32(&env, 0),
+        &proof,
+    );
+    assert!(res.is_err());
+}
+
 // ── Candidate index bounds tests ────────────────────────────────────────────
 
 #[test]
@@ -3480,6 +3791,227 @@ fn test_recursive_tally_submission() {
     assert_eq!(prop_info.yes_votes, 650);
     assert_eq!(prop_info.no_votes, 350);
     assert_eq!(prop_info.state, ProposalState::Closed);
+}
+
+// ============================================================================
+// Universal tally-semantics verification (ZV-112 / Issue #952, #699)
+// ============================================================================
+
+/// Create a `Registration`-state proposal, pin `semantics_id`/`semantics_version`
+/// on it, register a matching dummy VK, then activate it. Returns
+/// (env, client, admin, dao_id, proposal_id).
+fn setup_universal_tally_proposal(
+    semantics_id: u32,
+    semantics_version: u32,
+    num_public_signals: u32,
+) -> (Env, VotingClient<'static>, Address, u64, u64) {
+    let (env, voting_id, _tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    sbt_client.set_member(&1u64, &member, &true);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry_client.set_admin(&1u64, &admin);
+    client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let dao_id = 1u64;
+    let now = env.ledger().timestamp();
+    let proposal_id = client.create_proposal_in_registration(
+        &dao_id,
+        &String::from_str(&env, "Universal Tally Test Proposal"),
+        &String::from_str(&env, "ipfs://QmTest"),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+
+    client.set_proposal_semantics(
+        &dao_id,
+        &proposal_id,
+        &semantics_id,
+        &semantics_version,
+        &admin,
+    );
+    client.set_semantics_vk(
+        &dao_id,
+        &semantics_id,
+        &semantics_version,
+        &create_dummy_tally_vk(&env, num_public_signals),
+        &admin,
+    );
+    client.activate_proposal(&dao_id, &proposal_id, &admin);
+
+    (env, client, admin, dao_id, proposal_id)
+}
+
+#[test]
+fn test_universal_tally_yes_no_submission() {
+    let (env, client, _admin, dao_id, proposal_id) =
+        setup_universal_tally_proposal(SEMANTICS_YES_NO, 1, UNIVERSAL_TALLY_YES_NO_NUM_SIGNALS);
+
+    let proof = create_dummy_proof(&env);
+    let nullifier_acc = U256::from_u32(&env, 0);
+    client.submit_universal_tally(
+        &dao_id,
+        &proposal_id,
+        &SEMANTICS_YES_NO,
+        &1u32,
+        &10u64,
+        &6u64,
+        &4u64,
+        &0u64,
+        &0u64,
+        &nullifier_acc,
+        &proof,
+    );
+
+    let tally = client.get_universal_tally(&dao_id, &proposal_id).unwrap();
+    assert_eq!(tally.semantics_id, SEMANTICS_YES_NO);
+    assert_eq!(tally.yes_votes, 6);
+    assert_eq!(tally.no_votes, 4);
+
+    let prop_info = client.get_proposal(&dao_id, &proposal_id);
+    assert_eq!(prop_info.yes_votes, 6);
+    assert_eq!(prop_info.no_votes, 4);
+    assert_eq!(prop_info.state, ProposalState::Closed);
+}
+
+#[test]
+fn test_universal_tally_quadratic_submission() {
+    let (env, client, _admin, dao_id, proposal_id) = setup_universal_tally_proposal(
+        SEMANTICS_QUADRATIC,
+        1,
+        UNIVERSAL_TALLY_QUADRATIC_NUM_SIGNALS,
+    );
+
+    let proof = create_dummy_proof(&env);
+    let nullifier_acc = U256::from_u32(&env, 0);
+    client.submit_universal_tally(
+        &dao_id,
+        &proposal_id,
+        &SEMANTICS_QUADRATIC,
+        &1u32,
+        &3u64,
+        &0u64,
+        &0u64,
+        &14u64,
+        &0u64,
+        &nullifier_acc,
+        &proof,
+    );
+
+    let tally = client.get_universal_tally(&dao_id, &proposal_id).unwrap();
+    assert_eq!(tally.semantics_id, SEMANTICS_QUADRATIC);
+    assert_eq!(tally.total_credits_spent, 14);
+
+    // QV results do not feed the legacy yes/no fields.
+    let prop_info = client.get_proposal(&dao_id, &proposal_id);
+    assert_eq!(prop_info.yes_votes, 0);
+    assert_eq!(prop_info.no_votes, 0);
+}
+
+#[test]
+fn test_universal_tally_rejects_mismatched_semantics() {
+    let (env, client, _admin, dao_id, proposal_id) =
+        setup_universal_tally_proposal(SEMANTICS_YES_NO, 1, UNIVERSAL_TALLY_YES_NO_NUM_SIGNALS);
+
+    let proof = create_dummy_proof(&env);
+    let nullifier_acc = U256::from_u32(&env, 0);
+
+    // Proof declares QV even though the proposal is pinned to yes/no.
+    let res = client.try_submit_universal_tally(
+        &dao_id,
+        &proposal_id,
+        &SEMANTICS_QUADRATIC,
+        &1u32,
+        &3u64,
+        &0u64,
+        &0u64,
+        &14u64,
+        &0u64,
+        &nullifier_acc,
+        &proof,
+    );
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_universal_tally_rejects_cross_semantics_output_leakage() {
+    // Pinned + declared tuple both say yes/no, but the caller also smuggles
+    // in a non-zero QV output - must be rejected even though the tuple matches.
+    let (env, client, _admin, dao_id, proposal_id) =
+        setup_universal_tally_proposal(SEMANTICS_YES_NO, 1, UNIVERSAL_TALLY_YES_NO_NUM_SIGNALS);
+
+    let proof = create_dummy_proof(&env);
+    let nullifier_acc = U256::from_u32(&env, 0);
+    let res = client.try_submit_universal_tally(
+        &dao_id,
+        &proposal_id,
+        &SEMANTICS_YES_NO,
+        &1u32,
+        &10u64,
+        &6u64,
+        &4u64,
+        &999u64, // non-zero totalCreditsSpent under a yes/no tuple
+        &0u64,
+        &nullifier_acc,
+        &proof,
+    );
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_set_proposal_semantics_is_one_shot() {
+    let (_env, client, admin, dao_id, proposal_id) =
+        setup_universal_tally_proposal(SEMANTICS_YES_NO, 1, UNIVERSAL_TALLY_YES_NO_NUM_SIGNALS);
+
+    // Proposal was already activated by the fixture, so even a repeat call
+    // with the same tuple is now also rejected for being past Registration;
+    // this just confirms pinning is not silently idempotent either way.
+    let res =
+        client.try_set_proposal_semantics(&dao_id, &proposal_id, &SEMANTICS_YES_NO, &1u32, &admin);
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_submit_universal_tally_without_pinned_semantics_fails() {
+    let (env, voting_id, _tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let client = VotingClient::new(&env, &voting_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    sbt_client.set_member(&1u64, &member, &true);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry_client.set_admin(&1u64, &admin);
+    client.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let dao_id = 1u64;
+    let now = env.ledger().timestamp();
+    let proposal_id = client.create_proposal_in_registration(
+        &dao_id,
+        &String::from_str(&env, "No Semantics Pinned"),
+        &String::from_str(&env, "ipfs://QmTest"),
+        &(now + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+    client.activate_proposal(&dao_id, &proposal_id, &admin);
+
+    let proof = create_dummy_proof(&env);
+    let nullifier_acc = U256::from_u32(&env, 0);
+    let res = client.try_submit_universal_tally(
+        &dao_id,
+        &proposal_id,
+        &SEMANTICS_YES_NO,
+        &1u32,
+        &1u64,
+        &1u64,
+        &0u64,
+        &0u64,
+        &0u64,
+        &nullifier_acc,
+        &proof,
+    );
+    assert!(res.is_err());
 }
 
 // ============================================================================
@@ -5107,7 +5639,7 @@ fn test_effective_num_candidates_is_always_satisfiable() {
     assert_eq!(voting.get_effective_num_candidates(&1, &proposal_id), 2);
 
     // A configured value is passed through unchanged.
-    voting.set_election_config(&1, &proposal_id, &0, &0, &7);
+    voting.set_election_config(&1, &proposal_id, &0, &0, &7, &admin);
     assert_eq!(voting.get_num_candidates(&1, &proposal_id), 7);
     assert_eq!(voting.get_effective_num_candidates(&1, &proposal_id), 7);
 }
@@ -5124,4 +5656,471 @@ fn test_min_satisfiable_num_candidates_admits_a_binary_vote() {
             "voteChoice={choice} must be below the circuit's numCandidates bound"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Relayer binding (#361 / ZV-029)
+//
+// The proof's public signals stay at 6. These tests exercise the off-circuit
+// binding: caller-supplied relayer + require_auth(), the optional guardian
+// allowlist, submission-context attribution, single/batch parity and legacy
+// entrypoint compatibility.
+// ---------------------------------------------------------------------------
+
+/// Set up an election whose VK and proposal are ready for an anonymous vote.
+/// Returns (env, client, voting address, proposal id, eligible root).
+fn setup_relayer_election() -> (Env, VotingClient<'static>, Address, u64, U256) {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting = VotingClient::new(&env, &voting_id);
+    let registry = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let tree = mock_tree::MockTreeClient::new(&env, &tree_id);
+    let sbt = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let admin = Address::generate(&env);
+
+    sbt.set_member(&1u64, &member, &true);
+    registry.set_admin(&1u64, &admin);
+    let root = U256::from_u32(&env, 12345);
+    tree.set_root(&1u64, &root);
+    voting.set_vk(&1u64, &create_dummy_vk(&env), &admin);
+
+    let proposal_id = voting.create_proposal(
+        &1u64,
+        &String::from_str(&env, "Relayer binding"),
+        &String::from_str(&env, ""),
+        &(env.ledger().timestamp() + 3600),
+        &member,
+        &VoteMode::Fixed,
+    );
+    let eligible_root = voting.get_proposal(&1u64, &proposal_id).eligible_root;
+    (env, voting, voting_id, proposal_id, eligible_root)
+}
+
+/// Assert that a `try_*` call failed with a specific contract error. The
+/// generated client's error type is `Result<Error, InvokeError>`; convert the
+/// expected `VotingError` discriminant to the `Error` the host reports.
+fn is_contract_error<T>(
+    result: &Result<
+        Result<T, soroban_sdk::ConversionError>,
+        Result<soroban_sdk::Error, InvokeError>,
+    >,
+    expected: VotingError,
+) -> bool {
+    match result {
+        Err(Ok(err)) => *err == soroban_sdk::Error::from_contract_error(expected as u32),
+        _ => false,
+    }
+}
+
+/// `#[contractevent]` publishes non-topic fields as a map keyed by field name.
+/// True when that map contains the given address as a value.
+fn event_data_contains_address(
+    event: &soroban_sdk::xdr::ContractEvent,
+    address: &Address,
+) -> bool {
+    if let soroban_sdk::xdr::ContractEventBody::V0(body) = &event.body {
+        let target: soroban_sdk::xdr::ScVal = address.clone().into();
+        if let soroban_sdk::xdr::ScVal::Map(Some(entries)) = &body.data {
+            return entries.iter().any(|entry| entry.val == target);
+        }
+    }
+    false
+}
+
+/// Number of non-topic fields in a `contractevent` map (0 when not a map).
+fn event_data_field_count(event: &soroban_sdk::xdr::ContractEvent) -> usize {
+    if let soroban_sdk::xdr::ContractEventBody::V0(body) = &event.body {
+        if let soroban_sdk::xdr::ScVal::Map(Some(entries)) = &body.data {
+            return entries.len() as usize;
+        }
+    }
+    0
+}
+
+#[test]
+fn test_relayer_auth_required() {
+    let (env, voting, _voting_id, proposal_id, root) = setup_relayer_election();
+    let relayer = Address::generate(&env);
+
+    // Setup auth was mocked; remove every authorization entry so even a
+    // well-formed relayer cannot satisfy `relayer.require_auth()`.
+    env.set_auths(&[] as &[soroban_sdk::xdr::SorobanAuthorizationEntry]);
+    let result = voting.try_vote_with_relayer(
+        &1u64,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 1001),
+        &root,
+        &create_dummy_proof(&env),
+        &relayer,
+    );
+    assert!(
+        result.is_err(),
+        "a relayer that did not sign must not be able to submit"
+    );
+}
+
+#[test]
+fn test_unauthorized_relayer_rejected() {
+    let (env, voting, _voting_id, proposal_id, root) = setup_relayer_election();
+    let guardian = voting.guardian();
+    let allowed = Address::generate(&env);
+    let intruder = Address::generate(&env);
+
+    voting.add_relayer(&guardian, &allowed);
+    assert!(voting.is_relayer_set_configured());
+    assert!(voting.is_authorized_relayer(&allowed));
+    assert!(!voting.is_authorized_relayer(&intruder));
+
+    // Auth is mocked for both, so the only thing rejecting the intruder is
+    // the allowlist check in the shared helper.
+    let result = voting.try_vote_with_relayer(
+        &1u64,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 1002),
+        &root,
+        &create_dummy_proof(&env),
+        &intruder,
+    );
+    assert!(is_contract_error(
+        &result,
+        VotingError::InvalidRelayerAddress
+    ));
+}
+
+#[test]
+fn test_relayer_attribution_event_emitted_without_voter_identity() {
+    let (env, voting, voting_id, proposal_id, root) = setup_relayer_election();
+    let relayer = Address::generate(&env);
+    let nullifier = U256::from_u32(&env, 1003);
+
+    voting.vote_with_relayer(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &root,
+        &create_dummy_proof(&env),
+        &relayer,
+    );
+    // `Events::all()` only sees the last invocation, so capture the log here
+    // before making any further contract calls.
+    let contract_events = env.events().all().filter_by_contract(&voting_id);
+
+    assert_eq!(voting.get_proposal(&1u64, &proposal_id).yes_votes, 1);
+    assert!(voting.is_nullifier_used(&1u64, &proposal_id, &nullifier));
+
+    let attributed = contract_events
+        .events()
+        .iter()
+        .filter(|event| event_data_contains_address(event, &relayer))
+        .count();
+    assert_eq!(
+        attributed, 1,
+        "one relayer attribution event for the submission"
+    );
+
+    // The event carries exactly (nullifier, relayer, path) as data — no voter
+    // address, secret, salt, blinding factor or commitment is published.
+    let event = contract_events
+        .events()
+        .iter()
+        .find(|event| event_data_contains_address(event, &relayer))
+        .expect("attribution event");
+    assert_eq!(
+        event_data_field_count(event),
+        3,
+        "attribution has only nullifier, relayer and path"
+    );
+}
+
+#[test]
+fn test_batch_relayer_parity() {
+    let (env, voting, _voting_id, proposal_id, root) = setup_relayer_election();
+    let guardian = voting.guardian();
+    let allowed = Address::generate(&env);
+    let intruder = Address::generate(&env);
+    voting.add_relayer(&guardian, &allowed);
+
+    let make_vote = |offset: u32, choice: bool| BatchVote {
+        vote_choice: choice,
+        nullifier: U256::from_u32(&env, 2000 + offset),
+        root: root.clone(),
+        proof: create_dummy_proof(&env),
+    };
+    // MAX_BATCH_SIZE is 1 on this build (BN254 pairing metering), so a single
+    // ballot is the largest permitted batch. It still exercises the exact
+    // shared helper used by the single-vote path.
+    let votes = soroban_sdk::vec![&env, make_vote(1, true)];
+
+    // Same helper as the single path rejects the unauthorized relayer.
+    let rejected = voting.try_cast_votes_with_relayer(&1u64, &proposal_id, &votes, &intruder);
+    assert!(is_contract_error(
+        &rejected,
+        VotingError::InvalidRelayerAddress
+    ));
+    assert_eq!(voting.get_proposal(&1u64, &proposal_id).yes_votes, 0);
+
+    // The authorized relayer succeeds and attributes every ballot.
+    let count = voting.cast_votes_with_relayer(&1u64, &proposal_id, &votes, &allowed);
+    assert_eq!(count, 1);
+    // Capture events before any further contract call: `Events::all()` only
+    // returns events from the most recent invocation.
+    let batch_events = env.events().all();
+    let attributed = batch_events
+        .events()
+        .iter()
+        .filter(|event| event_data_contains_address(event, &allowed))
+        .count();
+    assert_eq!(attributed, 1, "one attribution event per batched ballot");
+
+    let proposal = voting.get_proposal(&1u64, &proposal_id);
+    assert_eq!(proposal.yes_votes, 1);
+    assert_eq!(proposal.no_votes, 0);
+}
+
+#[test]
+fn test_relayer_rotation_behavior() {
+    let (env, voting, _voting_id, proposal_id, root) = setup_relayer_election();
+    let guardian = voting.guardian();
+    let old = Address::generate(&env);
+    let new = Address::generate(&env);
+
+    voting.add_relayer(&guardian, &old);
+    assert!(voting.is_relayer_set_configured());
+
+    // Rotation is atomic: old loses, new gains in the same transaction.
+    voting.rotate_relayer(&guardian, &old, &new);
+    assert!(!voting.is_authorized_relayer(&old));
+    assert!(voting.is_authorized_relayer(&new));
+
+    let rejected = voting.try_vote_with_relayer(
+        &1u64,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 1004),
+        &root,
+        &create_dummy_proof(&env),
+        &old,
+    );
+    assert!(is_contract_error(
+        &rejected,
+        VotingError::InvalidRelayerAddress
+    ));
+
+    voting.vote_with_relayer(
+        &1u64,
+        &proposal_id,
+        &true,
+        &U256::from_u32(&env, 1005),
+        &root,
+        &create_dummy_proof(&env),
+        &new,
+    );
+
+    // Removing the last member deactivates the set: any signing relayer works.
+    voting.remove_relayer(&guardian, &new);
+    assert!(!voting.is_relayer_set_configured());
+    let anyone = Address::generate(&env);
+    voting.vote_with_relayer(
+        &1u64,
+        &proposal_id,
+        &false,
+        &U256::from_u32(&env, 1006),
+        &root,
+        &create_dummy_proof(&env),
+        &anyone,
+    );
+}
+
+#[test]
+fn test_legacy_entrypoint_relayer_opt_in() {
+    let (env, voting, _voting_id, proposal_id, root) = setup_relayer_election();
+    let guardian = voting.guardian();
+    let relayer = Address::generate(&env);
+    let nullifier = U256::from_u32(&env, 1007);
+
+    assert!(!voting.require_relayer_on_legacy());
+    voting.set_require_relayer_on_legacy(&guardian, &true);
+    assert!(voting.require_relayer_on_legacy());
+
+    let rejected = voting.try_vote(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &root,
+        &create_dummy_proof(&env),
+    );
+    assert!(is_contract_error(&rejected, VotingError::RelayerRequired));
+
+    // The relayer-aware entrypoint is unaffected by the policy.
+    voting.vote_with_relayer(
+        &1u64,
+        &proposal_id,
+        &true,
+        &nullifier,
+        &root,
+        &create_dummy_proof(&env),
+        &relayer,
+    );
+    assert!(voting.is_nullifier_used(&1u64, &proposal_id, &nullifier));
+}
+
+// ── Anonymous delegation tests (issue #854 / ZV-002) ─────────────────────────
+
+fn make_u256(env: &Env, v: u128) -> U256 {
+    U256::from_u128(env, v)
+}
+
+fn setup_delegation_env() -> (Env, Address) {
+    let (env, voting_id, _, _, _, _) = setup_env_with_registry();
+    (env, voting_id)
+}
+
+#[test]
+fn delegation_register_stores_record() {
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0001);
+    let delegate_tag = make_u256(&env, 0xDEAD_BEEF);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("register should succeed");
+
+    let record = voting.get_delegation_record(&1, &1, &commitment);
+    assert!(record.is_some());
+    let r = record.unwrap();
+    assert!(!r.revoked);
+    assert!(!r.used);
+    assert_eq!(r.delegate_tag, delegate_tag);
+}
+
+#[test]
+fn delegation_duplicate_registration_fails() {
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0002);
+    let delegate_tag = make_u256(&env, 0xDEAD_0001);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("first registration should succeed");
+
+    let result = voting.try_register_delegation(&1, &1, &commitment, &delegate_tag);
+    assert!(result.is_err(), "duplicate registration must be rejected");
+}
+
+#[test]
+fn delegation_revoke_blocks_vote() {
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0003);
+    let delegate_tag = make_u256(&env, 0xDEAD_0002);
+    let reclaim_nullifier = make_u256(&env, 0xBEEF_0001);
+    let vote_nullifier = make_u256(&env, 0xBEEF_0002);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("register");
+
+    voting
+        .revoke_delegation(&1, &1, &commitment, &reclaim_nullifier)
+        .expect("revoke should succeed");
+
+    let record = voting.get_delegation_record(&1, &1, &commitment).unwrap();
+    assert!(record.revoked, "record must be marked revoked");
+
+    let result = voting.try_vote_as_delegate(&1, &1, &commitment, &vote_nullifier, &true);
+    assert!(result.is_err(), "vote on revoked commitment must fail");
+}
+
+#[test]
+fn delegation_vote_marks_used_and_prevents_replay() {
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0004);
+    let delegate_tag = make_u256(&env, 0xDEAD_0003);
+    let nullifier = make_u256(&env, 0xBEEF_0010);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("register");
+
+    voting
+        .vote_as_delegate(&1, &1, &commitment, &nullifier, &true)
+        .expect("first vote should succeed");
+
+    let record = voting.get_delegation_record(&1, &1, &commitment).unwrap();
+    assert!(record.used, "commitment must be marked used after vote");
+
+    // Replay with same nullifier must fail.
+    let result = voting.try_vote_as_delegate(&1, &1, &commitment, &nullifier, &false);
+    assert!(result.is_err(), "nullifier replay must be rejected");
+}
+
+#[test]
+fn delegation_double_spend_different_nullifier_blocked() {
+    // A second vote_as_delegate call with a *different* nullifier should still
+    // fail because the commitment is already marked `used`.
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0005);
+    let delegate_tag = make_u256(&env, 0xDEAD_0004);
+    let nullifier_a = make_u256(&env, 0xBEEF_0020);
+    let nullifier_b = make_u256(&env, 0xBEEF_0021);
+
+    voting
+        .register_delegation(&1, &1, &commitment, &delegate_tag)
+        .expect("register");
+    voting
+        .vote_as_delegate(&1, &1, &commitment, &nullifier_a, &true)
+        .expect("first vote");
+
+    let result = voting.try_vote_as_delegate(&1, &1, &commitment, &nullifier_b, &true);
+    assert!(result.is_err(), "double-spend with new nullifier must fail");
+}
+
+#[test]
+fn delegation_revocation_race_revoke_before_vote() {
+    // Simulate the race: delegator revokes, then delegate tries to vote.
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment = make_u256(&env, 0xABCD_0006);
+    let delegate_tag = make_u256(&env, 0xDEAD_0005);
+    let reclaim = make_u256(&env, 0xBEEF_0030);
+    let vote_null = make_u256(&env, 0xBEEF_0031);
+
+    voting.register_delegation(&1, &2, &commitment, &delegate_tag).expect("register");
+    // Delegator revokes on proposal 2.
+    voting.revoke_delegation(&1, &2, &commitment, &reclaim).expect("revoke");
+    // Delegate attempt to vote on the same proposal fails.
+    assert!(voting.try_vote_as_delegate(&1, &2, &commitment, &vote_null, &true).is_err());
+}
+
+#[test]
+fn delegation_nullifier_scoped_to_proposal() {
+    // A nullifier spent on proposal 1 must not block voting on proposal 2
+    // (commitments are per-proposal, so they are independent records).
+    let (env, voting_id) = setup_delegation_env();
+    let voting = VotingClient::new(&env, &voting_id);
+
+    let commitment_p1 = make_u256(&env, 0xABCD_0010);
+    let commitment_p2 = make_u256(&env, 0xABCD_0011);
+    let tag = make_u256(&env, 0xDEAD_0010);
+    let nullifier = make_u256(&env, 0xBEEF_0040);
+
+    voting.register_delegation(&1, &1, &commitment_p1, &tag).expect("register p1");
+    voting.register_delegation(&1, &2, &commitment_p2, &tag).expect("register p2");
+
+    voting.vote_as_delegate(&1, &1, &commitment_p1, &nullifier, &true).expect("vote p1");
+    // Voting on a different proposal with its own commitment succeeds independently.
+    voting.vote_as_delegate(&1, &2, &commitment_p2, &nullifier, &false).expect("vote p2 must succeed");
 }

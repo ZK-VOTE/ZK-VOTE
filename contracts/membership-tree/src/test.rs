@@ -17,6 +17,25 @@ mod mock_registry {
 
     #[contractimpl]
     impl MockRegistry {
+        pub fn record_storage_footprint(
+            _env: Env,
+            _dao_id: u64,
+            _category: u32,
+            _entries: u32,
+            _bytes: u64,
+            _writer: Address,
+        ) {
+        }
+
+        pub fn release_storage_footprint(
+            _env: Env,
+            _dao_id: u64,
+            _category: u32,
+            _bytes: u64,
+            _writer: Address,
+        ) {
+        }
+
         pub fn set_admin(env: Env, dao_id: u64, admin: Address) {
             env.storage()
                 .persistent()
@@ -58,6 +77,10 @@ mod mock_sbt {
         pub fn set_member(env: Env, dao_id: u64, member: Address, has: bool) {
             let key = DataKey::Member(dao_id, member);
             env.storage().persistent().set(&key, &has);
+        }
+
+        pub fn revoke(env: Env, dao_id: u64, member: Address, _admin: Address) {
+            Self::set_member(env, dao_id, member, false);
         }
 
         pub fn has(env: Env, dao_id: u64, of: Address) -> bool {
@@ -614,6 +637,120 @@ fn test_registration_cooldown_is_per_member_and_per_dao() {
     assert_eq!(next_index, 2);
 }
 
+// ── Commit-reveal registration (anti-front-running) ────────────────────────
+
+fn setup_tree_with_member() -> (Env, Address, Address, Address, Address, Address) {
+    let (env, tree_id, sbt_id, registry_id, admin) = setup_env();
+    let tree_client = MembershipTreeClient::new(&env, &tree_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let member = Address::generate(&env);
+
+    registry_client.set_admin(&1u64, &admin);
+    tree_client.init_tree(&1u64, &5u32, &Symbol::new(&env, "BN254"), &admin);
+    sbt_client.set_member(&1u64, &member, &true);
+    (env, tree_id, sbt_id, registry_id, admin, member)
+}
+
+#[test]
+fn test_commit_reveal_registration_hides_then_inserts() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, tree_id, _sbt_id, _registry_id, _admin, member) = setup_tree_with_member();
+    let tree_client = MembershipTreeClient::new(&env, &tree_id);
+
+    let commitment = U256::from_u32(&env, 424242);
+    let salt = BytesN::from_array(&env, &[7u8; 32]);
+    let commit_hash = tree_client.hash_registration(&commitment, &salt);
+
+    tree_client.commit_registration(&1u64, &commit_hash, &member);
+    let pending = tree_client.pending_registration(&1u64, &member).unwrap();
+    assert_eq!(pending.commitment_hash, commit_hash);
+    // The tree is untouched until reveal.
+    let (_, next_index, _) = tree_client.get_tree_info(&1u64);
+    assert_eq!(next_index, 0);
+
+    env.ledger().with_mut(|li| li.sequence_number += 1);
+    tree_client.reveal_registration(&1u64, &commitment, &salt, &member);
+
+    let (_, next_index_after, _) = tree_client.get_tree_info(&1u64);
+    assert_eq!(next_index_after, 1);
+    assert_eq!(tree_client.get_leaf_index(&1u64, &commitment), 0);
+    assert!(tree_client.pending_registration(&1u64, &member).is_none());
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_commit_reveal_same_ledger_fails() {
+    let (env, tree_id, _sbt_id, _registry_id, _admin, member) = setup_tree_with_member();
+    let tree_client = MembershipTreeClient::new(&env, &tree_id);
+    let commitment = U256::from_u32(&env, 777);
+    let salt = BytesN::from_array(&env, &[9u8; 32]);
+    let commit_hash = tree_client.hash_registration(&commitment, &salt);
+    tree_client.commit_registration(&1u64, &commit_hash, &member);
+    tree_client.reveal_registration(&1u64, &commitment, &salt, &member);
+}
+
+#[test]
+#[should_panic(expected = "HostError")]
+fn test_commit_reveal_wrong_salt_fails() {
+    use soroban_sdk::testutils::Ledger as _;
+    let (env, tree_id, _sbt_id, _registry_id, _admin, member) = setup_tree_with_member();
+    let tree_client = MembershipTreeClient::new(&env, &tree_id);
+    let commitment = U256::from_u32(&env, 888);
+    let salt = BytesN::from_array(&env, &[1u8; 32]);
+    let wrong_salt = BytesN::from_array(&env, &[2u8; 32]);
+    let commit_hash = tree_client.hash_registration(&commitment, &salt);
+    tree_client.commit_registration(&1u64, &commit_hash, &member);
+    env.ledger().with_mut(|li| li.sequence_number += 1);
+    tree_client.reveal_registration(&1u64, &commitment, &wrong_salt, &member);
+}
+
+// ── Epoch checkpointing (stale-revocation pinning) ─────────────────────────
+
+#[test]
+fn test_epoch_zero_is_the_initial_root() {
+    let (env, tree_id, _sbt_id, _registry_id, _admin) = setup_env();
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &_registry_id);
+    let tree_client = MembershipTreeClient::new(&env, &tree_id);
+    registry_client.set_admin(&1u64, &_admin);
+    tree_client.init_tree(&1u64, &5u32, &Symbol::new(&env, "BN254"), &_admin);
+
+    assert_eq!(tree_client.current_epoch(&1u64), 0);
+    assert_eq!(
+        tree_client.epoch_root(&1u64, &0u32),
+        tree_client.current_root(&1u64)
+    );
+    assert!(tree_client.epoch_root_ok(&1u64, &0u32, &tree_client.current_root(&1u64)));
+}
+
+#[test]
+fn test_advance_epoch_checkpoints_each_root() {
+    let (env, tree_id, sbt_id, registry_id, admin) = setup_env();
+    let tree_client = MembershipTreeClient::new(&env, &tree_id);
+    let sbt_client = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let registry_client = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let member = Address::generate(&env);
+
+    registry_client.set_admin(&1u64, &admin);
+    tree_client.init_tree(&1u64, &5u32, &Symbol::new(&env, "BN254"), &admin);
+    sbt_client.set_member(&1u64, &member, &true);
+
+    let epoch0_root = tree_client.current_root(&1u64);
+    assert_eq!(tree_client.advance_epoch(&1u64, &admin), 1);
+    assert_eq!(tree_client.epoch_root(&1u64, &1u32), epoch0_root);
+
+    tree_client.register_with_caller(&1u64, &U256::from_u32(&env, 555), &member);
+    let epoch1_root = tree_client.current_root(&1u64);
+    assert_ne!(epoch1_root, epoch0_root);
+    assert_eq!(tree_client.advance_epoch(&1u64, &admin), 2);
+    assert_eq!(tree_client.epoch_root(&1u64, &2u32), epoch1_root);
+
+    // Old epoch roots are immutable checkpoints.
+    assert_eq!(tree_client.epoch_root(&1u64, &1u32), epoch0_root);
+    assert!(!tree_client.epoch_root_ok(&1u64, &2u32, &epoch0_root));
+    assert!(tree_client.epoch_root_ok(&1u64, &2u32, &epoch1_root));
+}
+
 // ---------------------------------------------------------------------------
 // Regression: the update path must keep the cached left-sibling subtrees
 // (`FilledSubtrees`) in sync with the recomputed path.
@@ -848,4 +985,62 @@ fn test_root_reproducible_under_interleaved_removals_and_inserts() {
         leaves[restored as usize] = U256::from_u32(&env, 0x3000 + restored);
         assert_root_reproducible(&env, &tree_id, dao_id, &leaves);
     }
+}
+
+// ── Quota enforcement against the real registry (#1103) ─────────────────────
+
+#[test]
+fn test_leaves_count_against_dao_quota_and_are_released() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.cost_estimate().budget().reset_unlimited();
+
+    let admin = Address::generate(&env);
+    let registry_id = env.register(dao_registry::DaoRegistry, (admin.clone(),));
+    let sbt_id = env.register(mock_sbt::MockSbt, ());
+    let tree_id = env.register(MembershipTree, (sbt_id.clone(), registry_id.clone()));
+    let registry = dao_registry::DaoRegistryClient::new(&env, &registry_id);
+    let sbt = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let tree = MembershipTreeClient::new(&env, &tree_id);
+    sbt.set_registry(&registry_id);
+    registry.set_storage_writer(&2, &tree_id);
+
+    let dao_id = registry.create_dao(
+        &soroban_sdk::String::from_str(&env, "Quota"),
+        &admin,
+        &false,
+        &true,
+        &None,
+    );
+    tree.init_tree(&dao_id, &4, &Symbol::new(&env, "BN254"), &admin);
+
+    let base = registry.get_storage_footprint(&dao_id);
+    registry.set_dao_quota(
+        &dao_id,
+        &(base.total_entries + 1),
+        &base.total_bytes.saturating_add(64),
+        &admin,
+    );
+
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    sbt.set_member(&dao_id, &first, &true);
+    sbt.set_member(&dao_id, &second, &true);
+    tree.register_with_caller(&dao_id, &U256::from_u32(&env, 1), &first);
+    assert_eq!(
+        registry.get_storage_footprint(&dao_id).membership_entries,
+        1
+    );
+
+    // Full: the second leaf reverts and leaves the tree untouched.
+    let commitment = U256::from_u32(&env, 2);
+    assert!(tree
+        .try_register_with_caller(&dao_id, &commitment, &second)
+        .is_err());
+    assert_eq!(tree.get_tree_info(&dao_id).1, 1);
+
+    tree.remove_member(&dao_id, &first, &admin);
+    tree.reinstate_member(&dao_id, &first, &admin);
+    assert_eq!(registry.get_storage_footprint(&dao_id), base);
+    tree.register_with_caller(&dao_id, &commitment, &second);
 }

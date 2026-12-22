@@ -9,9 +9,9 @@
  * API.md doesn't drift from the implemented routes — see that script for how
  * the two stay in sync.
  *
- * The static `openApiSpec` export (served at GET /openapi.json) carries the
- * audit/remediation accountability annotations (x-audited, x-append-only,
- * x-replay-safe) on top of the generated document (GET /api-docs).
+ * This is the single spec source: the committed backend/openapi.json artifact,
+ * GET /openapi.json and the Swagger UI at GET /api-docs all come from
+ * `buildOpenApiDocument()`.
  */
 
 import {
@@ -788,6 +788,161 @@ export const ENDPOINTS: EndpointDef[] = [
     responseExample: { logs: [], total: 0, limit: 50, offset: 0 },
     errorStatuses: [401, 500],
   },
+  // ---- Remaining registered routers (registry/OpenAPI parity) ----
+  // Every entry in routeRegistry must have at least one documented path so the
+  // three mounts cannot silently drift from the published contract.
+  {
+    method: "get",
+    path: "/metrics",
+    tag: "Operations",
+    summary: "Prometheus metrics scrape endpoint",
+    auth: false,
+    rateLimit: null,
+    responseExample: { zkvote_requests_total: 0 },
+    errorStatuses: [500],
+  },
+  {
+    method: "get",
+    path: "/analytics/:daoId",
+    tag: "Analytics",
+    summary: "Aggregated participation analytics for a DAO",
+    auth: false,
+    rateLimit: "queryLimiter",
+    params: { daoId: idParam("0", "DAO identifier") },
+    responseExample: { daoId: 0, participation: 0 },
+    errorStatuses: [400, 404, 500],
+  },
+  {
+    method: "get",
+    path: "/remediation/log",
+    tag: "Remediation",
+    summary: "Query the append-only remediation log",
+    auth: true,
+    rateLimit: "queryLimiter",
+    responseExample: { entries: [], total: 0 },
+    errorStatuses: [400, 401, 500],
+  },
+  {
+    method: "post",
+    path: "/remediation/action",
+    tag: "Remediation",
+    summary: "Record a structured, replay-safe remediation action",
+    auth: true,
+    rateLimit: null,
+    responseExample: { recorded: true },
+    errorStatuses: [400, 401, 409, 500],
+  },
+  {
+    method: "get",
+    path: "/claim/treasury/:daoId",
+    tag: "Claims",
+    summary: "Treasury claim eligibility for a DAO",
+    auth: false,
+    rateLimit: "queryLimiter",
+    params: { daoId: idParam("0", "DAO identifier") },
+    responseExample: { daoId: 0, eligible: false },
+    errorStatuses: [400, 404, 500],
+  },
+  {
+    method: "get",
+    path: "/auth/config",
+    tag: "Auth",
+    summary: "Current relayer auth configuration (master key only)",
+    auth: true,
+    rateLimit: null,
+    responseExample: { authEnabled: true },
+    errorStatuses: [401, 500],
+  },
+  {
+    method: "post",
+    path: "/qv/tally",
+    tag: "Quadratic",
+    summary: "Tally quadratic voting voice credits for a proposal",
+    auth: false,
+    rateLimit: "voteLimiter",
+    responseExample: { tally: {} },
+    errorStatuses: [400, 429, 500],
+  },
+  {
+    method: "get",
+    path: "/threshold/status",
+    tag: "Threshold",
+    summary: "Threshold cryptography service status",
+    auth: false,
+    rateLimit: null,
+    responseExample: { ready: true },
+    errorStatuses: [500],
+  },
+  {
+    method: "get",
+    path: "/audit/logs",
+    tag: "Audit",
+    summary: "Query redacted audit logs",
+    auth: true,
+    rateLimit: "queryLimiter",
+    responseExample: { logs: [], total: 0 },
+    errorStatuses: [400, 401, 500],
+  },
+  {
+    method: "post",
+    path: "/factory/create",
+    tag: "Factory",
+    summary: "Create a DAO through the async factory pipeline",
+    auth: false,
+    rateLimit: null,
+    responseExample: { ticketId: "ticket-1" },
+    errorStatuses: [400, 429, 500],
+  },
+  {
+    method: "get",
+    path: "/ramp/deposit",
+    tag: "Ramp",
+    summary: "Deposit instructions for the fiat on-ramp",
+    auth: true,
+    rateLimit: "queryLimiter",
+    responseExample: { address: "GABCDEF234567..." },
+    errorStatuses: [401, 500],
+  },
+  {
+    method: "post",
+    path: "/onboarding/funnel",
+    tag: "Onboarding",
+    summary: "Record an onboarding funnel event",
+    auth: false,
+    rateLimit: null,
+    responseExample: { recorded: true },
+    errorStatuses: [400, 429, 500],
+  },
+  {
+    method: "get",
+    path: "/notifications/channels",
+    tag: "Notifications",
+    summary: "List supported notification channels",
+    auth: false,
+    rateLimit: "queryLimiter",
+    responseExample: { channels: [] },
+    errorStatuses: [500],
+  },
+  {
+    method: "get",
+    path: "/prover/health",
+    tag: "Prover",
+    summary: "Distributed prover service health",
+    auth: false,
+    rateLimit: null,
+    responseExample: { status: "ok", jobs: 0 },
+    errorStatuses: [500],
+  },
+  {
+    method: "post",
+    path: "/api/v1/nova/aggregate",
+    tag: "Nova",
+    summary: "Aggregate Nova recursive proofs",
+    auth: false,
+    rateLimit: "voteLimiter",
+    responseExample: { aggregate: "a1b2c3...64hex" },
+    errorStatuses: [400, 429, 500],
+  },
 ];
 
 // ============================================
@@ -868,264 +1023,3 @@ export function buildOpenApiDocument() {
     ],
   });
 }
-
-// ============================================
-// STATIC SPEC (audit annotations)
-//
-// Served at GET /openapi.json. Carries the x-audited / x-append-only /
-// x-replay-safe annotations that the generated document can't express.
-// ============================================
-
-export const openApiSpec = {
-  openapi: "3.0.3",
-  info: {
-    title: "ZKVote Relayer API",
-    version: "1.0.0",
-    description: "Anonymous voting relayer with full audit trail and incident response",
-  },
-  servers: [{ url: "http://localhost:3001", description: "Local" }],
-  security: [{ bearerAuth: [] }],
-  components: {
-    securitySchemes: {
-      bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "JWT" },
-      relayerAuth: { type: "apiKey", in: "header", name: "X-Relayer-Auth" },
-    },
-    schemas: {
-      VoteRequest: {
-        type: "object",
-        required: ["daoId", "proposalId", "choice", "nullifier", "root", "proof"],
-        properties: {
-          daoId: { type: "integer" },
-          proposalId: { type: "integer" },
-          choice: { type: "boolean" },
-          nullifier: { type: "string", description: "BN254 field element hex < modulus (redacted in audit)" },
-          root: { type: "string", description: "Merkle root hex (redacted in audit)" },
-          proof: { type: "object", description: "Groth16 proof (redacted in audit)", properties: { a: { type: "string" }, b: { type: "string" }, c: { type: "string" } } },
-        },
-      },
-      AuditEntry: {
-        type: "object",
-        properties: {
-          id: { type: "string" },
-          timestamp: { type: "string", format: "date-time" },
-          requestId: { type: "string" },
-          method: { type: "string" },
-          path: { type: "string" },
-          action: { type: "string" },
-          actor: { type: "string", description: "Hashed actor identifier (PII redacted)" },
-          statusCode: { type: "integer" },
-          immutable: { type: "boolean", enum: [true] },
-        },
-      },
-      RemediationAction: {
-        type: "object",
-        required: ["action", "target", "reason", "idempotencyKey"],
-        properties: {
-          action: { type: "string", enum: ["freeze_dao", "unfreeze_dao", "pause_voting", "resume_voting", "revoke_member", "restore_member", "emergency_pause", "emergency_resume", "rotate_vk", "quarantine_proposal"] },
-          target: { type: "string", description: "DAO or proposal identifier" },
-          reason: { type: "string", minLength: 5 },
-          idempotencyKey: { type: "string", minLength: 8, description: "Replay protection - duplicate keys return 409" },
-          metadata: { type: "object", additionalProperties: true },
-        },
-      },
-    },
-  },
-  paths: {
-    "/vote": {
-      post: {
-        summary: "Submit anonymous vote (audited)",
-        security: [{ relayerAuth: [] }],
-        requestBody: {
-          content: {
-            "application/json": {
-              schema: { $ref: "#/components/schemas/VoteRequest" },
-            },
-          },
-        },
-        responses: {
-          "200": { description: "Vote submitted" },
-          "401": { description: "Unauthorized" },
-        },
-        "x-audited": true,
-        "x-redacted-fields": ["nullifier", "root", "proof"],
-      },
-    },
-    "/comment/anonymous": {
-      post: {
-        summary: "Anonymous comment (audited)",
-        security: [{ relayerAuth: [] }],
-        "x-audited": true,
-        "x-redacted-fields": ["nullifier", "root", "proof"],
-      },
-    },
-    "/comment/edit": {
-      post: {
-        summary: "Edit comment (audited)",
-        security: [{ relayerAuth: [] }],
-        "x-audited": true,
-      },
-    },
-    "/comment/delete": {
-      post: {
-        summary: "Delete comment (audited)",
-        security: [{ relayerAuth: [] }],
-        "x-audited": true,
-      },
-    },
-    "/bridge/vote": {
-      post: {
-        summary: "Bridge vote (audited)",
-        "x-audited": true,
-        "x-redacted-fields": ["nullifier", "voteRoot", "sbtRoot", "proof"],
-      },
-    },
-    "/bridge/relay": {
-      post: {
-        summary: "Manual relay (audited)",
-        security: [{ relayerAuth: [] }],
-        "x-audited": true,
-      },
-    },
-    "/ipfs/image": {
-      post: {
-        summary: "Upload image (audited)",
-        security: [{ relayerAuth: [] }],
-        "x-audited": true,
-      },
-    },
-    "/ipfs/metadata": {
-      post: {
-        summary: "Upload metadata (audited)",
-        security: [{ relayerAuth: [] }],
-        "x-audited": true,
-      },
-    },
-    "/daos/sync": {
-      post: {
-        summary: "Sync DAOs (audited)",
-        security: [{ relayerAuth: [] }],
-        "x-audited": true,
-      },
-    },
-    "/events": {
-      post: {
-        summary: "Manual event (audited)",
-        security: [{ relayerAuth: [] }],
-        "x-audited": true,
-      },
-    },
-    "/events/notify": {
-      post: {
-        summary: "Notify event (audited)",
-        security: [{ relayerAuth: [] }],
-        "x-audited": true,
-      },
-    },
-    "/remediation/action": {
-      post: {
-        summary:
-          "Structured remediation action (append-only, authz, replay-safe)",
-        security: [{ relayerAuth: [] }],
-        requestBody: {
-          content: {
-            "application/json": {
-              schema: { $ref: "#/components/schemas/RemediationAction" },
-            },
-          },
-        },
-        responses: {
-          "201": { description: "Recorded" },
-          "409": { description: "Duplicate idempotencyKey" },
-          "401": { description: "Unauthorized" },
-        },
-        "x-audited": true,
-        "x-append-only": true,
-        "x-replay-safe": true,
-      },
-    },
-    "/remediation/log": {
-      get: {
-        summary: "Query remediation log",
-        security: [{ relayerAuth: [] }],
-        parameters: [
-          { name: "action", in: "query", schema: { type: "string" } },
-          { name: "target", in: "query", schema: { type: "string" } },
-          { name: "limit", in: "query", schema: { type: "integer" } },
-          { name: "offset", in: "query", schema: { type: "integer" } },
-        ],
-        responses: { "200": { description: "Log entries" } },
-      },
-    },
-    "/audit/logs": {
-      get: {
-        summary: "Query audit logs (redacted, authz)",
-        security: [{ relayerAuth: [] }],
-        parameters: [
-          { name: "action", in: "query", schema: { type: "string" } },
-          { name: "actor", in: "query", schema: { type: "string" } },
-          { name: "method", in: "query", schema: { type: "string" } },
-          {
-            name: "from",
-            in: "query",
-            schema: { type: "string", format: "date-time" },
-          },
-          {
-            name: "to",
-            in: "query",
-            schema: { type: "string", format: "date-time" },
-          },
-          { name: "limit", in: "query", schema: { type: "integer" } },
-          { name: "offset", in: "query", schema: { type: "integer" } },
-        ],
-        responses: { "200": { description: "Audit entries" } },
-        "x-redacted": true,
-      },
-    },
-    "/audit/export": {
-      get: {
-        summary: "Export audit logs (json/csv)",
-        security: [{ relayerAuth: [] }],
-        parameters: [
-          {
-            name: "format",
-            in: "query",
-            schema: { type: "string", enum: ["json", "csv"] },
-          },
-        ],
-        responses: { "200": { description: "Exported logs" } },
-      },
-    },
-    "/audit/stats": {
-      get: {
-        summary: "Audit statistics",
-        security: [{ relayerAuth: [] }],
-        responses: { "200": { description: "Stats" } },
-      },
-    },
-  },
-  "x-audit": {
-    description:
-      "All mutating routes are audited with PII redaction. 100% coverage via global auditMiddleware.",
-    mutatingRoutes: [
-      "POST /vote",
-      "POST /comment/anonymous",
-      "POST /comment/edit",
-      "POST /comment/delete",
-      "POST /bridge/vote",
-      "POST /bridge/relay",
-      "POST /ipfs/image",
-      "POST /ipfs/metadata",
-      "POST /daos/sync",
-      "POST /events",
-      "POST /events/notify",
-      "POST /remediation/action",
-    ],
-    redaction:
-      "proof, nullifier, root, commitment, secret, token, password, jwt always redacted",
-    immutable:
-      "audit logs and remediation logs are append-only, no update/delete APIs",
-    replaySafe: "remediation uses idempotencyKey; duplicates return 409",
-  },
-} as const;
-
-export default openApiSpec;

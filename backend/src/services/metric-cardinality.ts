@@ -121,6 +121,7 @@ export const LABEL_POLICY: Readonly<Record<string, LabelBound>> = Object.freeze(
       64,
       "DB / service operation names; single-flight key prefixes via normalizeCoalesceKey()",
     ),
+    category: capped(16, "storage and rent categories"),
     type: capped(32, "event or object types (code-defined)"),
     event_type: capped(64, "indexed contract event types"),
     pattern: capped(32, "abuse patterns"),
@@ -146,6 +147,13 @@ export const LABEL_POLICY: Readonly<Record<string, LabelBound>> = Object.freeze(
       note: "normalizeResourceType() in metrics.ts",
     },
     endpoint: capped(32, "configured endpoint hosts or route templates"),
+    limiter: capped(32, "code-defined rate-limit buckets"),
+    decision: { kind: "enum", values: ["allowed", "blocked"] },
+    pair: {
+      kind: "enum",
+      values: ["XLM/USDC", "USDC/XLM", "XLM/EURC", "EURC/XLM", "USDC/EURC", "EURC/USDC"],
+    },
+    action: { kind: "enum", values: ["hold", "block"] },
     role: {
       kind: "enum",
       values: ["primary", "secondary", "standby", "deprecated", "relayer", "destination"],

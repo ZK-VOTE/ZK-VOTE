@@ -239,16 +239,75 @@ export function enforceMinimizationBoundary(
   );
 
   if (excessFields.length > 0) {
-    log("warn", "kyc_excess_fields_detected", {
-      excessFields: excessFields.slice(0, 10), // Log first 10 only
-      fieldCount: excessFields.length,
+    // Never log field names or values: an anchor may choose a PII-bearing or
+    // tracking-token field name. Counts are sufficient for operational review.
+    log("warn", "kyc_excess_fields_rejected", {
+      excessFieldCount: excessFields.length,
+      responseFieldCount: Object.keys(response).length,
     });
-    
-    // In strict mode, reject responses with excess fields
-    if (process.env.KYC_STRICT_MODE === "true") {
-      throw new Error(
-        `Anchor response contains excess KYC fields: ${excessFields.join(", ")}`
-      );
+    // Fail closed in every environment. New fields require explicit review.
+    throw new Error("Anchor response contains fields outside the minimized KYC schema");
+  }
+}
+
+export interface BlindKycCredential {
+  credentialId: string;
+  daoId: string;
+  commitmentHash: string;
+  issuedAtMs: number;
+}
+
+const PII_FIELD_PATTERN = /(email|phone|ssn|passport|address|full_?name|dob|birth)/i;
+
+export function assertNoPiiOnChain(payload: Record<string, unknown>): void {
+  for (const key of Object.keys(payload)) {
+    if (PII_FIELD_PATTERN.test(key)) {
+      throw new Error(`KYC boundary violation: PII field "${key}" cannot be persisted or published on-chain`);
     }
   }
+}
+
+export function issueBlindKycCredential(params: {
+  credentialId: string;
+  daoId: string;
+  commitmentHash: string;
+  kycVerified: boolean;
+  nowMs?: number;
+}): BlindKycCredential {
+  if (!params.kycVerified) {
+    throw new Error("KYC verification required before issuing blind credential");
+  }
+  if (!/^[0-9a-f]{64}$/i.test(params.commitmentHash)) {
+    throw new Error("Invalid blind credential commitment hash");
+  }
+  return {
+    credentialId: params.credentialId,
+    daoId: params.daoId,
+    commitmentHash: params.commitmentHash,
+    issuedAtMs: params.nowMs ?? Date.now(),
+  };
+}
+
+export function verifyBlindKycCredential(params: {
+  credential: BlindKycCredential;
+  daoId: string;
+  usedCommitments: Set<string>;
+}): boolean {
+  if (params.credential.daoId !== params.daoId) {
+    return false;
+  }
+  if (params.usedCommitments.has(params.credential.commitmentHash)) {
+    return false;
+  }
+  params.usedCommitments.add(params.credential.commitmentHash);
+  return true;
+}
+
+export function purgeExpiredKycRecords<T extends { createdAtMs: number }>(
+  records: T[],
+  ttlMs: number,
+  nowMs = Date.now(),
+): { retained: T[]; purgedCount: number } {
+  const retained = records.filter((r) => nowMs - r.createdAtMs < ttlMs);
+  return { retained, purgedCount: records.length - retained.length };
 }

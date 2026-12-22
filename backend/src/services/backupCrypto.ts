@@ -443,7 +443,7 @@ export async function decryptBackupFile(
     ]);
   } catch {
     backupRestoreFailed.inc({ reason: "dek_unwrap_failed" });
-    backupTamperDetected.inc({ keyId: header.keyId });
+    backupTamperDetected.inc();
     throw new BackupCryptoError(
       "WRONG_KEY",
       "Failed to unwrap the backup data key (wrong key or corrupted header)",
@@ -456,7 +456,7 @@ export async function decryptBackupFile(
   const fileSize = fs.statSync(inputPath).size;
   if (payloadOffset + header.payload.size + TAG_LENGTH !== fileSize) {
     backupRestoreFailed.inc({ reason: "size_mismatch" });
-    backupTamperDetected.inc({ keyId: header.keyId });
+    backupTamperDetected.inc();
     throw new BackupCryptoError(
       "CORRUPT_PAYLOAD",
       `Backup size mismatch (expected ${payloadOffset + header.payload.size + TAG_LENGTH}, got ${fileSize})`,
@@ -499,7 +499,7 @@ export async function decryptBackupFile(
       // Record successful decryption
       const duration = (Date.now() - startTime) / 1000;
       backupDecryptionDuration.observe(duration);
-      backupRestoreSuccess.inc({ keyId: header.keyId });
+      backupRestoreSuccess.inc();
       log("info", "backup_decrypted", { keyId: header.keyId, duration });
     } catch {
       try {
@@ -508,7 +508,7 @@ export async function decryptBackupFile(
         /* best-effort cleanup */
       }
       backupRestoreFailed.inc({ reason: "auth_failed" });
-      backupTamperDetected.inc({ keyId: header.keyId });
+      backupTamperDetected.inc();
       throw new BackupCryptoError(
         "WRONG_KEY",
         "Authentication failed while decrypting backup (wrong key or corrupt payload)",

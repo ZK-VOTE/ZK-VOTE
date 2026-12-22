@@ -1,6 +1,11 @@
 -- ============================================
 -- Migration 007: Multi-tenant resource isolation & audit trail backfill (Postgres)
 -- ============================================
+--
+-- See 007_tenant_isolation_and_audit.up.sql (sqlite) for the full note:
+-- tenant_id scopes each API client's own private resources, derived from
+-- req.authClientId; 'default' is just the backfill value for pre-existing
+-- rows. Public on-chain data (DAOs, proposals, votes) is not tenant-scoped.
 
 -- 1. Add tenant_id to audit_log and backfill NULL audit entries
 ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS tenant_id TEXT DEFAULT 'default';

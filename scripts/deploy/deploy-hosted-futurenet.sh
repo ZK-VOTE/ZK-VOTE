@@ -182,7 +182,7 @@ deploy_contract() {
 }
 
 # Deploy DAO Registry
-REGISTRY_ID=$(deploy_contract "DAO Registry" "target/wasm32v1-none/release/dao_registry.wasm")
+REGISTRY_ID=$(deploy_contract "DAO Registry" "target/wasm32v1-none/release/dao_registry.wasm" --admin "$GUARDIAN_ADDRESS")
 if [ -z "$REGISTRY_ID" ]; then
   echo "ERROR: Failed to deploy DAO Registry after multiple attempts"
   exit 1
@@ -224,6 +224,16 @@ if [ -z "$COMMENTS_ID" ]; then
   exit 1
 fi
 success "Comments deployed: $COMMENTS_ID"
+
+# Authorize the only contracts allowed to write each storage category (#1103).
+# 1 = voting, 2 = membership (tree), 3 = auxiliary (comments). Without this,
+# proposals, votes, registrations and comments are rejected.
+for writer in "1 $VOTING_ID" "2 $TREE_ID" "3 $COMMENTS_ID"; do
+  stellar contract invoke --id "$REGISTRY_ID" --source "$KEY_NAME" \
+    --rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE" \
+    -- set_storage_writer --category "${writer% *}" --writer "${writer#* }"
+done
+success "Storage writers authorized"
 
 # Step 3: Generate TypeScript bindings
 step "Generating TypeScript bindings..."
