@@ -41,6 +41,8 @@ import {
   initIndexerRoutes,
   bridgeRoutes,
   circuitRoutes,
+  daRoutes,
+  metricsRoutes,
 } from "./routes/index.js";
 
 // ============================================
@@ -94,6 +96,8 @@ app.use(commentsRoutes);
 app.use(indexerRoutes);
 app.use(bridgeRoutes);
 app.use(circuitRoutes);
+app.use(daRoutes);
+app.use(metricsRoutes);
 
 // Global error handler (must be last)
 app.use(errorHandler);
@@ -127,6 +131,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         "/events/:daoId",
         "/events/notify",
         "/indexer/status",
+        "/da/:root/availability",
+        "/da/commit",
+        "/da/:root/content",
+        "/da/:root/share/:index",
+        "/metrics",
       ],
       comments: [
         "/comment/anonymous",

@@ -41,6 +41,8 @@ export const config = {
     commentsContractId: process.env.COMMENTS_CONTRACT_ID,
     daoRegistryContractId: process.env.DAO_REGISTRY_CONTRACT_ID,
     membershipSbtContractId: process.env.MEMBERSHIP_SBT_CONTRACT_ID,
+    bridgeContractId: process.env.BRIDGE_CONTRACT_ID,
+    circuitRegistryContractId: process.env.CIRCUIT_REGISTRY_CONTRACT_ID,
     // VK Version
     staticVkVersion: process.env.VOTING_VK_VERSION
         ? Number(process.env.VOTING_VK_VERSION)
@@ -67,6 +69,8 @@ export const config = {
     pinataJwt: process.env.PINATA_JWT,
     pinataGateway: process.env.PINATA_GATEWAY,
     ipfsEnabled: !!process.env.PINATA_JWT,
+    // Fail closed on vote submission unless the proposal has a valid contract-bound DA root.
+    daRequired: process.env.DA_REQUIRED !== "false",
     // Test mode
     testMode: process.env.RELAYER_TEST_MODE === "true",
 };

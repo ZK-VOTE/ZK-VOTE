@@ -25,6 +25,9 @@ interface CreateProposalFormProps {
   onSubmit: (data: {
     title: string;
     contentCid: string;
+    daRoot: string;
+    namespace: string;
+    contentHash: string;
     voteMode: "fixed" | "trailing";
     deadlineSeconds: number;
   }) => Promise<void>;
@@ -129,7 +132,12 @@ export default function CreateProposalForm({
 
   const uploadMetadata = async (
     metadata: ProposalMetadata,
-  ): Promise<string> => {
+  ): Promise<{
+    cid: string;
+    daRoot: string;
+    namespace: string;
+    contentHash: string;
+  }> => {
     const response = await relayerFetch("/ipfs/metadata", {
       method: "POST",
       headers: {
@@ -144,7 +152,15 @@ export default function CreateProposalForm({
     }
 
     const result = await response.json();
-    return result.cid;
+    if (!result.daRoot || !result.namespace || !result.contentHash) {
+      throw new Error("Backend did not return a verified DA commitment");
+    }
+    return {
+      cid: result.cid,
+      daRoot: result.daRoot,
+      namespace: result.namespace,
+      contentHash: result.contentHash,
+    };
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -183,12 +199,15 @@ export default function CreateProposalForm({
       }
 
       // Upload metadata to IPFS
-      const contentCid = await uploadMetadata(metadata);
+      const commitment = await uploadMetadata(metadata);
 
       // Submit to contract
       await onSubmit({
         title: title.trim(),
-        contentCid,
+        contentCid: commitment.cid,
+        daRoot: commitment.daRoot,
+        namespace: commitment.namespace,
+        contentHash: commitment.contentHash,
         voteMode,
         deadlineSeconds: parseInt(deadlineSeconds, 10) || 0,
       });

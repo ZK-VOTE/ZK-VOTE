@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: ZKVote
+    orgId: 1
+    folder: ZKVote
+    type: file
+    disableDeletion: true
+    editable: false
+    options:
+      path: /var/lib/grafana/dashboards/zkvote

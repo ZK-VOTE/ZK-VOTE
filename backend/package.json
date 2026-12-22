@@ -12,7 +12,11 @@
     "format:check": "prettier --check \"src/**/*.ts\"",
     "format": "prettier --write \"src/**/*.ts\"",
     "test": "RELAYER_TEST_MODE=true tsx --test test/*.test.js",
-    "test:coverage": "RELAYER_TEST_MODE=true node --import tsx --test --experimental-test-coverage test/*.test.js"
+    "test:coverage": "RELAYER_TEST_MODE=true node --import tsx --test --experimental-test-coverage test/*.test.js",
+    "migrate": "tsx scripts/migrate.ts",
+    "migrate:deploy": "node dist/migrations/run.js",
+    "migrate:parity": "tsx scripts/migrate-parity.ts",
+    "test:empirical": "tsx --test test/da-migration.test.js test/da-primitives.test.js test/da-routes.test.js test/da-sampling.test.js test/da-topology.test.js"
   },
   "keywords": [
     "stellar",
@@ -24,7 +28,7 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@stellar/stellar-sdk": "^15.1.0",
+    "@stellar/stellar-sdk": "15.1.0",
     "better-sqlite3": "^12.10.0",
     "circomlibjs": "^0.1.7",
     "cors": "^2.8.5",
@@ -32,8 +36,10 @@
     "express": "^5.2.1",
     "express-rate-limit": "^8.3.2",
     "helmet": "^8.2.0",
+    "kysely": "0.29.4",
     "multer": "^2.1.1",
     "pinata": "^2.5.1",
+    "prom-client": "15.1.3",
     "zod": "^3.25.76"
   },
   "overrides": {
@@ -50,7 +56,7 @@
     "eslint-plugin-jsdoc": "^62.9.0",
     "globals": "^17.4.0",
     "prettier": "^3.8.1",
-    "snarkjs": "^0.7.5",
+    "snarkjs": "0.7.5",
     "supertest": "^7.1.4",
     "tsx": "^4.7.0",
     "typescript": "^5.3.0",

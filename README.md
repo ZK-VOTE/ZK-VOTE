@@ -76,6 +76,16 @@ zkvote/
     └── utils/              # Utility scripts
 ```
 
+## Proposal Data Availability (Preview)
+
+Proposal creation uploads metadata to IPFS and commits an additional DA root, namespace, and content hash to the voting contract. The backend persists erasure-coded shares, exposes `/da/:root/availability` and `/da/:root/content`, records sampling outcomes, and exports Prometheus metrics at `/metrics`. When `DA_REQUIRED` is enabled (default), `/vote` fails closed unless the on-chain commitment can be sampled and reconstructed. Deploy the upgraded voting contract before enabling the new backend; legacy proposals without a DA commitment are rejected by the vote gate.
+
+Database migrations are tracked and run automatically by the production container before startup. For local checks, use `cd backend && npm run migrate:parity` and `npm run test:empirical`; the latter deliberately runs without `RELAYER_TEST_MODE`. CI also runs these tests inside Docker.
+
+**This is not yet a production Celestia integration.** The current implementation is a local reference using custom Reed–Solomon shares and a SHA-256 binary Merkle tree; it does not verify Celestia headers or NMT proofs and stores shares on the backend volume. Do not rely on it as distributed DA or advertise it as Celestia-compatible. See [FIX_REPORT.md](FIX_REPORT.md) and [THREAT_MODEL.md](THREAT_MODEL.md) for limitations and production follow-up.
+
+Security-sensitive JavaScript pins are exact: `snarkjs@0.7.5` and `@stellar/stellar-sdk@15.1.0`. Rust targets `wasm32v1-none` via `rust-toolchain.toml`.
+
 ## Prerequisites
 
 - **Rust** (stable) - https://rustup.rs/

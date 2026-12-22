@@ -1,0 +1,12 @@
+services:
+  da-tests:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.da-test
+    environment:
+      NODE_ENV: test
+      ZK_VOTE_DB_PATH: /tmp/zkvote-da-test.sqlite
+      DA_TENANT_ID: docker-ci
+    tmpfs:
+      - /tmp:size=64m
+    restart: "no"

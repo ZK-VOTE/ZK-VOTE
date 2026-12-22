@@ -111,6 +111,14 @@ assertValidFieldElement(root, 'root');
 assertValidNullifier(nullifier);
 ```
 
+## Proposal Data Availability (DA) Commitments
+
+The upgraded voting contract has a backward-compatible `create_proposal_with_da` entrypoint and `get_proposal_da` accessor. DA-bound proposal records keep the root, namespace, and content hash separate from the legacy `ProposalInfo` layout. The frontend reads the commitment from Soroban, and the backend vote route fails closed when `DA_REQUIRED` is true unless the committed content can be sampled and reconstructed. Proposal content uses the DA reconstruction endpoint when an on-chain DA root exists; legacy content can still display from IPFS, but its votes are blocked by the default strict gate unless the operator explicitly configures a legacy exception.
+
+**Important protocol limitation:** the current backend implementation is a local reference sampler, not a production Celestia light client. It uses six custom Reed–Solomon shares and a SHA-256 binary Merkle tree. It does not implement Celestia's Namespaced Merkle Tree (NMT), share format, header/consensus verification, or fraud-proof/light-client trust model. The DA root therefore proves consistency against this implementation and the contract commitment only; it does not prove publication to Celestia or global network availability. Do not describe this as Celestia DA or treat it as production-grade distributed availability until the adapter is replaced by a Celestia light-node client with verified headers and NMT proofs.
+
+The current SQLite share store is durable per backend volume but is not independent storage: loss of that volume makes all local samples unavailable. `DA_REQUIRED=false` disables the vote gate and is a legacy compatibility escape hatch; it must not be used where DA enforcement is required. Roll out the new contract WASM and persistent volume before enabling the gate for production voters.
+
 ## Next Hardening Steps
 - Relay: structured logging with redaction; configurable log retention; coarser error responses; optional cover traffic/backoff to reduce correlation; explicit anti-censorship monitoring (missing votes vs submissions).
 - Contracts: coarse error codes to avoid fine-grained leakage; optional per-contract versioning + upgrade events; ensure membership/admin checks stay isolated.

@@ -19,6 +19,8 @@ export declare const config: {
     readonly commentsContractId: string | undefined;
     readonly daoRegistryContractId: string | undefined;
     readonly membershipSbtContractId: string | undefined;
+    readonly bridgeContractId: string | undefined;
+    readonly circuitRegistryContractId: string | undefined;
     readonly staticVkVersion: number | undefined;
     readonly corsOrigins: string[] | "*";
     readonly logClientIp: "plain" | "hash" | undefined;
@@ -34,6 +36,7 @@ export declare const config: {
     readonly pinataJwt: string | undefined;
     readonly pinataGateway: string | undefined;
     readonly ipfsEnabled: boolean;
+    readonly daRequired: boolean;
     readonly testMode: boolean;
 };
 export declare const LIMITS: {

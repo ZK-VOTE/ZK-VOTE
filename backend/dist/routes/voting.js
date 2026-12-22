@@ -10,6 +10,8 @@ import { log } from "../services/logger.js";
 import { server, relayerKeypair, callWithTimeout, simulateWithBackoff, waitForTransaction, withSequenceLock, u256ToScVal, proofToScVal, scValToU256Hex, } from "../services/stellar.js";
 import { authGuard, voteLimiter, queryLimiter, validateBody, } from "../middleware/index.js";
 import { voteSchema } from "../validation/schemas.js";
+import { verifyProposalDa } from "../services/proposal-da.js";
+import { daSamplingDuration, daSamplingTotal } from "../services/metrics.js";
 const router = Router();
 /**
  * POST /vote - Submit anonymous vote with ZK proof
@@ -33,6 +35,28 @@ router.post("/vote", authGuard, voteLimiter, validateBody(voteSchema), (async (r
         }
         if (config.testMode) {
             return res.status(400).json({ error: "Simulation failed (test mode)" });
+        }
+        if (config.daRequired) {
+            const started = Date.now();
+            try {
+                const availability = await verifyProposalDa(daoId, proposalId);
+                const outcome = availability.verified ? "verified" : "unavailable";
+                daSamplingTotal.labels(outcome).inc();
+                daSamplingDuration.labels(outcome).observe((Date.now() - started) / 1000);
+                if (!availability.verified) {
+                    return res.status(503).json({ error: "Proposal data availability could not be verified" });
+                }
+            }
+            catch (error) {
+                daSamplingTotal.labels("unavailable").inc();
+                daSamplingDuration.labels("unavailable").observe((Date.now() - started) / 1000);
+                log("warn", "vote_da_verification_failed", {
+                    daoId,
+                    proposalId,
+                    error: error.message,
+                });
+                return res.status(503).json({ error: "Proposal data availability could not be verified" });
+            }
         }
         // Build contract call
         const contract = new StellarSdk.Contract(config.votingContractId);

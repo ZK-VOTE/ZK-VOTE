@@ -30,6 +30,7 @@ interface Proposal {
   voteMode: "Fixed" | "Trailing";
   endTime: number;
   vkVersion?: number | null;
+  daRoot?: string | null;
 }
 
 interface ProposalPageProps {
@@ -399,7 +400,10 @@ export default function ProposalPage({
                 </div>
 
                 {/* Proposal body/description */}
-                <ProposalContent contentCid={proposal.contentCid} />
+                <ProposalContent
+                  contentCid={proposal.contentCid}
+                  daRoot={proposal.daRoot}
+                />
 
                 {/* Vote results */}
                 <VoteResults

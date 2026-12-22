@@ -10,6 +10,7 @@ import multer from "multer";
 import { config, LIMITS, ALLOWED_IMAGE_MIMES } from "../config.js";
 import { log } from "../services/logger.js";
 import * as ipfsService from "../services/ipfs.js";
+import { commitContent } from "../services/da-storage.js";
 import {
   authGuard,
   queryLimiter,
@@ -200,7 +201,7 @@ router.post("/ipfs/metadata", authGuard, ipfsUploadLimiter, (async (
 ) => {
   const metadata = req.body;
 
-  const metadataSize = JSON.stringify(metadata).length;
+  const metadataSize = Buffer.byteLength(JSON.stringify(metadata), "utf8");
   if (metadataSize > LIMITS.MAX_METADATA_SIZE) {
     return res.status(400).json({
       error: `Metadata too large: ${metadataSize} bytes (max ${LIMITS.MAX_METADATA_SIZE})`,
@@ -237,12 +238,20 @@ router.post("/ipfs/metadata", authGuard, ipfsUploadLimiter, (async (
       sanitizedMetadata,
       "zkvote-proposal-metadata",
     );
+    const da = commitContent(
+      result.cid,
+      Buffer.from(JSON.stringify(sanitizedMetadata)),
+    );
 
     log("info", "ipfs_upload_success", { cid: result.cid, type: "metadata" });
 
     res.json({
       cid: result.cid,
       size: result.size,
+      daRoot: da.daRoot,
+      namespace: da.namespace,
+      contentHash: da.contentHash,
+      daHeight: da.daHeight.toString(),
     });
   } catch (err) {
     log("error", "ipfs_upload_failed", {

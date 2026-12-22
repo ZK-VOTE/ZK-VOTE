@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Buffer } from "buffer";
 import { initializeContractClients } from "../lib/contracts";
 import { getReadOnlyVoting } from "../lib/readOnlyContracts";
 import { calculateNullifier } from "../lib/zkproof";
@@ -17,6 +18,7 @@ export interface Proposal {
   voteMode: "Fixed" | "Trailing";
   endTime: number;
   vkVersion?: number | null;
+  daRoot?: string | null;
 }
 
 interface LoadProposalParams {
@@ -41,6 +43,19 @@ async function loadProposal({
     });
 
     const proposal = proposalResult.result;
+
+    let daRoot: string | null = null;
+    try {
+      const daResult = await votingClient.get_proposal_da({
+        dao_id: BigInt(daoId),
+        proposal_id: BigInt(proposalId),
+      });
+      daRoot = daResult.result?.da_root
+        ? Buffer.from(daResult.result.da_root).toString("hex")
+        : null;
+    } catch (error) {
+      console.warn("Failed to load on-chain DA commitment:", error);
+    }
 
     // Check if user has already voted
     let hasVoted = false;
@@ -80,6 +95,7 @@ async function loadProposal({
       endTime: Number(proposal.end_time),
       vkVersion:
         proposal.vk_version !== undefined ? Number(proposal.vk_version) : null,
+      daRoot,
     };
   } catch {
     return null;

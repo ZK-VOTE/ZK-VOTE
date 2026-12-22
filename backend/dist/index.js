@@ -19,7 +19,7 @@ import { startTTLRenewal, stopTTLRenewal } from "./services/ttl.js";
 // Middleware
 import { csrfGuard, requestLogger, errorHandler } from "./middleware/index.js";
 // Routes
-import { healthRoutes, initHealthRoutes, votingRoutes, daoRoutes, ipfsRoutes, commentsRoutes, indexerRoutes, initIndexerRoutes, } from "./routes/index.js";
+import { healthRoutes, initHealthRoutes, votingRoutes, daoRoutes, ipfsRoutes, commentsRoutes, indexerRoutes, initIndexerRoutes, bridgeRoutes, circuitRoutes, daRoutes, metricsRoutes, } from "./routes/index.js";
 // ============================================
 // ENVIRONMENT VALIDATION
 // ============================================
@@ -58,6 +58,10 @@ app.use(daoRoutes);
 app.use(ipfsRoutes);
 app.use(commentsRoutes);
 app.use(indexerRoutes);
+app.use(bridgeRoutes);
+app.use(circuitRoutes);
+app.use(daRoutes);
+app.use(metricsRoutes);
 // Global error handler (must be last)
 app.use(errorHandler);
 // ============================================
@@ -85,6 +89,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
                 "/events/:daoId",
                 "/events/notify",
                 "/indexer/status",
+                "/da/:root/availability",
+                "/da/commit",
+                "/da/:root/content",
+                "/da/:root/share/:index",
+                "/metrics",
             ],
             comments: [
                 "/comment/anonymous",
@@ -93,6 +102,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
                 "/comment/:dao/:prop/:id",
                 "/comment/edit",
                 "/comment/delete",
+            ],
+            bridge: [
+                "/bridge/vote",
+                "/bridge/nullifier/:daoId/:proposalId/:nullifier",
+                "/bridge/relay",
             ],
             ipfs: config.ipfsEnabled
                 ? [

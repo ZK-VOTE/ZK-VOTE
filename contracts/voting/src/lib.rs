@@ -114,6 +114,7 @@ pub enum VotingError {
     InvalidNoticePeriod = 47,
     InvalidRegistrationPeriod = 48,
     InvalidRegistrationGap = 49,
+    InvalidDaCommitment = 50,
 }
 
 // Maximum allowed IC vector length (num_public_inputs + 1)
@@ -182,6 +183,9 @@ pub enum DataKey {
     ProposalCooldown(u64, Address),
     DepositConfig(u64),
     ProposalDeposit(u64, u64),
+    ProposalDaRoot(u64, u64),
+    ProposalDaContentHash(u64, u64),
+    ProposalDaNamespace(u64, u64),
 }
 
 #[contracttype]
@@ -265,6 +269,14 @@ pub struct ProposalInfo {
     pub vote_mode: VoteMode, // Fixed or Trailing voting
     pub earliest_root_index: u32, // For Trailing mode: earliest valid root index
     pub snapshot_ledger: u32, // Ledger sequence at creation for balance snapshot
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProposalDaCommitment {
+    pub da_root: BytesN<32>,
+    pub content_hash: BytesN<32>,
+    pub namespace: BytesN<29>,
 }
 
 // Typed Events
@@ -872,6 +884,77 @@ impl Voting {
             vote_mode,
             Some(vk_version),
         )
+    }
+
+    /// Create a proposal and bind its content to a DA root, namespace and
+    /// content hash. Legacy creation methods remain available for old clients.
+    pub fn create_proposal_with_da(
+        env: Env,
+        dao_id: u64,
+        title: String,
+        content_cid: String,
+        end_time: u64,
+        creator: Address,
+        vote_mode: VoteMode,
+        da_root: BytesN<32>,
+        content_hash: BytesN<32>,
+        namespace: BytesN<29>,
+    ) -> u64 {
+        if da_root == BytesN::from_array(&env, &[0; 32])
+            || content_hash == BytesN::from_array(&env, &[0; 32])
+            || namespace == BytesN::from_array(&env, &[0; 29])
+        {
+            panic_with_error!(&env, VotingError::InvalidDaCommitment);
+        }
+
+        let proposal_id = Self::create_proposal_with_version(
+            env.clone(),
+            dao_id,
+            title,
+            content_cid,
+            end_time,
+            creator,
+            vote_mode,
+            None,
+        );
+        let root_key = DataKey::ProposalDaRoot(dao_id, proposal_id);
+        let hash_key = DataKey::ProposalDaContentHash(dao_id, proposal_id);
+        let namespace_key = DataKey::ProposalDaNamespace(dao_id, proposal_id);
+        env.storage().persistent().set(&root_key, &da_root);
+        env.storage().persistent().set(&hash_key, &content_hash);
+        env.storage().persistent().set(&namespace_key, &namespace);
+        Self::bump_persistent(&env, &root_key);
+        Self::bump_persistent(&env, &hash_key);
+        Self::bump_persistent(&env, &namespace_key);
+        proposal_id
+    }
+
+    /// Return the DA commitment for a proposal, if created with the DA API.
+    pub fn get_proposal_da(
+        env: Env,
+        dao_id: u64,
+        proposal_id: u64,
+    ) -> Option<ProposalDaCommitment> {
+        let root: Option<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ProposalDaRoot(dao_id, proposal_id));
+        let content_hash: Option<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ProposalDaContentHash(dao_id, proposal_id));
+        let namespace: Option<BytesN<29>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ProposalDaNamespace(dao_id, proposal_id));
+        match (root, content_hash, namespace) {
+            (Some(da_root), Some(content_hash), Some(namespace)) => Some(ProposalDaCommitment {
+                da_root,
+                content_hash,
+                namespace,
+            }),
+            _ => None,
+        }
     }
 
     fn create_proposal_with_version(

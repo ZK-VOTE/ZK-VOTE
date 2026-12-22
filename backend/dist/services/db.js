@@ -11,11 +11,20 @@ import { fileURLToPath } from "url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DATA_DIR = path.join(__dirname, "..", "..", "data");
-const DB_FILE = path.join(DATA_DIR, "zkvote.db");
+/**
+ * Resolve the active SQLite path. `ZK_VOTE_DB_PATH` lets parity checks and
+ * empirical tests run against isolated databases without racing the live
+ * data directory.
+ */
+export function getDbFilePath() {
+    return process.env.ZK_VOTE_DB_PATH || path.join(DATA_DIR, "zkvote.db");
+}
+let dbFile = getDbFilePath();
 // ============================================
 // LOGGER
 // ============================================
 import { createLogger } from "./logger.js";
+import { ensureDaSchemaSync } from "./da-schema.js";
 const dbLogger = createLogger("db");
 const log = (level, event, meta = {}) => {
     dbLogger[level](event, meta);
@@ -25,19 +34,11 @@ const log = (level, event, meta = {}) => {
 // ============================================
 let db = null;
 /**
- * Initialize the database
+ * Create the base (pre-Kysely-migration) schema on a SQLite handle.
+ * Exported so fresh-clone/parity tests can build identical databases.
  */
-export function initDb() {
-    if (db)
-        return db;
-    // Ensure data directory exists
-    if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    db = new Database(DB_FILE);
-    db.pragma("journal_mode = WAL"); // Better concurrency
-    // Create tables
-    db.exec(`
+export function createBaseSchema(database) {
+    database.exec(`
     -- Events table
     CREATE TABLE IF NOT EXISTS events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,7 +78,24 @@ export function initDb() {
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
   `);
-    log("info", "db_initialized", { path: DB_FILE });
+}
+/**
+ * Initialize the database
+ */
+export function initDb() {
+    if (db)
+        return db;
+    dbFile = getDbFilePath();
+    const dir = path.dirname(dbFile);
+    // Ensure data directory exists
+    if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+    }
+    db = new Database(dbFile);
+    db.pragma("journal_mode = WAL"); // Better concurrency
+    createBaseSchema(db);
+    ensureDaSchemaSync(db);
+    log("info", "db_initialized", { path: dbFile });
     return db;
 }
 /**
@@ -89,6 +107,12 @@ export function closeDb() {
         db = null;
         log("info", "db_closed");
     }
+}
+/**
+ * Reset the singleton after changing ZK_VOTE_DB_PATH (test helper).
+ */
+export function resetDbConnection() {
+    closeDb();
 }
 /**
  * Get metadata value by key

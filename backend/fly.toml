@@ -13,6 +13,8 @@ primary_region = "sjc"
   # Non-sensitive config - secrets set via `fly secrets set`
   SOROBAN_RPC_URL = "https://rpc-futurenet.stellar.org"
   NETWORK_PASSPHRASE = "Test SDF Future Network ; October 2022"
+  DA_REQUIRED = "true"
+  ZK_VOTE_DB_PATH = "/app/data/zkvote.db"
 
 [http_service]
   internal_port = 8080

@@ -88,6 +88,9 @@ export const config = {
   pinataGateway: process.env.PINATA_GATEWAY,
   ipfsEnabled: !!process.env.PINATA_JWT,
 
+  // Fail closed on vote submission unless the proposal has a valid contract-bound DA root.
+  daRequired: process.env.DA_REQUIRED !== "false",
+
   // Test mode
   testMode: process.env.RELAYER_TEST_MODE === "true",
 } as const;

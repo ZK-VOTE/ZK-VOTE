@@ -5,6 +5,12 @@
  * Supports frontend notifications with on-chain verification.
  */
 import { type Database as DatabaseType } from "better-sqlite3";
+/**
+ * Resolve the active SQLite path. `ZK_VOTE_DB_PATH` lets parity checks and
+ * empirical tests run against isolated databases without racing the live
+ * data directory.
+ */
+export declare function getDbFilePath(): string;
 export interface Event {
     id?: number;
     dao_id: number;
@@ -65,6 +71,11 @@ export interface IndexedDao {
     eventCount: number;
 }
 /**
+ * Create the base (pre-Kysely-migration) schema on a SQLite handle.
+ * Exported so fresh-clone/parity tests can build identical databases.
+ */
+export declare function createBaseSchema(database: DatabaseType): void;
+/**
  * Initialize the database
  */
 export declare function initDb(): DatabaseType;
@@ -72,6 +83,10 @@ export declare function initDb(): DatabaseType;
  * Close the database
  */
 export declare function closeDb(): void;
+/**
+ * Reset the singleton after changing ZK_VOTE_DB_PATH (test helper).
+ */
+export declare function resetDbConnection(): void;
 /**
  * Get metadata value by key
  */

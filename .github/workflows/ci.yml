@@ -99,10 +99,24 @@ jobs:
           VOTING_CONTRACT_ID: 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC'
           TREE_CONTRACT_ID: 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC'
           COMMENTS_CONTRACT_ID: 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC'
+      - name: Check security-critical dependency pins
+        run: node ../scripts/check-pins.mjs
+      - name: Check DA migration parity
+        run: npm run migrate:parity
+      - name: Run DA sampling and concurrency tests
+        run: npm run test:empirical
       - name: Security audit
         run: npm audit --audit-level=high || true
       - name: Build verification
         run: npm run build
+
+  da-docker-topology:
+    name: DA Docker topology
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run empirical DA tests in Docker
+        run: docker compose -f docker-compose.da-test.yml run --build --rm da-tests
 
   circuits:
     name: Circuits

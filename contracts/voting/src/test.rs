@@ -373,6 +373,48 @@ fn test_create_proposal() {
 }
 
 #[test]
+fn test_create_proposal_with_da_commitment() {
+    let (env, voting_id, tree_id, sbt_id, registry_id, member) = setup_env_with_registry();
+    let voting = VotingClient::new(&env, &voting_id);
+    let sbt = mock_sbt::MockSbtClient::new(&env, &sbt_id);
+    let registry = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let tree = mock_tree::MockTreeClient::new(&env, &tree_id);
+    sbt.set_member(&1, &member, &true);
+    registry.set_admin(&1, &member);
+    tree.set_root(&1, &U256::from_u32(&env, 12345));
+    voting.set_vk(&1, &create_dummy_vk(&env), &member);
+
+    let da_root = BytesN::from_array(&env, &[7; 32]);
+    let content_hash = BytesN::from_array(&env, &[8; 32]);
+    let namespace = BytesN::from_array(&env, &[9; 29]);
+    let proposal_id = voting.create_proposal_with_da(
+        &1,
+        &String::from_str(&env, "DA backed proposal"),
+        &String::from_str(
+            &env,
+            "bafybeigdyrzt5sfp7udm7hu76uh5x6bgrt4h6qex4x5q7f6j2k3m4n5p6q",
+        ),
+        &(env.ledger().timestamp() + 3600),
+        &member,
+        &VoteMode::Fixed,
+        &da_root,
+        &content_hash,
+        &namespace,
+    );
+
+    assert_eq!(proposal_id, 1);
+    assert_eq!(
+        voting.get_proposal_da(&1, &proposal_id),
+        Some(ProposalDaCommitment {
+            da_root,
+            content_hash,
+            namespace
+        }),
+    );
+    assert_eq!(voting.get_proposal_da(&1, &2), None);
+}
+
+#[test]
 #[should_panic(expected = "HostError")]
 fn test_create_proposal_without_sbt_fails() {
     let (env, voting_id, tree_id, _, registry_id, member) = setup_env_with_registry();
