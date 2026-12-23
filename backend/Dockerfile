@@ -7,18 +7,17 @@
 # a from-scratch rebuild-and-diff check), which is out of scope for a single PR.
 
 # ---- builder ----
-# Pinned to Node 24 to match package.json engines + .nvmrc (#599, #1078). Mixing
-# Node 22 build layers with a Node 24 runtime breaks the better-sqlite3 /
-# sharp native ABI (better_sqlite3.node compiled for the wrong NODE_MODULE_VERSION).
+# Match the repository's Node 24.x package engines and .nvmrc. Builder and
+# runtime must stay on the same major ABI for better-sqlite3 and sharp.
 FROM node:24-bookworm-slim AS builder
 # python3 + build-essential: required to rebuild better-sqlite3/sharp from
-# source for the exact Node 24 ABI. Discarded with the builder stage either way.
+# source for the selected Node ABI. Discarded with the builder stage either way.
 RUN apt-get update && apt-get install -y --no-install-recommends python3 build-essential \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
-# Rebuild native modules for the Node 24 ABI even when the layer cache holds
+# Rebuild native modules for the selected Node ABI even when the layer cache holds
 # Node 20-compiled artifacts.
 RUN npm rebuild better-sqlite3 --build-from-source && npm rebuild sharp --build-from-source || true
 COPY . .

@@ -318,7 +318,31 @@ initHealthRoutes(
 initIndexerRoutes(triggerDaoMembershipSync);
 initClaimRoutes(services.stellar);
 
-mountRoutes(app, services, services.profile, { variant: "unversioned" });
+// Mount route handlers (metrics first, before CSRF/auth middleware)
+app.use(metricsRoutes);
+app.use(healthRoutes);
+app.use(analyticsRoutes);
+app.use(remediationRoutes);
+app.use(noStore, adminRoutes);
+app.use(noStore, votingRoutes);
+app.use(daoRoutes);
+app.use(ipfsRoutes);
+app.use(commentsRoutes);
+app.use(claimRoutes);
+app.use(indexerRoutes);
+app.use(bridgeRoutes);
+app.use(circuitRoutes);
+app.use(transactionRoutes);
+app.use(authRoutes);
+app.use(quadraticRoutes);
+app.use("/api/v1/nova", novaRoutes);
+app.use(noStore, thresholdRoutes);
+app.use(auditRoutes);
+app.use(noStore, randomnessRoutes);
+app.use(payRoutes);
+app.use(swapRoutes);
+app.use(rampRoutes);
+app.use(onboardingRoutes);
 
 // Response header advertising the default (unversioned) API version (#139).
 app.use((_req, res, next) => {

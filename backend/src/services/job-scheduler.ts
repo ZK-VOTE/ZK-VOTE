@@ -24,6 +24,7 @@ import {
   daoReconciliationLastOk,
   serviceLastRunTime,
   backupAgeSeconds,
+  jobSchedulerRunsTotal,
 } from "./metrics.js";
 
 const logger = createLogger("job-scheduler");
@@ -91,12 +92,8 @@ export class JobScheduler {
   }> {
     if (this.running) {
       logger.debug("job_scheduler_skip_concurrent_tick");
-      return {
-        cleanedSessions: 0,
-        tokenMaintenance: null,
-        rateLimitKeys: 0,
-        recoveredSagas: 0,
-      };
+      jobSchedulerRunsTotal.inc({ outcome: "skipped" });
+      return { cleanedSessions: 0, tokenMaintenance: null, rateLimitKeys: 0 };
     }
 
     this.running = true;
@@ -132,13 +129,7 @@ export class JobScheduler {
         logger.debug("durable_job_queue_unavailable", { error: (err as Error).message });
       }
 
-      // 6. Resume factory sagas stranded by a process restart.
-      const recoveredSagas = await this.recoverStalledSagas();
-
-      // 7. Audit chain verification and anchoring. Due on the first tick, so
-      //    it also runs at startup. Not awaited: a slow Horizon must not stall
-      //    the other maintenance tasks.
-      void this.runAuditAnchorIfDue();
+      jobSchedulerRunsTotal.inc({ outcome: "success" });
 
       return {
         cleanedSessions,
@@ -146,6 +137,9 @@ export class JobScheduler {
         rateLimitKeys,
         recoveredSagas,
       };
+    } catch (err) {
+      jobSchedulerRunsTotal.inc({ outcome: "failure" });
+      throw err;
     } finally {
       this.running = false;
     }

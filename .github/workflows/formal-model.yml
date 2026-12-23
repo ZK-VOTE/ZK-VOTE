@@ -4,6 +4,10 @@ on:
   pull_request:
     paths:
       - "formal-model/**"
+      - "circuits/vote.circom"
+      - "circuits/vote_template.circom"
+      - "circuits/merkle_tree.circom"
+      - "scripts/ci/check-vote-circuit-correspondence.mjs"
       - "contracts/voting/**"
       - "contracts/dao-registry/**"
       - "contracts/membership-sbt/**"
@@ -14,6 +18,10 @@ on:
     branches: [master, main]
     paths:
       - "formal-model/**"
+      - "circuits/vote.circom"
+      - "circuits/vote_template.circom"
+      - "circuits/merkle_tree.circom"
+      - "scripts/ci/check-vote-circuit-correspondence.mjs"
       - "contracts/voting/**"
       - "contracts/dao-registry/**"
       - "contracts/membership-sbt/**"
@@ -22,6 +30,16 @@ on:
       - ".github/workflows/formal-model.yml"
 
 jobs:
+  coq-vote-relation:
+    name: Coq Vote Relation Proofs
+    runs-on: ubuntu-latest
+    container:
+      image: coqorg/coq:8.20.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile Coq vote relation
+        run: coqc formal-model/vote/VoteRelation.v
+
   tlc-check:
     name: TLC Model Checker (required)
     runs-on: ubuntu-latest

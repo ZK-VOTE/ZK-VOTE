@@ -76,6 +76,24 @@ apalache mc --invariant=Invariants --length=20 ZKVote.tla
    invariants I1, I5, and I8 apply to it as well, but its unique comment
    edit/delete state machine is not covered.
 
+## Verification layers (do not conflate)
+
+The TLA+ specification above describes bounded system-level state transitions
+and protocol invariants. It does **not** establish soundness or completeness of
+the voting circuit's arithmetic constraints. The separate Coq relation model
+and its intentionally limited coverage are documented in
+[`VOTE-CIRCUIT-COVERAGE.md`](VOTE-CIRCUIT-COVERAGE.md).
+
+| Layer | Responsibility | Important limitation |
+|---|---|---|
+| TLA+ | System-level state transitions, liveness, and protocol behavior | Not a circuit proof |
+| Coq | Properties of the explicitly defined voting relation | Not proof of compiled R1CS or cryptography |
+| Circom/R1CS checks | Compile and inspect the deployed circuit representation | Compilation alone is not soundness proof |
+| Groth16 | Proof verification under the selected setup and cryptographic assumptions | Does not prove the circuit encodes the intended policy |
+| Soroban | On-chain verification, state rules, and authorization | Depends on deployed code, key registration, and host behavior |
+| Integration tests | Cross-component behavior in an exercised runtime topology | Tests are not unbounded formal proofs |
+| Monitoring | Detect operational failures and suspicious patterns | Detection does not prevent or prove correctness |
+
 ## Fixes Applied (2026-07-24)
 
 Based on PR #45 code review, the following issues were identified and fixed:

@@ -339,3 +339,120 @@ The blast radius of this vulnerability spanned across five operational surfaces:
 - #592: per-DAO registry pin service `registry-pin.ts` (`pinRegistry`/`verifyRegistryCaller` + allowlist + code-hash attestation); voting/dao-registry contracts pin keys; metrics `unauthenticated_rejection_total`, `cross_tenant_denial_total`.
 - #593: `ipfs.ts` `assertSbtMetadataSafe`/`sanitizeSbtUri` enforced on upload+fetch; frontend `lib/sbtSanitize.ts` sandboxed render; metric `sbt_xss_blocked_total`; on-chain `metadata_hash` pin key.
 - Migration `migration-540-593.ts` (registry_hash/metadata_hash backfill NULL audit + sponsorship_reserve_audit) with parity/dry-run gate. Blast radius: REST pay routes now 402-on-insufficient-reserve; WS unaffected; no legit flow depends on unpinned-registry/unbounded-batch/unsanitized-SVG (verified via grep for callers). Spike: 1000 sponsorships deplete guarded pre-tx; fake registry reverted post-pin; rent reduced via Temporary leaves; SVG XSS sanitized.
+
+---
+
+# Issue #506 — Formal Vote Relation and Cross-System Wiring Review
+
+**Status:** Partial remediation and explicit blockers. No incident or exploit is
+asserted by this report. Tests, builds, circuit compilation, Coq proofs, database
+migrations, and deployments were not executed as part of this change, per the
+requested workflow.
+
+## Root causes and validation gaps
+
+- A TLA+ state-machine model and a separate Lean Groth16 note are not a Coq
+  proof of the Circom vote constraints. The Lean files in this repository also
+  contain `sorry`/axiomatic placeholders and explicitly do not compile as a
+  complete cryptographic proof. A bounded system model cannot establish that a
+  witness satisfies the intended vote policy.
+- The vote circuit used a 32-bit `LessThan` comparator without independently
+  constraining both comparator operands to 32-bit integers; it also did not
+  reject a zero nullifier even though the contract does. This change adds
+  explicit `Num2Bits(32)` constraints and a non-zero nullifier constraint.
+- The source confirms the Soroban Groth16 verifier checks the public-input/IC
+  length, builds the four pairing terms, and returns false on failed pairing.
+  The contract also binds the configured signal order. Those facts do not
+  prove that the configured verification key is for the changed circuit.
+- The deployed backend composition root already constructs one
+  `defaultJobScheduler`; the actual index entrypoint starts and stops it.
+  Vote and query limiter middleware is on mounted route paths. The unversioned
+  `adminRoutes` was mounted twice; the first mount bypassed the later `noStore`
+  wrapper. It is now mounted once with that wrapper. Versioned routers continue
+  to mount it once per API namespace.
+
+## Blast radius
+
+Potential boundaries are the vote circuit and proving artifacts, Groth16 VK
+registration, Soroban vote verification and election-scoped nullifier storage,
+backend vote and administrative routes, rate limits, job scheduler, tenant
+scoped database records, Horizon transaction status, WAL replication, frontend
+proof generation/result state, and Prometheus/Grafana response. No evidence of
+actual production impact was collected. The public signal order did not change,
+but the circuit relation did; current WASM/proving keys must therefore not be
+assumed compatible.
+
+## Audit evidence and privacy-safe investigation
+
+For any future incident review, correlate redacted `access.log` request IDs and
+operation correlation metadata with route outcome and the Horizon transaction
+hash. Verify hashes against the relevant deployed contract identifier and
+network, then inspect contract events and proof-verification outcomes. Preserve
+migration/parity audit output and WAL/Litestream replication-lag records.
+Never include secrets, raw private witnesses, proof plaintext, wallet addresses,
+or raw nullifiers in metrics or general logs. The present change contains no
+captured production access logs, transaction hashes, contract identifiers, or
+migration execution evidence.
+
+## Changes made and exact coverage
+
+- Corrected vote circuit range constraints and aligned zero-nullifier rejection
+  with contract policy. Added witness tests for these cases; they were not run.
+- Added `formal-model/vote/VoteRelation.v` and a pinned Coq 8.20.1 CI job. The
+  Coq theorems concern only the explicitly defined relation predicates (range,
+  candidate ordering, nonzero/election-bound nullifier, Merkle membership
+  predicate, path bits, and a protocol-level used-nullifier precondition).
+- Added a source guard and CI R1CS compile/hash manifest. It is a review aid,
+  not semantic equivalence between the Coq model and compiled constraints.
+- Added rate-limit rejection, vote outcome, duplicate-nullifier conflict, and
+  scheduler tick metrics; added Prometheus alerts for observed metrics,
+  Horizon endpoint health/latency, database write health, and tenant denials.
+- Removed duplicate unversioned admin route registration. Scheduler lifecycle,
+  package pins (`snarkjs@0.7.5`, `@stellar/stellar-sdk@15.1.0`,
+  `prom-client@15.1.3`) and Rust target `wasm32v1-none` were already present.
+  Aligned the backend Docker builder/runtime from Node 22 to the repository's
+  Node 24.x manifests/.nvmrc. Migration parity is now invoked explicitly in
+  backend CI. These build/runtime changes were not executed here.
+
+## Unproven properties, blockers, and required rollout actions
+
+- Coq does not model BN254 field operations, Poseidon, Merkle hashing,
+  Circom compiler semantics, compiled R1CS satisfaction, Groth16 knowledge
+  soundness, trusted setup, serialization, or Soroban host pairings. No
+  theorem here proves deployed proof-verifier correctness or circuit
+  completeness for every valid protocol input.
+- The correspondence script checks source fragments and signal ordering and
+  records hashes. It does not derive Coq propositions from the R1CS or prove
+  semantic equivalence. Independent constraint review and witness
+  underconstraint analysis remain required.
+- The existing tenant migration 007 assigns historical NULL tenant IDs to the
+  literal `default`; it also writes a zero previous-hash sentinel. The prior
+  NULL/provenance may already be irrecoverable. No authoritative tenant
+  ownership table or complete historical ownership evidence was established in
+  this bounded inspection. A new backfill assigning tenants, fabricating hash
+  values, or rewriting already-applied migration checksums would be unsafe.
+  **Do not run a tenant/hash backfill until operators provide a trustworthy
+  ownership source and migration audit of existing production rows.**
+- The committed Docker Compose file does not provide a complete isolated
+  Soroban/Horizon, database, Litestream/S3, and backend integration topology;
+  existing Rust stress tests are ignored/manual and do not establish 50 truly
+  parallel deployed backend operations. No such test was run or claimed.
+- New circuit constraints require rebuilding the matching R1CS/WASM and
+  generating or approving a corresponding verification key through the
+  project's trusted setup process. Those ceremony artifacts, deployed VK
+  provenance, and testnet transaction evidence are external blockers. Do not
+  deploy this source change against the old VK.
+- The request-level duplicate-nullifier metric observes conflicts found in the
+  backend receipt store; it cannot identify all contract-side nullifier
+  conflicts because anonymous contract errors are intentionally collapsed.
+  The vote rejection alert likewise represents generic contract simulation
+  rejection, not a definitive classification as invalid proof.
+- The frontend public-input order remains unchanged. Its compiled prover/WASM
+  and VK artifacts are not regenerated here; frontend end-to-end compatibility
+  remains unverified.
+
+Before production rollout, complete tenant provenance audit, compile and review
+the R1CS, run the Coq and circuit gates, obtain/version the trusted-setup VK,
+prove contract/VK alignment, run topology-faithful concurrent integration
+tests with failure injection, verify migration parity against both databases,
+and perform a staged testnet rollout with safe Horizon/WAL audit evidence.
