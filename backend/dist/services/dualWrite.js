@@ -251,5 +251,15 @@ export const BRIDGED_TABLES = [
     "metadata",
     "partition_registry",
     "vote_receipts",
+    "vote_submissions",
+    "vote_jobs",
+    "transaction_log",
+    "audit_log",
+    "proof_commitments",
+    "treasury_signing_sessions",
+    "treasury_session_signatures",
+    "payment_jobs",
+    "ledger_entries",
+    "ledger_lines",
 ];
 //# sourceMappingURL=dualWrite.js.map

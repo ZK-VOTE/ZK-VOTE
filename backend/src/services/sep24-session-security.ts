@@ -342,8 +342,8 @@ export async function verifyPopupNonce(
     }
 
     // Constant-time comparison
-    const expected = Buffer.from(session.popup_nonce, "hex");
-    const received = Buffer.from(submittedNonce, "hex");
+    const expected = new Uint8Array(Buffer.from(session.popup_nonce, "hex"));
+    const received = new Uint8Array(Buffer.from(submittedNonce, "hex"));
     const matches =
       expected.length === received.length &&
       crypto.timingSafeEqual(expected, received);

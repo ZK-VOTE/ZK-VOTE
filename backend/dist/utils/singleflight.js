@@ -1,4 +1,4 @@
-import { coalescingHitsTotal, coalescingMissesTotal, coalescingWaitTime, } from "../services/metrics.js";
+import { coalescingHitsTotal, coalescingMissesTotal, coalescingWaitTime, normalizeCoalesceKey, } from "../services/metrics.js";
 export class SingleFlight {
     calls = new Map();
     /**
@@ -13,9 +13,10 @@ export class SingleFlight {
      */
     async do(key, fn, timeoutMs = 30000) {
         const existing = this.calls.get(key);
+        const operation = normalizeCoalesceKey(key);
         if (existing) {
-            coalescingHitsTotal.inc({ key });
-            const timer = coalescingWaitTime.startTimer({ key });
+            coalescingHitsTotal.inc({ operation });
+            const timer = coalescingWaitTime.startTimer({ operation });
             try {
                 return await existing.promise;
             }
@@ -23,7 +24,7 @@ export class SingleFlight {
                 timer();
             }
         }
-        coalescingMissesTotal.inc({ key });
+        coalescingMissesTotal.inc({ operation });
         const promise = new Promise((resolve, reject) => {
             // Execute the function
             const fnPromise = fn();

@@ -11,6 +11,8 @@
 import { createLogger } from "./logger.js";
 import { runMaintenanceTasks } from "./authTokens.js";
 import { getDb } from "./db.js";
+import { verifyAuditChain } from "./audit.js";
+import { updateRateLimitStoreMetric } from "../middleware/rateLimit.js";
 import { configuredAnchorStore, runAuditAnchorCycle } from "./audit-anchor.js";
 import { config } from "../config.js";
 import { factoryOrchestrator } from "./factory-orchestrator.js";
@@ -23,6 +25,8 @@ import {
   daoReconciliationRunsTotal,
   daoReconciliationLastOk,
   serviceLastRunTime,
+  audit_chain_valid,
+  audit_chain_last_verified_timestamp_seconds,
   backupAgeSeconds,
   jobSchedulerRunsTotal,
 } from "./metrics.js";
@@ -38,6 +42,7 @@ export class JobScheduler {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private intervalMs: number;
+  private lastAuditChainCheckMs = 0;
   private nextAuditAnchorAt = 0;
 
   constructor(options: JobSchedulerOptions = {}) {
@@ -93,7 +98,12 @@ export class JobScheduler {
     if (this.running) {
       logger.debug("job_scheduler_skip_concurrent_tick");
       jobSchedulerRunsTotal.inc({ outcome: "skipped" });
-      return { cleanedSessions: 0, tokenMaintenance: null, rateLimitKeys: 0 };
+      return {
+        cleanedSessions: 0,
+        tokenMaintenance: null,
+        rateLimitKeys: 0,
+        recoveredSagas: 0,
+      };
     }
 
     this.running = true;
@@ -128,6 +138,9 @@ export class JobScheduler {
         // Jobs table may not exist in environments running old migrations.
         logger.debug("durable_job_queue_unavailable", { error: (err as Error).message });
       }
+
+      const recoveredSagas = await this.recoverStalledSagas();
+      await this.runAuditAnchorIfDue();
 
       jobSchedulerRunsTotal.inc({ outcome: "success" });
 
@@ -197,13 +210,13 @@ export class JobScheduler {
    * limiter stores (best-effort: middleware may not be loaded in all contexts).
    */
   updateStoreMetrics(): number {
-    let count = 0;
+    let count = updateRateLimitStoreMetric();
     try {
       // Dynamic import path avoided to keep scheduler free of middleware
       // cycles; resolve via the global registry when available.
       const g = globalThis as { __rateLimitStoreSize?: () => number };
       if (typeof g.__rateLimitStoreSize === "function") {
-        count = g.__rateLimitStoreSize();
+        count = Math.max(count, g.__rateLimitStoreSize());
       }
     } catch {
       count = 0;
@@ -269,6 +282,31 @@ export class JobScheduler {
   checkStateReconciliation(): void {
     const db = getDb();
     let mismatches = 0;
+    const now = Date.now();
+    if (now - this.lastAuditChainCheckMs >= 5 * 60 * 1000) {
+      this.lastAuditChainCheckMs = now;
+      try {
+        const verification = verifyAuditChain();
+        audit_chain_valid.set(verification.valid ? 1 : 0);
+        audit_chain_last_verified_timestamp_seconds.set(now / 1000);
+        if (!verification.valid) {
+          reconciliation_mismatch_total.inc({
+            component: "audit_log",
+            mismatch_type: "hash_chain_invalid",
+          });
+          logger.error("audit_chain_verification_failed", {
+            checkedCount: verification.checkedCount,
+            brokenAtId: verification.brokenAtId,
+            reason: verification.reason,
+          });
+        }
+      } catch (err) {
+        audit_chain_valid.set(0);
+        logger.error("audit_chain_verification_error", {
+          error: (err as Error).message,
+        });
+      }
+    }
     try {
       // Check for orphan events or broken hashes in audit_log
       const unhashedAudit = db

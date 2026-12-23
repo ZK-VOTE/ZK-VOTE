@@ -1,6 +1,5 @@
-// @ts-nocheck
 /**
- * CORS Configuration & Utilities
+ * CORS Configuration & Utilities (#1071: @ts-nocheck removed).
  */
 import { config } from "./config.js";
 /**
@@ -8,9 +7,9 @@ import { config } from "./config.js";
  */
 export function getAllowedOrigins(input) {
     if (input === undefined) {
-        const corsOrigins = config?.corsOrigins ?? config?.corsOrigin;
-        if (corsOrigins) {
-            return getAllowedOrigins(corsOrigins);
+        const corsOrigins = config.corsOrigins;
+        if (corsOrigins && corsOrigins.length > 0) {
+            return getAllowedOrigins([...corsOrigins]);
         }
         return ["*"];
     }

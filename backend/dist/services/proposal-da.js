@@ -1,15 +1,16 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { config } from "../config.js";
-import { fetchStoredShare, getStoredBlob, recordSamplingAudit } from "./da-storage.js";
+import { fetchStoredShare, getStoredBlob, recordSamplingAudit, } from "./da-storage.js";
+import { namespaceForCid } from "./da-erasure.js";
 import { DaLightClient } from "./da-light-client.js";
-import { relayerKeypair, server } from "./stellar.js";
+import { callWithTimeout, relayerKeypair, server } from "./stellar.js";
 function bytesToHex(value) {
     return Buffer.from(value).toString("hex");
 }
 /** Read the proposal's DA commitment from Soroban and verify sampled shares. */
 export async function verifyProposalDa(daoId, proposalId) {
     const rpc = server;
-    const account = await rpc.getAccount(relayerKeypair.publicKey());
+    const account = await callWithTimeout(() => rpc.getAccount(relayerKeypair.publicKey()), "get_proposal_da_account");
     const contract = new StellarSdk.Contract(config.votingContractId);
     const operation = contract.call("get_proposal_da", StellarSdk.nativeToScVal(daoId, { type: "u64" }), StellarSdk.nativeToScVal(proposalId, { type: "u64" }));
     const transaction = new StellarSdk.TransactionBuilder(account, {
@@ -19,22 +20,49 @@ export async function verifyProposalDa(daoId, proposalId) {
         .addOperation(operation)
         .setTimeout(30)
         .build();
-    const simulation = await rpc.simulateTransaction(transaction);
-    if (!StellarSdk.rpc.Api.isSimulationSuccess(simulation) || !simulation.result?.retval) {
+    const simulation = await callWithTimeout(() => rpc.simulateTransaction(transaction), "simulate_proposal_da");
+    if (!StellarSdk.rpc.Api.isSimulationSuccess(simulation) ||
+        !simulation.result?.retval) {
         throw new Error("Unable to read the on-chain proposal DA commitment");
     }
     const commitment = StellarSdk.scValToNative(simulation.result.retval);
-    if (!commitment || !commitment.da_root || !commitment.content_hash || !commitment.namespace) {
+    if (!commitment ||
+        !commitment.da_root ||
+        !commitment.content_hash ||
+        !commitment.namespace) {
         throw new Error("Proposal has no on-chain DA commitment");
     }
     const daRoot = bytesToHex(commitment.da_root);
     const contentHash = bytesToHex(commitment.content_hash);
     const namespace = bytesToHex(commitment.namespace);
+    const proposalOperation = contract.call("get_proposal", StellarSdk.nativeToScVal(daoId, { type: "u64" }), StellarSdk.nativeToScVal(proposalId, { type: "u64" }));
+    const proposalTransaction = new StellarSdk.TransactionBuilder(account, {
+        fee: "100",
+        networkPassphrase: config.networkPassphrase,
+    })
+        .addOperation(proposalOperation)
+        .setTimeout(30)
+        .build();
+    const proposalSimulation = await callWithTimeout(() => rpc.simulateTransaction(proposalTransaction), "simulate_get_proposal_for_da");
+    if (!StellarSdk.rpc.Api.isSimulationSuccess(proposalSimulation) ||
+        !proposalSimulation.result?.retval) {
+        throw new Error("Unable to read proposal content CID for DA verification");
+    }
+    const proposal = StellarSdk.scValToNative(proposalSimulation.result.retval);
+    if (typeof proposal.content_cid !== "string") {
+        throw new Error("Proposal content CID is invalid");
+    }
     const blob = getStoredBlob(daRoot);
-    if (!blob || blob.contentHash !== contentHash || blob.namespace !== namespace) {
+    if (!blob ||
+        blob.cid !== proposal.content_cid ||
+        namespace !== namespaceForCid(proposal.content_cid) ||
+        blob.contentHash !== contentHash ||
+        blob.namespace !== namespace) {
         throw new Error("On-chain DA commitment is not present in the configured DA store");
     }
-    const result = await new DaLightClient({ shareFetcher: fetchStoredShare }).verifyAvailability({
+    const result = await new DaLightClient({
+        shareFetcher: fetchStoredShare,
+    }).verifyAvailability({
         root: daRoot,
         namespace,
         contentHash,

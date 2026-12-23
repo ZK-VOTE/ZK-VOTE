@@ -10,6 +10,7 @@
  * Cross-DAO queries use UNION ALL across all known partitions.
  */
 import { type Database as DatabaseType } from "better-sqlite3";
+import type { DbPort } from "./interfaces.js";
 /** Optional Prometheus sink — wired from boot so db.ts stays testable without prom-client. */
 export interface DbMetricsSink {
     setConnectionsActive(n: number): void;
@@ -19,6 +20,7 @@ export interface DbMetricsSink {
     incWriteFailover(result: "success" | "failure"): void;
 }
 export declare function setDbMetricsSink(sink: DbMetricsSink | null): void;
+export declare const dbPort: DbPort;
 export interface Event {
     id?: number;
     dao_id: number;
@@ -117,6 +119,34 @@ export declare function getWalSizeBytes(dbFile?: string | null): number;
  * a version mismatch reports time since the last successful write.
  */
 export declare function getReadReplicaLagMs(): number;
+/**
+ * Options for constructing one event-database connection (#1072).
+ *
+ * `createEventDb` is the single construction path for better-sqlite3 handles:
+ * every pragma and open mode lives here instead of being duplicated at each
+ * call site. `metrics`/config knobs are injected so construction is testable
+ * without module-level singletons.
+ */
+export interface CreateEventDbOptions {
+    /** File the connection opens. */
+    dbFile: string;
+    /** Open read-only (API query path). */
+    readonly?: boolean;
+    /** Fail when the file does not exist (read path guard). */
+    fileMustExist?: boolean;
+    /** busy_timeout pragma in ms (write path). */
+    busyTimeoutMs?: number;
+    /** Reject writes on this connection (read path hardening). */
+    queryOnly?: boolean;
+    /** Enable SQLite STRICT tables when the build supports them. */
+    strict?: boolean;
+}
+/**
+ * Construct and harden one event-database connection. Both the write and the
+ * readonly handles are produced by this factory — nothing else in the module
+ * calls `new Database(...)` directly.
+ */
+export declare function createEventDb(options: CreateEventDbOptions): DatabaseType;
 /**
  * Attempt to reopen the write connection after failure.
  * Read connection is left open so API queries can continue in degraded mode.
@@ -349,6 +379,13 @@ export declare function getAuditLogs(options?: AuditLogQueryOptions): {
  * All audit log rows in insertion order, for hash-chain verification.
  */
 export declare function getAllAuditLogsOrdered(): AuditLogRow[];
+/** Record one verification run. `anchorCount` is null if anchors were not read. */
+export declare function insertAuditVerification(result: {
+    valid: boolean;
+    checkedCount: number;
+    brokenAtId?: number;
+    reason?: string;
+}, anchorCount: number | null): void;
 /**
  * Unarchived rows older than the given ISO cutoff — candidates for rotation.
  */
@@ -558,7 +595,11 @@ export declare function getProofCommitment(commitmentHash: string): ProofCommitm
  * Returns null for records written before migration 004 (canonical_proof_hash
  * is NULL on those rows).
  */
-export declare function getProofCommitmentByCanonicalHash(canonicalHash: string): ProofCommitmentRecord | null;
+export declare function getProofCommitmentByCanonicalHash(canonicalHash: string, scope?: {
+    daoId: number;
+    proposalId: number;
+    nullifierHash?: string;
+}): ProofCommitmentRecord | null;
 export declare function recordAuthAudit(entry: {
     tokenId?: string | null;
     clientId?: string | null;
@@ -590,4 +631,29 @@ export declare function getVoteReceipt(nullifier: string): Record<string, unknow
  * Retrieve vote receipts for a specific DAO
  */
 export declare function getVoteReceiptsByDao(daoId: number, limit?: number, offset?: number): Record<string, unknown>[];
+export declare function insertRemediationAction(row: {
+    id: string;
+    timestamp: string;
+    action: string;
+    target: string;
+    reason: string;
+    actor: string;
+    actorIpHash: string;
+    idempotencyKey: string;
+    metadataJson?: string | null;
+    txHash?: string | null;
+}): void;
+export declare function getRemediationActionByIdempotencyKey(key: string): {
+    id: string;
+} | null;
+export declare function listRemediationActions(filters: {
+    action?: string;
+    target?: string;
+    limit?: number;
+    offset?: number;
+}): {
+    rows: any[];
+    total: number;
+};
+export declare function listPendingVoteJobs(limit?: number): any[];
 //# sourceMappingURL=db.d.ts.map

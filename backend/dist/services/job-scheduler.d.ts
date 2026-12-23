@@ -15,6 +15,8 @@ export declare class JobScheduler {
     private timer;
     private running;
     private intervalMs;
+    private lastAuditChainCheckMs;
+    private nextAuditAnchorAt;
     constructor(options?: JobSchedulerOptions);
     /**
      * Start recurring job scheduler loop
@@ -31,15 +33,34 @@ export declare class JobScheduler {
         cleanedSessions: number;
         tokenMaintenance: any;
         rateLimitKeys: number;
+        recoveredSagas: number;
     }>;
+    /** Run the audit anchor cycle once per configured interval. */
+    runAuditAnchorIfDue(now?: number): Promise<void>;
     /**
      * Evicts expired relay sessions and capabilities
      */
     cleanupStaleSessions(): number;
     /**
-     * Inspect and update rate limit metrics
+     * Inspect and update rate limit metrics (#598).
+     *
+     * Previously hardcoded to 0, so `zkvote_rate_limit_store_size` never moved
+     * and the exhaustion alert could not fire. Now sums the bounded in-process
+     * limiter stores (best-effort: middleware may not be loaded in all contexts).
      */
     updateStoreMetrics(): number;
+    /**
+     * Resume DAO-creation sagas that are still `in_progress`/`failed` after a
+     * restart. Each saga resumes from its last committed step; stepping is
+     * idempotent so a recovered worker never redeploys an existing component.
+     */
+    recoverStalledSagas(): Promise<number>;
+    /**
+     * Track backup staleness for the DR alert (#600). Age is derived from the
+     * backup module's last-success timestamp when available; unknown stays put
+     * so the alert only fires on measured staleness.
+     */
+    updateBackupAge(): void;
     /**
      * End-to-end DAO reconciliation (#577).
      *

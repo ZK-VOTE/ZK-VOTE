@@ -102,5 +102,5 @@ export declare function verify(tables: string[], countPrimary: PrimaryCounter): 
  */
 export declare function backfill(table: string, rows: Array<Record<string, unknown>>, conflictColumns: string[]): Promise<number>;
 /** Tables the bridge mirrors and verifies. */
-export declare const BRIDGED_TABLES: readonly ["daos", "events", "metadata", "partition_registry", "vote_receipts"];
+export declare const BRIDGED_TABLES: readonly ["daos", "events", "metadata", "partition_registry", "vote_receipts", "vote_submissions", "vote_jobs", "transaction_log", "audit_log", "proof_commitments", "treasury_signing_sessions", "treasury_session_signatures", "payment_jobs", "ledger_entries", "ledger_lines"];
 //# sourceMappingURL=dualWrite.d.ts.map

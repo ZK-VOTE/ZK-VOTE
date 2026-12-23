@@ -1,5 +1,5 @@
 /**
- * CORS Configuration & Utilities
+ * CORS Configuration & Utilities (#1071: @ts-nocheck removed).
  */
 import type { CorsOptions } from "cors";
 /**

@@ -81,7 +81,7 @@ export interface CacheMetrics {
     version: number;
     daoCount: number;
 }
-export declare const cacheEmitter: EventEmitter;
+export declare const cacheEmitter: EventEmitter<[never]>;
 /**
  * Get current immutable cache snapshot
  */

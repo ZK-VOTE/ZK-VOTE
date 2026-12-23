@@ -89,6 +89,29 @@ test("audit log: append-only triggers reject UPDATE/DELETE of core fields, but a
   );
 });
 
+test("audit log: hash chain remains verifiable across archive rotation", async () => {
+  const { recordAuditLog, verifyAuditChain, archiveOldAuditLogs } = await import(
+    "../src/services/audit.ts"
+  );
+  const archiveDir = fs.mkdtempSync(
+    path.join(tmpdir(), "zkvote-audit-chain-archive-"),
+  );
+
+  recordAuditLog({
+    action: "archive_chain_check",
+    endpoint: "POST /audit/archive-test",
+    authTokenId: null,
+    ipHash: null,
+    requestId: null,
+    statusCode: 200,
+  });
+  const archived = archiveOldAuditLogs(0, archiveDir);
+  assert.ok(archived.archivedCount > 0);
+  assert.equal(verifyAuditChain(archiveDir).valid, true);
+
+  fs.rmSync(archiveDir, { recursive: true, force: true });
+});
+
 test("audit log: verifyAuditChain flags a forged entry", async () => {
   const { initDb } = await import("../src/services/db.ts");
   const { recordAuditLog, verifyAuditChain } = await import(

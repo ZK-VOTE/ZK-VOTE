@@ -222,7 +222,8 @@ export function verifyShareProof(namespace, index, data, siblings, expectedRoot)
             return false;
         }
         const sibling = Buffer.from(siblingHex, "hex");
-        current = idx % 2 === 0 ? nodeHash(current, sibling) : nodeHash(sibling, current);
+        current =
+            idx % 2 === 0 ? nodeHash(current, sibling) : nodeHash(sibling, current);
         idx = Math.floor(idx / 2);
     }
     return current.toString("hex") === expectedRoot;

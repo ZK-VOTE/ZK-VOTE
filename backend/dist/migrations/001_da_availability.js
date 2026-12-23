@@ -1,5 +1,5 @@
 import { sql } from "kysely";
-import { DA_SCHEMA_STATEMENTS, backfillAndAuditNullsSync, createTenantColumnsSync } from "../services/da-schema.js";
+import { DA_SCHEMA_STATEMENTS, backfillAndAuditNullsSync, createTenantColumnsSync, } from "../services/da-schema.js";
 /** Apply the tenant-scoped DA tables and auditable legacy backfills. */
 export async function up(kysely, sqlite) {
     // SQLite's ALTER TABLE lacks ADD COLUMN IF NOT EXISTS; the shared helper

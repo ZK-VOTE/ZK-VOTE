@@ -113,4 +113,22 @@ export declare function logBackupCryptoEvent(level: "info" | "warn" | "error", e
     fileName?: string;
     error?: string;
 }): void;
+/**
+ * Assert a freshly-written backup is bound to the CURRENT key id.
+ *
+ * Rotation archives the old KEK into the key ring so historical snapshots stay
+ * decryptable, but litestream/WAL snapshots taken AFTER rotation must carry the
+ * new keyId. If the header still carries the old keyId, the rotation never took
+ * effect on the writer and a compromised old key can still decrypt the future
+ * — fail loudly instead of shipping the backup.
+ */
+export declare function assertBackupUsesCurrentKey(backupPath: string, currentKeyId: string): string;
+/**
+ * Empirical forward-secrecy check: a retired (old) key MUST NOT decrypt a
+ * backup taken under the current key. Resolves true when secrecy holds
+ * (decrypt with oldKey fails with WRONG_KEY), false otherwise. Used by the
+ * `backup:key-rotate` drill and the restore-test harness: old key before
+ * decrypts past snapshots, after rotation it must fail on new snapshots.
+ */
+export declare function assertForwardSecrecy(newBackupPath: string, oldKey: string, currentKeyId: string): Promise<boolean>;
 //# sourceMappingURL=backupCrypto.d.ts.map

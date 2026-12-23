@@ -355,6 +355,36 @@ export class ServiceSupervisor {
         return this.abortControllers.get(serviceName)?.signal;
     }
     /**
+     * Lifecycle dashboard for the /health/lifecycle endpoint (#924).
+     *
+     * Returns a compact, structured view of every registered worker: state,
+     * failure counts, dependency list, and aggregate summary counts.
+     */
+    getLifecycleDashboard() {
+        const services = Array.from(this.health.values());
+        const summary = {
+            total: services.length,
+            running: services.filter((s) => s.state === "running").length,
+            failed: services.filter((s) => s.state === "failed").length,
+            restarting: services.filter((s) => s.state === "restarting").length,
+            stopped: services.filter((s) => s.state === "stopped").length,
+        };
+        return {
+            uptime: process.uptime(),
+            isShuttingDown: this.shuttingDown,
+            services: services.map((s) => ({
+                name: s.name,
+                state: s.state,
+                consecutiveFailures: s.consecutiveFailures,
+                lastError: s.lastError,
+                startedAt: s.startedAt,
+                lastSuccessfulRun: s.lastSuccessfulRun,
+                dependencies: s.dependencies,
+            })),
+            summary,
+        };
+    }
+    /**
      * Clear all health and restart state (for testing)
      */
     reset() {

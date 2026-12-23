@@ -382,6 +382,27 @@ The blast radius of this vulnerability spanned across five operational surfaces:
 | **Frontend Build** | `npm run build` (in `frontend/`) | **Pass (exit 0)** |
 
 ---
+# P0 Audit Remediation Addendum — Transcript, Audit, and Operations
+
+**Date:** 2026-12-23
+**Scope:** Follow-up to the earlier trusted-setup and relayer findings above. This addendum supersedes any broader claims in the historical report that are not backed by the current implementation or validation below.
+
+## Blast radius and evidence boundaries
+
+- **Voting integrity:** An unattested or substituted Groth16 setup can invalidate the meaning of every vote verified against that key. Per-wallet/IP request limits are availability controls; they do not mitigate a forged proof or a key-registration mistake.
+- **Access logs vs. audit records:** Request/access logging and `audit_log` are separate data sets. The audit hash chain covers the persisted audit rows and their archived copies; it does not implicitly include arbitrary `access.log` files. Preserve and rotate access logs under their own retention/access-control policy. The scheduler now checks the live/archive audit chain and exposes `zkvote_audit_chain_valid` and `zkvote_audit_chain_last_verified_timestamp_seconds`.
+- **Horizon transaction hashes:** Local `events_<dao>` and vote-pipeline counts can detect count/hash-presence drift, but they do not prove that every stored hash was accepted by Horizon. Payment submission is serialized only within one process; this is not a distributed lock across multiple Fly machines. Ambiguous Horizon timeouts must not be blindly replayed.
+- **WAL/Litestream/S3:** WAL size and local read lag are separate from remote replication lag. A configured Litestream file alone is not evidence that S3 replication is current; operators must monitor Litestream's own replication status and retain restore drills.
+- **Beacon trust boundary:** The contract enforces a consecutive contribution hash chain and commits the contribution tip, combined beacon commitment, finalized Powers-of-Tau artifact hash, final zkey hash, and VK hash. It cannot itself execute Groth16 ceremony verification or authenticate a Bitcoin block source; those checks remain an off-chain verification and governance responsibility.
+
+## Remediation and validation status
+
+- The ceremony verifier performs snarkjs Powers-of-Tau and zkey mathematical checks by default, exports the VK, and emits the artifact-bound transcript hash. VK hashing now uses the exact point-byte serialization used by `Voting::hash_vk`; the R1CS path points to the normal compiled artifact. The synthetic fixture still explicitly disables mathematical and source-beacon verification and is not evidence of valid ceremony mathematics.
+- `TranscriptRegistry` enforces a consecutive hash chain, rejects zero and duplicate contributor tags, and binds the chain tip and artifact/beacon commitments at registration. This does not authenticate a Bitcoin block source or prove ceremony mathematics on-chain; governance must verify those off-chain artifacts.
+- PostgreSQL migrations now have structural counterparts through 014. Historical PostgreSQL 004 used the relay-metadata name while SQLite 004 was analytics; migrations 012 and 014 preserve the old deployed ID while adding relay metadata idempotently and repairing the analytics indexes. CI runs `migrate:parity` and applies every PostgreSQL up migration against a PostgreSQL 16 service.
+- Real-mode startup exposed invalid Prometheus label sets for relayer-key metrics; those labels were corrected. A separate 100-concurrent-operation test exercises `withSequenceLock` with `RELAYER_TEST_MODE=false` and asserts serialization and lock drain.
+- Validation on this branch: SQLite/PostgreSQL migration parity passed; all PostgreSQL up migrations 001–014 applied to a disposable local PostgreSQL container; `cargo test -p transcript-registry` passed (6 tests); `cargo test -p voting` passed (122 tests); targeted registry-backed Rust integration binaries passed; the registry and voting WASM packages built for `wasm32v1-none --release --locked`; the synthetic ceremony integrity suite passed; backend TypeScript build passed; and the 100-way real-mode sequence-lock regression passed. The complete Rust integration package still exposes unupdated fixtures that call `set_vk` without registry attestations, and the full backend suite remains non-green (first run: 270 passed, 159 failed, including a missing Jest-globals import that was subsequently fixed but not yet revalidated in a full run).
+- **Not represented as passing:** a fresh Git clone with clean `npm ci` across all packages, full real-artifact ceremony verification, Docker Compose app/observability topology testing, 100-way end-to-end HTTP/payment isolation testing, live Horizon reconciliation, or a Litestream-to-S3 lag/restore test. Existing production Compose requires deployment secrets and must not be started with placeholders. These deployment-dependent checks remain necessary before describing all P0 acceptance criteria as complete.
 
 # Fix Report — Issue #549: ZK Dependency Confusion & Float Pinning
 

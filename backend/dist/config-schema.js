@@ -1,554 +1,587 @@
 /**
- * Configuration Schema (Zod)
+ * Configuration Schema (Zod) — single source of truth (#1078).
  *
- * Single source of truth for all environment variables.
- * Provides type-safe access, validation, documentation, and .env.example generation.
- *
- * Every config variable must be declared here. The schema is the authoritative
- * reference — if a variable is used in code but not in this schema, it is a gap.
+ * This module owns the *authoritative* environment schema (`envSchema`, also
+ * aliased as `configSchema`). The runtime config object (`src/config.ts`) is
+ * derived from it, and `.env.example` is generated from it
+ * (`npm run config:generate`). No environment variable may be read anywhere in
+ * the backend without being declared here; CI enforces this with
+ * `npm run env:coverage` (scripts/check-env-coverage.ts).
  */
 import { z } from "zod";
 // ============================================
-// HELPERS
+// URL-list helper
 // ============================================
-/** Optional string that defaults to undefined when empty */
-const optionalString = z.string().optional();
-/** Comma-separated list that splits into an array */
-const commaSeparatedArray = z
-    .string()
-    .optional()
-    .transform((val) => val
-    ? val
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : undefined);
-/** Boolean env var: "true" = true, anything else = false. Defaults given via .default() */
-const envBool = (defaultVal = false) => z
-    .string()
-    .optional()
-    .transform((val) => {
-    if (val === undefined)
-        return defaultVal;
-    return val === "true" || val === "1";
-});
-/** Numeric env var with default */
-const envInt = (defaultVal) => z
-    .string()
-    .optional()
-    .transform((val) => {
-    if (val === undefined)
-        return defaultVal;
-    const parsed = parseInt(val, 10);
-    return isNaN(parsed) ? defaultVal : parsed;
-});
-/** Float env var with default */
-const envFloat = (defaultVal) => z
-    .string()
-    .optional()
-    .transform((val) => {
-    if (val === undefined)
-        return defaultVal;
-    const parsed = parseFloat(val);
-    return isNaN(parsed) ? defaultVal : parsed;
-});
-/** Stellar C-address format */
-const stellarContractId = z
-    .string()
-    .regex(/^C[A-Z2-7]{55}$/, "Must be a 56-character Stellar contract ID (C + 55 base32 chars)");
-// ============================================
-// CONFIGURATION SCHEMA
-// ============================================
-export const configSchema = z
-    .object({
-    // ── Server ──────────────────────────────────────────────────
-    PORT: envInt(3001)
-        .describe("HTTP server port for the relayer"),
-    // ── Soroban RPC ─────────────────────────────────────────────
-    SOROBAN_RPC_URL: z
-        .string()
-        .url("Must be a valid URL")
-        .default("http://localhost:8000/soroban/rpc")
-        .describe("Primary Soroban RPC endpoint URL"),
-    SOROBAN_RPC_URLS: commaSeparatedArray
-        .describe("Comma-separated list of RPC URLs for load balancing. Falls back to SOROBAN_RPC_URL"),
-    NETWORK_PASSPHRASE: z
-        .string()
-        .default("Standalone Network ; February 2017")
-        .describe("Stellar network passphrase (Standalone/Testnet/Public)"),
-    RPC_TIMEOUT_MS: envInt(30_000)
-        .describe("Timeout in ms for RPC calls"),
-    // ── Authentication ──────────────────────────────────────────
-    RELAYER_AUTH_TOKEN: z
-        .string()
-        .min(32, "Auth token must be at least 32 characters for security")
-        .describe("Shared secret token for write endpoints (vote, comment, sync)"),
-    RELAYER_SECRET_KEY: optionalString
-        .describe("Stellar secret key for the relayer account (kept in Vault/Fly secrets)"),
-    // ── Contract IDs ────────────────────────────────────────────
-    VOTING_CONTRACT_ID: stellarContractId.describe("Stellar contract ID for the Voting contract"),
-    TREE_CONTRACT_ID: stellarContractId.describe("Stellar contract ID for the MembershipTree contract"),
-    COMMENTS_CONTRACT_ID: stellarContractId.describe("Stellar contract ID for the Comments contract"),
-    DAO_REGISTRY_CONTRACT_ID: stellarContractId.optional().describe("Stellar contract ID for the DaoRegistry contract"),
-    MEMBERSHIP_SBT_CONTRACT_ID: stellarContractId.optional().describe("Stellar contract ID for the MembershipSBT contract"),
-    BRIDGE_CONTRACT_ID: stellarContractId.optional().describe("Stellar contract ID for the Bridge contract"),
-    CIRCUIT_REGISTRY_CONTRACT_ID: stellarContractId.optional().describe("Stellar contract ID for the CircuitRegistry contract"),
-    // ── VK Version ──────────────────────────────────────────────
-    VOTING_VK_VERSION: envInt(0)
-        .describe("Static verification key version override (0 = auto-detect)"),
-    // ── CORS ────────────────────────────────────────────────────
-    CORS_ORIGINS: z
+function urlListSchema(name) {
+    return z
         .string()
         .optional()
-        .describe("Comma-separated allowed origins for CORS (production: required exact URLs, no wildcards)"),
-    CORS_ORIGIN: optionalString
-        .describe("Comma-separated allowed origins for CORS. Default: * (all origins) - DEPRECATED: Use CORS_ORIGINS"),
-    // ── Logging ─────────────────────────────────────────────────
-    LOG_CLIENT_IP: z
-        .enum(["plain", "hash"])
-        .optional()
-        .describe("IP logging mode: 'plain' = raw IP, 'hash' = SHA-256 truncated, omit = skip"),
-    LOG_REQUEST_BODY: envBool(true)
-        .describe("Log request body keys on start (not values)"),
-    STRIP_REQUEST_BODIES: envBool(false)
-        .describe("Reject requests with a body (test mode safety)"),
-    RELAYER_GENERIC_ERRORS: envBool(false)
-        .describe("Suppress error details and body logging in responses"),
-    HEALTH_EXPOSE_DETAILS: envBool(true)
-        .describe("Expose detailed health info (requires auth)"),
-    HEALTHCHECK_PING: envBool(false)
-        .describe("Ping RPC on /health (adds latency)"),
-    // ── Event Indexer ───────────────────────────────────────────
-    INDEXER_ENABLED: envBool(true)
-        .describe("Enable Soroban event indexer polling"),
-    INDEXER_POLL_INTERVAL_MS: envInt(5000)
-        .describe("Polling interval for event indexer in ms"),
-    // ── DAO Sync ────────────────────────────────────────────────
-    DAO_SYNC_INTERVAL_MS: envInt(30_000)
-        .describe("Interval for syncing DAO metadata in ms"),
-    // ── Membership Sync ─────────────────────────────────────────
-    MEMBERSHIP_SYNC_INTERVAL_MS: envInt(600_000)
-        .describe("Interval for syncing membership state in ms"),
-    // ── IPFS / Pinata ───────────────────────────────────────────
-    PINATA_JWT: optionalString.describe("Pinata API JWT for IPFS pinning"),
-    PINATA_GATEWAY: optionalString.describe("Custom Pinata gateway URL (default: gateway.pinata.cloud)"),
-    // ── IPFS Pin Redundancy ─────────────────────────────────────
-    IPFS_BACKUP_DIR: z
-        .string()
-        .default("./data/ipfs-backup")
-        .describe("Local directory for content backups before pinning"),
-    WEB3_STORAGE_TOKEN: optionalString.describe("Web3.Storage API token for secondary pinning"),
-    PIN_VERIFY_INTERVAL_MS: envInt(3_600_000)
-        .describe("Interval between pin verification scans in ms (default: 1 hour)"),
-    PIN_ALERT_THRESHOLD: envInt(3)
-        .describe("Consecutive failures before alerting"),
-    PIN_AUTO_REPIN: envBool(true)
-        .describe("Automatically re-pin failed content from local backup"),
-    // ── Anti-Spam: Proof of Work ────────────────────────────────
-    POW_ENABLED: envBool(true)
-        .describe("Enable proof-of-work anti-spam"),
-    POW_DIFFICULTY: envInt(20)
-        .describe("PoW difficulty (higher = harder)"),
-    POW_CHALLENGE_TTL_MS: envInt(300_000)
-        .describe("PoW challenge TTL in ms (default: 5 minutes)"),
-    // ── Anti-Spam: Rate Limiting ────────────────────────────────
-    COMMITMENT_RATE_LIMIT: envInt(5)
-        .describe("Max commitments per window"),
-    COMMITMENT_RATE_WINDOW_MS: envInt(60_000)
-        .describe("Rate limit window in ms"),
-    // ── Anti-Spam: Community Flagging ───────────────────────────
-    FLAG_THRESHOLD: envInt(3)
-        .describe("Flags needed to trigger community flag"),
-    FLAG_POW_DIFFICULTY: envInt(10)
-        .describe("PoW difficulty for flag operations"),
-    // ── TTL Renewal Optimization ─────────────────────────────────
-    TTL_RENEWAL_INTERVAL_MS: envInt(604_800_000)
-        .describe("TTL renewal check interval in ms (default: 7 days)"),
-    TTL_RENEWAL_THRESHOLD_MS: envInt(1_209_600_000)
-        .describe("Renew TTL when remaining time is below this (default: 14 days)"),
-    TTL_GRACE_PERIOD_MS: envInt(259_200_000)
-        .describe("Grace period for TTL renewal in ms (default: 3 days)"),
-    TTL_BATCH_SIZE: envInt(5)
-        .describe("Max renewals per batch"),
-    TTL_CHECK_ENABLED: envBool(true)
-        .describe("Enable periodic TTL checks"),
-    TTL_COST_TRACKING_ENABLED: envBool(true)
-        .describe("Track TTL renewal costs"),
-    TTL_MAX_FEE: z
-        .string()
-        .default("1000000")
-        .describe("Maximum fee for TTL renewal transactions"),
-    TTL_SLIPPAGE_LEDGERS: envInt(8640)
-        .describe("Ledger slippage safety margin (~2 days)"),
-    // ── Backup & Archival ───────────────────────────────────────
-    BACKUP_INTERVAL_MS: envInt(86_400_000)
-        .describe("Backup interval in ms (default: 24 hours)"),
-    BACKUP_S3_BUCKET: optionalString.describe("S3 bucket for backups"),
-    S3_BUCKET: optionalString.describe("S3 bucket (alias for BACKUP_S3_BUCKET)"),
-    ARCHIVAL_AGE_DAYS: envInt(90)
-        .describe("Days before event archival"),
-    ARCHIVAL_INTERVAL_MS: envInt(86_400_000)
-        .describe("Archival check interval in ms"),
-    // ── Circuit Breakers ────────────────────────────────────────
-    CIRCUIT_BREAKER_RPC_FAILURE_THRESHOLD: envInt(5)
-        .describe("RPC failures before circuit opens"),
-    CIRCUIT_BREAKER_RPC_RESET_MS: envInt(30_000)
-        .describe("RPC circuit reset interval in ms"),
-    CIRCUIT_BREAKER_PINATA_FAILURE_THRESHOLD: envInt(5)
-        .describe("Pinata failures before circuit opens"),
-    CIRCUIT_BREAKER_PINATA_RESET_MS: envInt(30_000)
-        .describe("Pinata circuit reset interval in ms"),
-    CIRCUIT_BREAKER_GATEWAY_FAILURE_THRESHOLD: envInt(5)
-        .describe("Gateway failures before circuit opens"),
-    CIRCUIT_BREAKER_GATEWAY_RESET_MS: envInt(30_000)
-        .describe("Gateway circuit reset interval in ms"),
-    // ── Memory Monitoring ───────────────────────────────────────
-    MEMORY_MONITOR_INTERVAL_MS: envInt(60_000)
-        .describe("Memory monitoring interval in ms"),
-    MEMORY_LIMIT_MB: envInt(512)
-        .describe("Container memory limit in MB (should match fly.toml)"),
-    MEMORY_WARN_RATIO: envFloat(0.8)
-        .describe("Memory usage ratio for warning alerts"),
-    MEMORY_CRITICAL_RATIO: envFloat(0.95)
-        .describe("Memory usage ratio for critical alerts"),
-    MEMORY_AUTO_RESTART: envBool(true)
-        .describe("Auto-restart on critical memory usage"),
-    // ── Cache ───────────────────────────────────────────────────
-    MAX_CACHED_DAOS: envInt(5000)
-        .describe("Max DAOs cached in memory"),
-    DB_QUERY_CACHE_MAX_ENTRIES: envInt(500)
-        .describe("Max DB query cache entries"),
-    // ── Test Mode ───────────────────────────────────────────────
-    RELAYER_TEST_MODE: envBool(false)
-        .describe("Enable test mode (relaxes validation, bypasses crypto)"),
-    // ── Logging Sampling (NEW) ──────────────────────────────────
-    LOG_SAMPLING_RATE: envFloat(0.1)
-        .describe("Default sampling rate for successful requests (0.0-1.0)"),
-    LOG_SAMPLING_ERROR_RATE: envFloat(1.0)
-        .describe("Sampling rate for error responses (4xx/5xx, always 1.0 recommended)"),
-    LOG_SAMPLING_SLOW_RATE: envFloat(1.0)
-        .describe("Sampling rate for slow requests (>1s, always 1.0 recommended)"),
-    LOG_SLOW_THRESHOLD_MS: envInt(1000)
-        .describe("Response time threshold in ms to classify as slow"),
-    LOG_BODY_MAX_CHARS: envInt(2000)
-        .describe("Max characters to log from request/response bodies"),
-    // ── Hot-Reload Settings (NEW) ───────────────────────────────
-    HOT_RELOAD_ENABLED: envBool(false)
-        .describe("Enable config hot-reload for non-critical settings"),
-})
-    .passthrough(); // Allow extra env vars not in schema (e.g. NODE_ENV)
-// ============================================
-// VALIDATED CONFIGURATION
-// ============================================
-/**
- * Parse and validate environment variables against the schema.
- * Returns the validated config object and any warnings.
- */
-export function validateConfig(env = process.env) {
-    const warnings = [];
-    const result = configSchema.safeParse(env);
-    if (!result.success) {
-        const errors = result.error.errors;
-        const required = errors.filter((e) => e.code === "invalid_type" && e.received === "undefined");
-        const invalid = errors.filter((e) => e.code !== "invalid_type" || e.received !== "undefined");
-        if (required.length > 0) {
-            console.error(JSON.stringify({
-                level: "error",
-                event: "missing_required_config",
-                missing: required.map((e) => ({
-                    variable: e.path.join("."),
-                    message: e.message,
-                })),
-            }));
-        }
-        if (invalid.length > 0) {
-            console.error(JSON.stringify({
-                level: "error",
-                event: "invalid_config",
-                errors: invalid.map((e) => ({
-                    variable: e.path.join("."),
-                    message: e.message,
-                })),
-            }));
-        }
-        console.error("\nRun 'npm run config:generate' to create a .env file");
-        process.exit(1);
-    }
-    const raw = result.data;
-    // Build validated config object with snake_case → camelCase mapping
-    const config = {
-        // Server
-        port: raw.PORT,
-        // Soroban RPC
-        rpcUrl: raw.SOROBAN_RPC_URL,
-        rpcUrls: raw.SOROBAN_RPC_URLS ?? [raw.SOROBAN_RPC_URL],
-        networkPassphrase: raw.NETWORK_PASSPHRASE,
-        rpcTimeoutMs: raw.RPC_TIMEOUT_MS,
-        // Auth
-        relayerAuthToken: raw.RELAYER_AUTH_TOKEN,
-        relayerSecretKey: raw.RELAYER_SECRET_KEY,
-        // Contract IDs
-        votingContractId: raw.VOTING_CONTRACT_ID,
-        treeContractId: raw.TREE_CONTRACT_ID,
-        commentsContractId: raw.COMMENTS_CONTRACT_ID,
-        daoRegistryContractId: raw.DAO_REGISTRY_CONTRACT_ID,
-        membershipSbtContractId: raw.MEMBERSHIP_SBT_CONTRACT_ID,
-        bridgeContractId: raw.BRIDGE_CONTRACT_ID,
-        circuitRegistryContractId: raw.CIRCUIT_REGISTRY_CONTRACT_ID,
-        // VK Version
-        staticVkVersion: raw.VOTING_VK_VERSION || undefined,
-        // CORS
-        corsOrigins: raw.CORS_ORIGINS
-            ? raw.CORS_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean)
-            : raw.CORS_ORIGIN
-                ? raw.CORS_ORIGIN.split(",").map((o) => o.trim()).filter(Boolean)
-                : "*",
-        // Logging
-        logClientIp: raw.LOG_CLIENT_IP,
-        logRequestBody: raw.LOG_REQUEST_BODY,
-        stripRequestBodies: raw.STRIP_REQUEST_BODIES,
-        genericErrors: raw.RELAYER_GENERIC_ERRORS,
-        healthExposeDetails: raw.HEALTH_EXPOSE_DETAILS,
-        healthcheckPing: raw.HEALTHCHECK_PING,
-        // Event Indexer
-        indexerEnabled: raw.INDEXER_ENABLED,
-        indexerPollIntervalMs: raw.INDEXER_POLL_INTERVAL_MS,
-        // DAO Sync
-        daoSyncIntervalMs: raw.DAO_SYNC_INTERVAL_MS,
-        // Membership Sync
-        membershipSyncIntervalMs: raw.MEMBERSHIP_SYNC_INTERVAL_MS,
-        // IPFS
-        pinataJwt: raw.PINATA_JWT,
-        pinataGateway: raw.PINATA_GATEWAY,
-        ipfsEnabled: !!raw.PINATA_JWT,
-        // IPFS Pin Redundancy
-        ipfsBackupDir: raw.IPFS_BACKUP_DIR,
-        web3StorageToken: raw.WEB3_STORAGE_TOKEN,
-        pinVerifyIntervalMs: raw.PIN_VERIFY_INTERVAL_MS,
-        pinAlertThreshold: raw.PIN_ALERT_THRESHOLD,
-        pinAutoRepin: raw.PIN_AUTO_REPIN,
-        // Anti-Spam
-        powEnabled: raw.POW_ENABLED,
-        powDifficulty: raw.POW_DIFFICULTY,
-        powChallengeTtlMs: raw.POW_CHALLENGE_TTL_MS,
-        commitmentRateLimit: raw.COMMITMENT_RATE_LIMIT,
-        commitmentRateWindowMs: raw.COMMITMENT_RATE_WINDOW_MS,
-        flagThreshold: raw.FLAG_THRESHOLD,
-        flagPowDifficulty: raw.FLAG_POW_DIFFICULTY,
-        // TTL Renewal
-        ttlRenewalIntervalMs: raw.TTL_RENEWAL_INTERVAL_MS,
-        ttlRenewalThresholdMs: raw.TTL_RENEWAL_THRESHOLD_MS,
-        ttlGracePeriodMs: raw.TTL_GRACE_PERIOD_MS,
-        ttlBatchSize: raw.TTL_BATCH_SIZE,
-        ttlCheckEnabled: raw.TTL_CHECK_ENABLED,
-        ttlCostTrackingEnabled: raw.TTL_COST_TRACKING_ENABLED,
-        ttlMaxFee: raw.TTL_MAX_FEE,
-        ttlSlippageLedgers: raw.TTL_SLIPPAGE_LEDGERS,
-        // Backup & Archival
-        backupIntervalMs: raw.BACKUP_INTERVAL_MS,
-        s3Bucket: raw.BACKUP_S3_BUCKET || raw.S3_BUCKET,
-        archivalAgeDays: raw.ARCHIVAL_AGE_DAYS,
-        archivalIntervalMs: raw.ARCHIVAL_INTERVAL_MS,
-        // Circuit Breakers
-        circuitBreakerRpcFailureThreshold: raw.CIRCUIT_BREAKER_RPC_FAILURE_THRESHOLD,
-        circuitBreakerRpcResetMs: raw.CIRCUIT_BREAKER_RPC_RESET_MS,
-        circuitBreakerPinataFailureThreshold: raw.CIRCUIT_BREAKER_PINATA_FAILURE_THRESHOLD,
-        circuitBreakerPinataResetMs: raw.CIRCUIT_BREAKER_PINATA_RESET_MS,
-        circuitBreakerGatewayFailureThreshold: raw.CIRCUIT_BREAKER_GATEWAY_FAILURE_THRESHOLD,
-        circuitBreakerGatewayResetMs: raw.CIRCUIT_BREAKER_GATEWAY_RESET_MS,
-        // Memory Monitoring
-        memoryMonitorIntervalMs: raw.MEMORY_MONITOR_INTERVAL_MS,
-        memoryLimitMb: raw.MEMORY_LIMIT_MB,
-        memoryWarnRatio: raw.MEMORY_WARN_RATIO,
-        memoryCriticalRatio: raw.MEMORY_CRITICAL_RATIO,
-        memoryAutoRestart: raw.MEMORY_AUTO_RESTART,
-        // Cache
-        maxCachedDaos: raw.MAX_CACHED_DAOS,
-        dbQueryCacheMaxEntries: raw.DB_QUERY_CACHE_MAX_ENTRIES,
-        // Test Mode
-        testMode: raw.RELAYER_TEST_MODE,
-        // Logging Sampling
-        logSamplingRate: raw.LOG_SAMPLING_RATE,
-        logSamplingErrorRate: raw.LOG_SAMPLING_ERROR_RATE,
-        logSamplingSlowRate: raw.LOG_SAMPLING_SLOW_RATE,
-        logSlowThresholdMs: raw.LOG_SLOW_THRESHOLD_MS,
-        logBodyMaxChars: raw.LOG_BODY_MAX_CHARS,
-        // Hot-Reload
-        hotReloadEnabled: raw.HOT_RELOAD_ENABLED,
-    };
-    // Test mode warnings
-    if (config.testMode) {
-        warnings.push("Test mode enabled — relayer auth and crypto checks are relaxed");
-    }
-    // Check for missing optional but recommended vars
-    if (!config.daoRegistryContractId) {
-        warnings.push("DAO_REGISTRY_CONTRACT_ID not set — DAO sync features unavailable");
-    }
-    if (!config.pinataJwt) {
-        warnings.push("PINATA_JWT not set — IPFS features unavailable");
-    }
-    return { config, warnings };
+        .refine((value) => !value ||
+        value
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .every((s) => z.string().url().safeParse(s).success), `${name} must be a comma-separated list of URLs`);
 }
 // ============================================
-// .env.example GENERATION
+// STARTUP PROFILE (#358 follow-up)
+// ============================================
+/** Roles a process can be started as. `all` is the backwards-compatible default. */
+export const STARTUP_PROFILES = ["all", "relayer", "indexer", "api"];
+/**
+ * Resolve a startup profile into explicit role flags. An `all` profile enables
+ * every role; the single-role profiles enable exactly one. Explicit boolean
+ * overrides always win, so deployments can combine roles without a new enum.
+ */
+export function resolveStartupProfile(input = {}) {
+    const options = typeof input === "string" ? { profile: input } : input;
+    const profile = options.profile ?? "all";
+    if (!STARTUP_PROFILES.includes(profile)) {
+        throw new Error(`Unknown STARTUP_PROFILE "${profile}"; expected one of ${STARTUP_PROFILES.join(", ")}`);
+    }
+    const defaults = profile === "all"
+        ? {
+            profile,
+            enableRelayer: true,
+            enableIndexer: true,
+            enableApi: true,
+        }
+        : {
+            profile,
+            enableRelayer: profile === "relayer",
+            enableIndexer: profile === "indexer",
+            enableApi: profile === "api",
+        };
+    return {
+        ...defaults,
+        enableRelayer: options.enableRelayer ?? defaults.enableRelayer,
+        enableIndexer: options.enableIndexer ?? defaults.enableIndexer,
+        enableApi: options.enableApi ?? defaults.enableApi,
+    };
+}
+// ============================================
+// ENVIRONMENT SCHEMA (ZOD VALIDATION)
 // ============================================
 /**
- * Generate a .env.example file from the Zod schema.
- * Called via: npm run config:generate
+ * The one environment schema. Declared once here; `src/config.ts` parses it at
+ * boot (fail-fast per SPIKE-130) and `scripts/generate-env-example.ts` derives
+ * `.env.example` from it. Keys are grouped by subsystem; every key that any
+ * module reads via `validatedEnv.*` or `process.env.*` must appear here.
  */
-export function generateEnvExample() {
-    const lines = [
-        "# ============================================",
-        "# ZKVote Relayer — Auto-generated .env.example",
-        "# Generated from config-schema.ts",
-        "# DO NOT EDIT MANUALLY — regenerate with: npm run config:generate",
-        "# ============================================",
-        "",
-    ];
-    // Group variables by category
-    const categories = {
-        "Server": [
-            { key: "PORT", description: "HTTP server port", default: "3001", required: false },
-        ],
-        "Soroban RPC": [
-            { key: "SOROBAN_RPC_URL", description: "Primary Soroban RPC endpoint", default: "http://localhost:8000/soroban/rpc", required: false },
-            { key: "SOROBAN_RPC_URLS", description: "Comma-separated RPC URLs for load balancing", default: "(empty — uses SOROBAN_RPC_URL)", required: false },
-            { key: "NETWORK_PASSPHRASE", description: "Stellar network passphrase", default: "Standalone Network ; February 2017", required: false },
-            { key: "RPC_TIMEOUT_MS", description: "RPC call timeout in ms", default: "30000", required: false },
-        ],
-        "Authentication (REQUIRED)": [
-            { key: "RELAYER_AUTH_TOKEN", description: "Shared secret for write endpoints (min 32 chars)", default: "REPLACE_ME_WITH_SECURE_TOKEN_MIN_32_CHARS", required: true },
-            { key: "RELAYER_SECRET_KEY", description: "Stellar relayer secret key (from Vault/Fly secrets)", default: "(from secrets backend)", required: false },
-        ],
-        "Contract IDs (REQUIRED)": [
-            { key: "VOTING_CONTRACT_ID", description: "Voting contract address", default: "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", required: true },
-            { key: "TREE_CONTRACT_ID", description: "MembershipTree contract address", default: "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", required: true },
-            { key: "COMMENTS_CONTRACT_ID", description: "Comments contract address", default: "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", required: true },
-            { key: "DAO_REGISTRY_CONTRACT_ID", description: "DaoRegistry contract address", default: "(optional)", required: false },
-            { key: "MEMBERSHIP_SBT_CONTRACT_ID", description: "MembershipSBT contract address", default: "(optional)", required: false },
-            { key: "BRIDGE_CONTRACT_ID", description: "Bridge contract address", default: "(optional)", required: false },
-            { key: "CIRCUIT_REGISTRY_CONTRACT_ID", description: "CircuitRegistry contract address", default: "(optional)", required: false },
-        ],
-        "VK Version": [
-            { key: "VOTING_VK_VERSION", description: "Static VK version override (0 = auto)", default: "0", required: false },
-        ],
-        "CORS": [
-            { key: "CORS_ORIGIN", description: "Comma-separated allowed origins", default: "* (all origins)", required: false },
-        ],
-        "Logging": [
-            { key: "LOG_CLIENT_IP", description: "IP logging: 'plain' | 'hash' (omit = skip)", default: "(skip)", required: false },
-            { key: "LOG_REQUEST_BODY", description: "Log request body keys", default: "true", required: false },
-            { key: "STRIP_REQUEST_BODIES", description: "Reject requests with body (test safety)", default: "false", required: false },
-            { key: "RELAYER_GENERIC_ERRORS", description: "Suppress error details in responses", default: "false", required: false },
-            { key: "HEALTH_EXPOSE_DETAILS", description: "Expose detailed health info", default: "true", required: false },
-            { key: "HEALTHCHECK_PING", description: "Ping RPC on /health", default: "false", required: false },
-        ],
-        "Event Indexer": [
-            { key: "INDEXER_ENABLED", description: "Enable event indexer polling", default: "true", required: false },
-            { key: "INDEXER_POLL_INTERVAL_MS", description: "Polling interval in ms", default: "5000", required: false },
-        ],
-        "DAO Sync": [
-            { key: "DAO_SYNC_INTERVAL_MS", description: "DAO metadata sync interval", default: "30000", required: false },
-        ],
-        "Membership Sync": [
-            { key: "MEMBERSHIP_SYNC_INTERVAL_MS", description: "Membership state sync interval", default: "600000", required: false },
-        ],
-        "IPFS / Pinata": [
-            { key: "PINATA_JWT", description: "Pinata API JWT", default: "(optional)", required: false },
-            { key: "PINATA_GATEWAY", description: "Custom Pinata gateway URL", default: "gateway.pinata.cloud", required: false },
-        ],
-        "IPFS Pin Redundancy": [
-            { key: "IPFS_BACKUP_DIR", description: "Local backup directory", default: "./data/ipfs-backup", required: false },
-            { key: "WEB3_STORAGE_TOKEN", description: "Web3.Storage API token", default: "(optional)", required: false },
-            { key: "PIN_VERIFY_INTERVAL_MS", description: "Pin verification scan interval", default: "3600000", required: false },
-            { key: "PIN_ALERT_THRESHOLD", description: "Failures before alerting", default: "3", required: false },
-            { key: "PIN_AUTO_REPIN", description: "Auto re-pin failed content", default: "true", required: false },
-        ],
-        "Anti-Spam: Proof of Work": [
-            { key: "POW_ENABLED", description: "Enable PoW anti-spam", default: "true", required: false },
-            { key: "POW_DIFFICULTY", description: "PoW difficulty", default: "20", required: false },
-            { key: "POW_CHALLENGE_TTL_MS", description: "PoW challenge TTL", default: "300000", required: false },
-        ],
-        "Anti-Spam: Rate Limiting": [
-            { key: "COMMITMENT_RATE_LIMIT", description: "Max commitments per window", default: "5", required: false },
-            { key: "COMMITMENT_RATE_WINDOW_MS", description: "Rate limit window", default: "60000", required: false },
-        ],
-        "Anti-Spam: Community Flagging": [
-            { key: "FLAG_THRESHOLD", description: "Flags to trigger action", default: "3", required: false },
-            { key: "FLAG_POW_DIFFICULTY", description: "PoW difficulty for flags", default: "10", required: false },
-        ],
-        "TTL Renewal": [
-            { key: "TTL_RENEWAL_INTERVAL_MS", description: "Renewal check interval", default: "604800000", required: false },
-            { key: "TTL_RENEWAL_THRESHOLD_MS", description: "Renewal threshold", default: "1209600000", required: false },
-            { key: "TTL_GRACE_PERIOD_MS", description: "Grace period", default: "259200000", required: false },
-            { key: "TTL_BATCH_SIZE", description: "Max renewals per batch", default: "5", required: false },
-            { key: "TTL_CHECK_ENABLED", description: "Enable periodic TTL checks", default: "true", required: false },
-            { key: "TTL_COST_TRACKING_ENABLED", description: "Track TTL costs", default: "true", required: false },
-            { key: "TTL_MAX_FEE", description: "Max fee for TTL renewal", default: "1000000", required: false },
-            { key: "TTL_SLIPPAGE_LEDGERS", description: "Ledger slippage safety", default: "8640", required: false },
-        ],
-        "Backup & Archival": [
-            { key: "BACKUP_INTERVAL_MS", description: "Backup interval", default: "86400000", required: false },
-            { key: "BACKUP_S3_BUCKET", description: "S3 bucket for backups", default: "(optional)", required: false },
-            { key: "ARCHIVAL_AGE_DAYS", description: "Days before archival", default: "90", required: false },
-            { key: "ARCHIVAL_INTERVAL_MS", description: "Archival check interval", default: "86400000", required: false },
-        ],
-        "Circuit Breakers": [
-            { key: "CIRCUIT_BREAKER_RPC_FAILURE_THRESHOLD", description: "RPC failures before open", default: "5", required: false },
-            { key: "CIRCUIT_BREAKER_RPC_RESET_MS", description: "RPC circuit reset", default: "30000", required: false },
-            { key: "CIRCUIT_BREAKER_PINATA_FAILURE_THRESHOLD", description: "Pinata failures before open", default: "5", required: false },
-            { key: "CIRCUIT_BREAKER_PINATA_RESET_MS", description: "Pinata circuit reset", default: "30000", required: false },
-            { key: "CIRCUIT_BREAKER_GATEWAY_FAILURE_THRESHOLD", description: "Gateway failures before open", default: "5", required: false },
-            { key: "CIRCUIT_BREAKER_GATEWAY_RESET_MS", description: "Gateway circuit reset", default: "30000", required: false },
-        ],
-        "Memory Monitoring": [
-            { key: "MEMORY_MONITOR_INTERVAL_MS", description: "Memory check interval", default: "60000", required: false },
-            { key: "MEMORY_LIMIT_MB", description: "Container memory limit (MB)", default: "512", required: false },
-            { key: "MEMORY_WARN_RATIO", description: "Warning threshold ratio", default: "0.8", required: false },
-            { key: "MEMORY_CRITICAL_RATIO", description: "Critical threshold ratio", default: "0.95", required: false },
-            { key: "MEMORY_AUTO_RESTART", description: "Auto-restart on critical memory", default: "true", required: false },
-        ],
-        "Cache": [
-            { key: "MAX_CACHED_DAOS", description: "Max DAOs cached", default: "5000", required: false },
-            { key: "DB_QUERY_CACHE_MAX_ENTRIES", description: "Max DB cache entries", default: "500", required: false },
-        ],
-        "Logging Sampling (NEW)": [
-            { key: "LOG_SAMPLING_RATE", description: "Default sampling rate (0.0-1.0)", default: "0.1", required: false },
-            { key: "LOG_SAMPLING_ERROR_RATE", description: "Error response sampling (recommend 1.0)", default: "1.0", required: false },
-            { key: "LOG_SAMPLING_SLOW_RATE", description: "Slow request sampling (recommend 1.0)", default: "1.0", required: false },
-            { key: "LOG_SLOW_THRESHOLD_MS", description: "Slow request threshold (ms)", default: "1000", required: false },
-            { key: "LOG_BODY_MAX_CHARS", description: "Max chars logged from bodies", default: "2000", required: false },
-        ],
-        "Test Mode": [
-            { key: "RELAYER_TEST_MODE", description: "Enable test mode", default: "false", required: false },
-        ],
-        "Hot-Reload": [
-            { key: "HOT_RELOAD_ENABLED", description: "Enable config hot-reload", default: "false", required: false },
-        ],
-    };
-    for (const [category, vars] of Object.entries(categories)) {
-        lines.push(`# ── ${category} ${"─".repeat(Math.max(0, 40 - category.length))}`);
-        for (const v of vars) {
-            lines.push(`# ${v.description}`);
-            if (v.required) {
-                lines.push(`${v.key}=${v.default}`);
-            }
-            else {
-                lines.push(`# ${v.key}=${v.default}`);
-            }
-            lines.push("");
-        }
-    }
-    lines.push("# ============================================");
-    lines.push("# BN254 CONSTANTS (DO NOT CHANGE)");
-    lines.push("# ============================================");
-    lines.push("# BN254 scalar field modulus (Fr):");
-    lines.push("# 21888242871839275222246405745257275088548364400416034343698204186575808495617");
-    lines.push("# BN254 base field modulus (Fq):");
-    lines.push("# 21888242871839275222246405745257275088696311157297823662689037894645226208583");
-    lines.push("");
-    return lines.join("\n");
-}
+export const envSchema = z.object({
+    STARTUP_PROFILE: z.enum(STARTUP_PROFILES).default("all"),
+    ENABLE_RELAYER: z.enum(["true", "false"]).optional(),
+    ENABLE_INDEXER: z.enum(["true", "false"]).optional(),
+    ENABLE_API: z.enum(["true", "false"]).optional(),
+    NODE_ENV: z
+        .enum(["development", "production", "test"])
+        .default("development"),
+    PORT: z.coerce.number().int().positive().default(3001),
+    CLUSTER_ENABLED: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    CLUSTER_WORKERS: z.coerce.number().int().positive().optional(),
+    WORKER_COUNT: z.coerce.number().int().positive().optional(),
+    WEB_CONCURRENCY: z.coerce.number().int().positive().optional(),
+    SOROBAN_RPC_URL: z.string().url().optional(),
+    SOROBAN_RPC_URLS: z.string().optional(),
+    NETWORK_PASSPHRASE: z.string().optional(),
+    RPC_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+    SHUTDOWN_DRAIN_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+    RELAYER_AUTH_TOKEN: z.string().optional(),
+    RELAYER_SECRET_KEY: z.string().optional(),
+    RELAYER_THRESHOLD_PARTICIPANTS: z.string().optional(),
+    RELAYER_SECONDARY_SECRET_KEY: z.string().optional(),
+    RELAYER_SECONDARY_PUBLIC_KEY: z.string().optional(),
+    RELAYER_MIN_BALANCE_XLM: z.coerce.number().positive().default(5),
+    RELAYER_AUTO_ROTATE_LOW_BALANCE: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    RELAYER_ROTATION_DRAIN_WINDOW_MS: z.coerce.number().int().min(0).default(300000),
+    RELAYER_ROTATION_MIN_FUNDING_XLM: z.coerce.number().min(0).default(10),
+    RELAYER_KEY_MAX_AGE_DAYS: z.coerce.number().positive().default(90),
+    RELAYER_COMPROMISE_SLO_SECONDS: z.coerce.number().positive().default(300),
+    RELAYER_COMPROMISE_COOLDOWN_MS: z.coerce.number().int().min(0).default(600000),
+    RELAYER_SWEEP_SAFE_ACCOUNT: z
+        .string()
+        .regex(/^G[A-Z2-7]{55}$/, "RELAYER_SWEEP_SAFE_ACCOUNT must be a Stellar G... account")
+        .optional(),
+    RELAYER_SIGNING_TIERS_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    RELAYER_TIER_LIMITS: z.string().optional(),
+    RELAYER_COSIGNER_KEYS: z.string().optional(),
+    RELAYER_BREAK_GLASS_SECRET: z.string().min(32).optional(),
+    FRIENDBOT_URL: z.string().url().optional(),
+    RELAYER_SIGNER_TYPE: z
+        .enum(["local", "aws_kms", "gcp_kms", "pkcs11", "threshold"])
+        .default("local"),
+    // Declared exactly once (#1078): optional override of the derived key.
+    RELAYER_PUBLIC_KEY: z.string().default(""),
+    KMS_KEY_ID: z.string().optional(),
+    KMS_REGION: z.string().optional(),
+    KMS_PROVIDER: z.string().optional(),
+    AUTH_MASTER_KEY: z.string().optional(),
+    // Notification delivery (ZV-037 / #886).
+    NOTIFY_EMAIL_RELAY_URL: z.string().url().optional(),
+    NOTIFY_EMAIL_RELAY_TOKEN: z.string().min(1).optional(),
+    NOTIFY_EMAIL_FROM: z.string().min(3).default("ZK-VOTE <no-reply@zkvote.local>"),
+    NOTIFY_VAPID_PUBLIC_KEY: z.string().min(1).optional(),
+    NOTIFY_VAPID_PRIVATE_KEY: z.string().min(1).optional(),
+    NOTIFY_VAPID_SUBJECT: z.string().min(1).default("mailto:ops@zkvote.local"),
+    NOTIFY_PUBLIC_URL: z.string().url().default("http://localhost:3000"),
+    NOTIFY_SUBSCRIPTION_TTL_DAYS: z.coerce.number().int().positive().default(180),
+    NOTIFY_BATCH_SIZE: z.coerce.number().int().positive().max(500).default(50),
+    NOTIFY_MAX_ATTEMPTS: z.coerce.number().int().positive().max(20).default(5),
+    // Decentralized relay network (MPC submitter). Off by default: the
+    // centralized relayer remains the submission path until MPC nodes exist.
+    DECENTRALIZED_RELAY_ENABLED: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    MPC_QUORUM_SIZE: z.coerce.number().int().min(1).default(1),
+    MPC_RELAY_NODE_URLS: urlListSchema("MPC_RELAY_NODE_URLS"),
+    RELAY_QUORUM_SIZE: z.coerce.number().int().min(1).default(3),
+    // Cover traffic / missing-vote monitor loop over the decentralized relay.
+    COVER_TRAFFIC_ENABLED: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    COVER_TRAFFIC_INTERVAL_MS: z.coerce.number().int().positive().default(60000),
+    COVER_TRAFFIC_BATCH_SIZE: z.coerce.number().int().positive().default(1),
+    MISSING_VOTE_MONITOR_INTERVAL_MS: z.coerce.number().int().positive().default(300000),
+    MISSING_VOTE_MONITOR_THRESHOLD: z.coerce.number().int().positive().default(3),
+    MISSING_VOTE_ALERT_THRESHOLD_MS: z.coerce.number().int().positive().default(60000),
+    ANONYMOUS_SUBMISSION_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    TOKEN_ROTATION_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    TOKEN_ROTATION_INTERVAL_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(2592000000),
+    TOKEN_ROTATION_TRANSITION_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(172800000),
+    DEFAULT_TOKEN_LIFETIME_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(5184000000),
+    TOKEN_AUDIT_LOG_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    VOTING_CONTRACT_ID: z.string().min(1).optional(),
+    TREE_CONTRACT_ID: z.string().min(1).optional(),
+    COMMENTS_CONTRACT_ID: z.string().min(1).optional(),
+    DAO_REGISTRY_CONTRACT_ID: z.string().min(1).optional(),
+    MEMBERSHIP_SBT_CONTRACT_ID: z.string().min(1).optional(),
+    BRIDGE_CONTRACT_ID: z.string().min(1).optional(),
+    /** Path to bridge circuit verification_key.json used by POST /bridge/vote */
+    BRIDGE_VKEY_PATH: z.string().min(1).optional(),
+    // EVM side of the bridge relayer (ZV-038 / #887).
+    BRIDGE_EVM_RPC_URL: z.string().url().optional(),
+    BRIDGE_EVM_CONTRACT_ADDRESS: z
+        .string()
+        .regex(/^0x[0-9a-fA-F]{40}$/, "must be a 0x-prefixed 20-byte address")
+        .optional(),
+    BRIDGE_EVM_CONFIRMATIONS: z.coerce.number().int().min(0).default(12),
+    BRIDGE_EVM_START_BLOCK: z.coerce.number().int().min(0).default(0),
+    BRIDGE_EVM_MAX_BLOCK_RANGE: z.coerce.number().int().positive().default(2000),
+    BRIDGE_RELAY_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
+    /** Salt mixed into IP hashes so truncated SHA-256 is not rainbow-tableable */
+    IP_HASH_SALT: z.string().default(""),
+    CIRCUIT_REGISTRY_CONTRACT_ID: z.string().min(1).optional(),
+    REWARDS_CONTRACT_ID: z.string().min(1).optional(),
+    TREASURY_CONTRACT_ID: z.string().optional(),
+    TOKEN_CONTRACT_ID: z.string().optional(),
+    USDC_ISSUER: z.string().optional(),
+    EURC_ISSUER: z.string().optional(),
+    HORIZON_URL: z.string().url().optional(),
+    ANCHOR_USDC_URL: z.string().url().optional(),
+    ANCHOR_EURC_URL: z.string().url().optional(),
+    // Endpoint pools (#745): comma-separated, tried in health-weighted order.
+    HORIZON_URLS: urlListSchema("HORIZON_URLS"),
+    ANCHOR_USDC_URLS: urlListSchema("ANCHOR_USDC_URLS"),
+    ANCHOR_EURC_URLS: urlListSchema("ANCHOR_EURC_URLS"),
+    ENDPOINT_MAX_FINALITY_LAG_LEDGERS: z.coerce.number().int().min(0).default(5),
+    ENDPOINT_HEALTH_INTERVAL_MS: z.coerce.number().int().positive().default(15000),
+    ENDPOINT_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
+    ENDPOINT_RETRY_MAX_ATTEMPTS: z.coerce.number().int().min(1).default(3),
+    ENDPOINT_RETRY_BASE_MS: z.coerce.number().int().positive().default(200),
+    ENDPOINT_RETRY_MAX_MS: z.coerce.number().int().positive().default(5000),
+    ENDPOINT_RETRY_BUDGET_RATIO: z.coerce.number().min(0).max(1).default(0.2),
+    ENDPOINT_ARBITRATION_QUORUM: z.coerce.number().int().min(1).default(2),
+    SOROSWAP_API: z.string().url().optional(),
+    SOROSWAP_CONTRACT_ID: z
+        .string()
+        .regex(/^C[A-Z2-7]{55}$/, "SOROSWAP_CONTRACT_ID must be a Stellar C... contract id")
+        .optional(),
+    // 0 means auto-detect; declared with a default in both consumers (#1078).
+    VOTING_VK_VERSION: z.coerce.number().int().min(0).default(0),
+    CORS_ORIGIN: z.string().optional(),
+    CORS_ORIGINS: z.string().optional(),
+    OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url().optional(),
+    OTEL_SERVICE_NAME: z.string().min(1).default("zkvote-relayer"),
+    OTEL_SDK_DISABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+    OTEL_EXPORT_TIMEOUT_MS: z.coerce.number().int().positive().default(2000),
+    LOG_CLIENT_IP: z.enum(["plain", "hash"]).optional(),
+    LOG_REQUEST_BODY: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    STRIP_REQUEST_BODIES: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    VOTE_SESSION_REQUIRED: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    VOTE_AUTH_CHAIN_ID: z.string().optional(),
+    LOG_SAMPLE_RATE: z.coerce.number().min(0).max(1).optional(),
+    RELAYER_GENERIC_ERRORS: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    HEALTH_EXPOSE_DETAILS: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    HEALTHCHECK_PING: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    LOG_SAMPLING_RATE: z.coerce.number().min(0).max(1).default(0.1),
+    LOG_SAMPLING_ERROR_RATE: z.coerce.number().min(0).max(1).default(1.0),
+    LOG_SAMPLING_SLOW_RATE: z.coerce.number().min(0).max(1).default(1.0),
+    LOG_SLOW_THRESHOLD_MS: z.coerce.number().int().positive().default(1000),
+    LOG_BODY_MAX_CHARS: z.coerce.number().int().positive().default(2000),
+    HOT_RELOAD_ENABLED: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    INDEXER_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    INDEXER_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(5000),
+    DAO_SYNC_INTERVAL_MS: z.coerce.number().int().positive().default(30000),
+    MEMBERSHIP_SYNC_INTERVAL_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(600000),
+    PINATA_JWT: z.string().optional(),
+    PINATA_GATEWAY: z.string().optional(),
+    IPFS_SUBDOMAIN: z.string().optional(),
+    IPFS_BACKUP_DIR: z.string().default("./data/ipfs-backup"),
+    IPFS_QUARANTINE_DIR: z.string().optional(),
+    WEB3_STORAGE_TOKEN: z.string().optional(),
+    PIN_VERIFY_INTERVAL_MS: z.coerce.number().int().positive().default(3600000),
+    PIN_ALERT_THRESHOLD: z.coerce.number().int().positive().default(3),
+    PIN_AUTO_REPIN: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    POW_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    POW_DIFFICULTY: z.coerce.number().int().positive().default(20),
+    POW_CHALLENGE_TTL_MS: z.coerce.number().int().positive().default(300000),
+    COMMITMENT_RATE_LIMIT: z.coerce.number().int().positive().default(5),
+    COMMITMENT_RATE_WINDOW_MS: z.coerce.number().int().positive().default(60000),
+    // #371: per-member commitment registration rate limit (relayer route).
+    COMMITMENT_REGISTRATION_RATE_LIMIT: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(5),
+    COMMITMENT_REGISTRATION_RATE_WINDOW_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(60000),
+    FLAG_THRESHOLD: z.coerce.number().int().positive().default(3),
+    FLAG_POW_DIFFICULTY: z.coerce.number().int().positive().default(10),
+    TTL_RENEWAL_INTERVAL_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(604800000),
+    TTL_RENEWAL_THRESHOLD_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(1209600000),
+    TTL_GRACE_PERIOD_MS: z.coerce.number().int().positive().default(259200000),
+    TTL_BATCH_SIZE: z.coerce.number().int().positive().default(5),
+    TTL_CHECK_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    TTL_COST_TRACKING_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    TTL_MAX_FEE: z.string().default("1000000"),
+    TTL_SLIPPAGE_LEDGERS: z.coerce.number().int().positive().default(8640),
+    // Membership SBT transfer-attempt monitoring (#357)
+    SBT_TRANSFER_WATCH_INTERVAL_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(300000), // 5 minutes
+    ADMIN_ALERT_WEBHOOK_URL: z.string().url().optional(),
+    ABUSE_SIEM_WEBHOOK_URL: z.string().url().optional(),
+    BACKUP_INTERVAL_MS: z.coerce.number().int().positive().default(86400000),
+    BACKUP_S3_BUCKET: z.string().optional(),
+    S3_BUCKET: z.string().optional(),
+    OBJECT_STORAGE_URL: z.string().optional(),
+    LITESTREAM_ENABLED: z.string().optional(),
+    LITESTREAM_S3_BUCKET: z.string().optional(),
+    // Encrypted relay DB snapshots (#359)
+    BACKUP_ENCRYPTION_ENABLED: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    BACKUP_ENCRYPTION_AUTO_INIT: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    BACKUP_ENCRYPTION_KEY: z.string().optional(),
+    BACKUP_ENCRYPTION_KEY_FILE: z.string().optional(),
+    BACKUP_KEY_RING_DIR: z.string().optional(),
+    BACKUP_RETENTION_COUNT: z.coerce.number().int().positive().default(10),
+    ARCHIVAL_AGE_DAYS: z.coerce.number().int().positive().default(90),
+    ARCHIVAL_INTERVAL_MS: z.coerce.number().int().positive().default(86400000),
+    AUDIT_LOG_RETENTION_DAYS: z.coerce.number().int().positive().default(90),
+    AUDIT_LOG_ROTATION_INTERVAL_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(86400000),
+    AUDIT_LOG_ARCHIVE_DIR: z.string().default("./data/audit-archive"),
+    MAX_PROOF_AGE_SECONDS: z.coerce.number().int().positive().default(300),
+    REQUIRE_CLIENT_CERT: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    WALLET_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(5),
+    WALLET_RATE_LIMIT_WINDOW_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(60000),
+    RATE_LIMIT_TOKEN_HMAC_SECRET: z.string().min(16).optional(),
+    RATE_LIMIT_OVERRIDES_JSON: z.string().optional(),
+    RATE_LIMIT_MAX_KEYS: z.coerce.number().int().positive().default(10000),
+    ALLOW_PRIVATE_WEBHOOKS: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    // DAO factory saga: real transaction-status polling (no simulated sleeps).
+    FACTORY_CONTRACT_ID: z.string().optional(),
+    FACTORY_TX_POLL_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
+    FACTORY_TX_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(1_000),
+    // Fail closed: mock VK fallbacks are rejected unless explicitly enabled.
+    CIRCUIT_REGISTRY_ALLOW_MOCK: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    MAX_SPONSORED_FEE_STROOPS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .max(1_000_000)
+        .default(100000),
+    SPONSORED_VOTE_FUNCTION: z.string().default("vote_with_auth"),
+    CIRCUIT_BREAKER_RPC_FAILURE_THRESHOLD: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(5),
+    CIRCUIT_BREAKER_RPC_RESET_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(30000),
+    CIRCUIT_BREAKER_PINATA_FAILURE_THRESHOLD: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(5),
+    CIRCUIT_BREAKER_PINATA_RESET_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(30000),
+    CIRCUIT_BREAKER_GATEWAY_FAILURE_THRESHOLD: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(5),
+    CIRCUIT_BREAKER_GATEWAY_RESET_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(30000),
+    MEMORY_MONITOR_INTERVAL_MS: z.coerce.number().int().positive().default(60000),
+    MEMORY_LIMIT_MB: z.coerce.number().int().positive().default(512),
+    MEMORY_WARN_RATIO: z.coerce.number().min(0).max(1).default(0.8),
+    MEMORY_CRITICAL_RATIO: z.coerce.number().min(0).max(1).default(0.95),
+    MEMORY_AUTO_RESTART: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    MAX_CACHED_DAOS: z.coerce.number().int().positive().default(5000),
+    DB_QUERY_CACHE_MAX_ENTRIES: z.coerce.number().int().positive().default(500),
+    DB_BACKEND: z.enum(["sqlite", "postgres", "spanner"]).default("sqlite"),
+    DATABASE_URL: z.string().optional(),
+    DB_DUAL_WRITE: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    DB_DUAL_WRITE_URL: z.string().optional(),
+    DB_DUAL_WRITE_STRICT: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    // `repository` routes hot-path writes through the Kysely repository layer;
+    // `legacy` keeps the historical raw prepares until parity is proven.
+    DB_WRITE_CUTOVER: z.enum(["legacy", "repository"]).default("legacy"),
+    DB_BUSY_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
+    DB_CHECKPOINT_INTERVAL_MS: z.coerce.number().int().positive().default(60000),
+    DB_CHECKPOINT_TRANSACTION_COUNT: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(1000),
+    DB_WAL_WARNING_THRESHOLD_BYTES: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(104857600),
+    DB_BACKUP_INTERVAL_MS: z.coerce.number().int().positive().default(3600000),
+    DB_RETRY_COUNT: z.coerce.number().int().positive().default(5),
+    DB_RETRY_BASE_DELAY_MS: z.coerce.number().int().positive().default(50),
+    DB_RETRY_MAX_DELAY_MS: z.coerce.number().int().positive().default(2000),
+    DB_SLOW_QUERY_THRESHOLD_MS: z.coerce.number().int().positive().default(100),
+    DB_EXPLAIN_THRESHOLD_MS: z.coerce.number().int().positive().default(500),
+    SUBMIT_QUEUE_MAX_DEPTH: z.coerce.number().int().positive().default(100),
+    SUBMIT_QUEUE_ITEM_TIMEOUT_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(120000), // 2 minutes
+    RPC_MAX_CONCURRENT_REQUESTS: z.coerce.number().int().positive().default(10),
+    NULLIFIER_CACHE_TTL_MS: z.coerce.number().int().positive().default(600000),
+    PROOF_CACHE_TTL_MS: z.coerce.number().int().positive().default(600000),
+    MEMBERSHIP_CACHE_TTL_MS: z.coerce.number().int().positive().default(300000),
+    NULLIFIER_CACHE_MAX_ENTRIES: z.coerce.number().int().positive().default(10000),
+    PROOF_CACHE_MAX_ENTRIES: z.coerce.number().int().positive().default(5000),
+    MAX_SEQUENCE_RETRY_ATTEMPTS: z.coerce.number().int().positive().default(1),
+    VOTE_SUBMISSION_PENDING_TTL_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(300000),
+    VOTE_QUEUE_MAX_DEPTH: z.coerce.number().int().positive().default(100),
+    RELAYER_TEST_MODE: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    // Transaction confirmation queue (#172).
+    CONFIRMATION_QUEUE_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v === "true"),
+    CONFIRMATION_INITIAL_DELAY_MS: z.coerce.number().int().positive().default(2000),
+    CONFIRMATION_MAX_DELAY_MS: z.coerce.number().int().positive().default(30000),
+    CONFIRMATION_MAX_WAIT_MS: z.coerce.number().int().positive().default(60000),
+    CONFIRMATION_BACKOFF_FACTOR: z.coerce.number().min(1).default(2),
+    CONFIRMATION_JITTER_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    CONFIRMATION_RESULT_CACHE_TTL_MS: z.coerce.number().int().positive().default(300000),
+    // WebSocket confirmation notifications (#172)
+    CONFIRMATION_WS_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    CONFIRMATION_WS_PATH: z.string().default("/ws/confirmations"),
+    // Multi-tenant resource isolation & quota enforcement (#307)
+    QUOTA_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    QUOTA_DEFAULT_RATE_LIMIT: z.coerce.number().int().positive().default(100),
+    QUOTA_DEFAULT_RATE_WINDOW_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(60000),
+    QUOTA_DEFAULT_LEDGER_LIMIT: z.coerce.number().int().positive().default(1000),
+    QUOTA_DEFAULT_STORAGE_LIMIT_BYTES: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(104857600), // 100MB
+    QUOTA_DEFAULT_QUEUE_DEPTH: z.coerce.number().int().positive().default(20),
+    QUOTA_ABUSE_ALERT_THRESHOLD: z.coerce.number().int().positive().default(3),
+    QUOTA_ABUSE_ALERT_WINDOW_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(60000),
+    QUOTA_OVERAGE_JSON: z.string().optional(),
+    // Malware scanning (ClamAV) for the IPFS upload pipeline.
+    CLAMAV_SOCKET: z.string().optional(),
+    CLAMAV_HOST: z.string().optional(),
+    CLAMAV_PORT: z.coerce.number().int().positive().default(3310),
+    CLAMAV_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
+    // Circuit artifact / registry locations.
+    CIRCUITS_BUILD_DIR: z.string().optional(),
+    REGISTRY_ALLOWLIST: z.string().default(""),
+    // DAO provisioning fixtures directory (dao-provisioning service).
+    DAO_PROVISIONING_DIR: z.string().optional(),
+    // Proposal blackout calendar (#357 adjacent).
+    BLACKOUT_BUFFER_SECONDS: z.coerce.number().int().positive().default(3600),
+    BLACKOUT_OVERRIDE_TOKEN: z.string().optional(),
+    BLACKOUT_OVERRIDE_TTL_SECONDS: z.coerce.number().int().positive().default(1800),
+    // Relay session signing (relaySessions service) and replay capture (#323).
+    RELAY_SESSION_PRIVATE_KEY: z.string().optional(),
+    RELAYER_SESSION_PRIVATE_KEY: z.string().optional(),
+    RELAY_REPLAY_CAPTURE: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    RELAY_REPLAY_DIR: z.string().optional(),
+    // CLI-facing variables (relayer-key-cli, seed scripts). Declared so the
+    // coverage check keeps them documented in .env.example.
+    RELAYER_URL: z.string().optional(),
+    RELAYER_COSIGNER_ID: z.string().optional(),
+    RELAYER_COSIGNER_SECRET: z.string().optional(),
+    ADMIN_PUBLIC_KEY: z.string().optional(),
+});
+/**
+ * Alias kept for the historical import sites and tooling. There is exactly one
+ * schema object now: the runtime schema above (#1078).
+ */
+export const configSchema = envSchema;
 // ============================================
 // SECRETS MASKING
 // ============================================
@@ -556,8 +589,18 @@ export function generateEnvExample() {
 const SECRET_KEYS = new Set([
     "RELAYER_AUTH_TOKEN",
     "RELAYER_SECRET_KEY",
+    "RELAYER_SECONDARY_SECRET_KEY",
+    "RELAYER_BREAK_GLASS_SECRET",
+    "RELAYER_COSIGNER_KEYS",
+    "RELAYER_COSIGNER_SECRET",
+    "RELAYER_SESSION_PRIVATE_KEY",
+    "RELAY_SESSION_PRIVATE_KEY",
+    "AUTH_MASTER_KEY",
     "PINATA_JWT",
     "WEB3_STORAGE_TOKEN",
+    "NOTIFY_EMAIL_RELAY_TOKEN",
+    "NOTIFY_VAPID_PRIVATE_KEY",
+    "BACKUP_ENCRYPTION_KEY",
     "BACKUP_S3_BUCKET",
     "S3_BUCKET",
 ]);
@@ -615,16 +658,11 @@ const HOT_RELOAD_KEYS = new Set([
     "MAX_CACHED_DAOS",
     "DB_QUERY_CACHE_MAX_ENTRIES",
 ]);
-/**
- * Check if a config key is safe to hot-reload.
- */
+/** Check if a config key is safe to hot-reload. */
 export function isHotReloadable(key) {
     return HOT_RELOAD_KEYS.has(key);
 }
-/**
- * Apply hot-reload changes to a config snapshot.
- * Returns a new snapshot with only hot-reloadable changes applied.
- */
+/** Apply hot-reload changes to a config snapshot. */
 export function applyHotReload(current, updates) {
     const merged = { ...current };
     for (const [key, value] of Object.entries(updates)) {
@@ -633,5 +671,291 @@ export function applyHotReload(current, updates) {
         }
     }
     return merged;
+}
+/**
+ * Curated documentation for the generated .env.example. Keys are grouped for
+ * readability; any schema key not covered here is still emitted (commented
+ * out) in the auto-discovered section below, so the file can never silently
+ * stop covering a declared variable (#1078).
+ */
+const ENV_DOC_CATEGORIES = [
+    {
+        name: "Server",
+        vars: [{ key: "PORT", description: "HTTP server port", default: "3001", required: false }],
+    },
+    {
+        name: "Soroban RPC",
+        vars: [
+            { key: "SOROBAN_RPC_URL", description: "Primary Soroban RPC endpoint", default: "http://localhost:8000/soroban/rpc", required: false },
+            { key: "SOROBAN_RPC_URLS", description: "Comma-separated RPC URLs for load balancing", default: "(empty — uses SOROBAN_RPC_URL)", required: false },
+            { key: "NETWORK_PASSPHRASE", description: "Stellar network passphrase", default: "Standalone Network ; February 2017", required: false },
+            { key: "RPC_TIMEOUT_MS", description: "RPC call timeout in ms", default: "30000", required: false },
+            { key: "SHUTDOWN_DRAIN_TIMEOUT_MS", description: "Graceful-shutdown drain budget in ms", default: "30000", required: false },
+        ],
+    },
+    {
+        name: "Authentication (REQUIRED)",
+        vars: [
+            { key: "RELAYER_AUTH_TOKEN", description: "Shared secret for write endpoints (min 32 chars)", default: "REPLACE_ME_WITH_SECURE_TOKEN_MIN_32_CHARS", required: true },
+            { key: "RELAYER_SECRET_KEY", description: "Stellar relayer secret key (from Vault/Fly secrets)", default: "(from secrets backend)", required: false },
+            { key: "RELAYER_THRESHOLD_PARTICIPANTS", description: "JSON array of three Vault Transit participant descriptors (required for threshold mode)", default: "(configured by secret-file references)", required: false },
+            { key: "RELAYER_PUBLIC_KEY", description: "Optional override of the derived relayer public key", default: "(derived from RELAYER_SECRET_KEY)", required: false },
+            { key: "AUTH_MASTER_KEY", description: "Master key for token-management endpoints (min 32 chars)", default: "REPLACE_ME_WITH_SECURE_MASTER_KEY_MIN_32_CHARS", required: false },
+        ],
+    },
+    {
+        name: "Contract IDs (REQUIRED)",
+        vars: [
+            { key: "VOTING_CONTRACT_ID", description: "Voting contract address", default: "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", required: true },
+            { key: "TREE_CONTRACT_ID", description: "MembershipTree contract address", default: "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", required: true },
+            { key: "COMMENTS_CONTRACT_ID", description: "Comments contract address", default: "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", required: false },
+            { key: "DAO_REGISTRY_CONTRACT_ID", description: "DaoRegistry contract address", default: "(optional)", required: false },
+            { key: "MEMBERSHIP_SBT_CONTRACT_ID", description: "MembershipSBT contract address", default: "(optional)", required: false },
+            { key: "BRIDGE_CONTRACT_ID", description: "Bridge contract address", default: "(optional)", required: false },
+            { key: "CIRCUIT_REGISTRY_CONTRACT_ID", description: "CircuitRegistry contract address", default: "(optional)", required: false },
+            { key: "REWARDS_CONTRACT_ID", description: "Rewards (Vote-to-Earn) contract address", default: "(optional)", required: false },
+            { key: "TREASURY_CONTRACT_ID", description: "Treasury contract address", default: "(optional)", required: false },
+            { key: "TOKEN_CONTRACT_ID", description: "Token contract address (seed scripts)", default: "(optional)", required: false },
+        ],
+    },
+    {
+        name: "VK Version",
+        vars: [{ key: "VOTING_VK_VERSION", description: "Static VK version override (0 = auto)", default: "0", required: false }],
+    },
+    {
+        name: "CORS",
+        vars: [
+            { key: "CORS_ORIGIN", description: "Comma-separated allowed origins", default: "* (all origins)", required: false },
+            { key: "CORS_ORIGINS", description: "Alias of CORS_ORIGIN kept for compatibility", default: "(same as CORS_ORIGIN)", required: false },
+        ],
+    },
+    {
+        name: "Decentralized relay (MPC submitter)",
+        vars: [
+            { key: "DECENTRALIZED_RELAY_ENABLED", description: "Route submissions through the MPC relay network", default: "false", required: false },
+            { key: "MPC_QUORUM_SIZE", description: "MPC relay quorum size", default: "1", required: false },
+            { key: "MPC_RELAY_NODE_URLS", description: "Comma-separated MPC relay node URLs", default: "(empty)", required: false },
+            { key: "RELAY_QUORUM_SIZE", description: "Relay agreement quorum used by monitoring", default: "3", required: false },
+            { key: "ANONYMOUS_SUBMISSION_ENABLED", description: "Accept anonymous (unauthenticated) submissions", default: "true", required: false },
+        ],
+    },
+    {
+        name: "Cover traffic & missing-vote monitor",
+        vars: [
+            { key: "COVER_TRAFFIC_ENABLED", description: "Emit cover traffic through the relay network", default: "false", required: false },
+            { key: "COVER_TRAFFIC_INTERVAL_MS", description: "Cover-traffic emission interval in ms", default: "60000", required: false },
+            { key: "COVER_TRAFFIC_BATCH_SIZE", description: "Cover-traffic messages per interval", default: "1", required: false },
+            { key: "MISSING_VOTE_MONITOR_INTERVAL_MS", description: "Missing-vote monitor sweep interval in ms", default: "300000", required: false },
+            { key: "MISSING_VOTE_MONITOR_THRESHOLD", description: "Missing votes before alerting", default: "3", required: false },
+            { key: "MISSING_VOTE_ALERT_THRESHOLD_MS", description: "Vote age before a missing-vote alert", default: "60000", required: false },
+        ],
+    },
+    {
+        name: "Logging",
+        vars: [
+            { key: "LOG_CLIENT_IP", description: "IP logging: 'plain' | 'hash' (omit = skip)", default: "(skip)", required: false },
+            { key: "LOG_REQUEST_BODY", description: "Log request body keys", default: "true", required: false },
+            { key: "STRIP_REQUEST_BODIES", description: "Reject requests with a body (test safety)", default: "false", required: false },
+            { key: "RELAYER_GENERIC_ERRORS", description: "Suppress error details in responses", default: "false", required: false },
+            { key: "HEALTH_EXPOSE_DETAILS", description: "Expose detailed health info", default: "true", required: false },
+            { key: "HEALTHCHECK_PING", description: "Ping RPC on /health", default: "false", required: false },
+        ],
+    },
+    {
+        name: "Event Indexer",
+        vars: [
+            { key: "INDEXER_ENABLED", description: "Enable event indexer polling", default: "true", required: false },
+            { key: "INDEXER_POLL_INTERVAL_MS", description: "Polling interval in ms", default: "5000", required: false },
+        ],
+    },
+    {
+        name: "DAO Sync",
+        vars: [{ key: "DAO_SYNC_INTERVAL_MS", description: "DAO metadata sync interval", default: "30000", required: false }],
+    },
+    {
+        name: "Membership Sync",
+        vars: [{ key: "MEMBERSHIP_SYNC_INTERVAL_MS", description: "Membership state sync interval", default: "600000", required: false }],
+    },
+    {
+        name: "IPFS / Pinata",
+        vars: [
+            { key: "PINATA_JWT", description: "Pinata API JWT", default: "(optional)", required: false },
+            { key: "PINATA_GATEWAY", description: "Custom Pinata gateway URL", default: "gateway.pinata.cloud", required: false },
+        ],
+    },
+    {
+        name: "IPFS Pin Redundancy",
+        vars: [
+            { key: "IPFS_BACKUP_DIR", description: "Local backup directory", default: "./data/ipfs-backup", required: false },
+            { key: "IPFS_QUARANTINE_DIR", description: "Quarantine directory for malware-positive uploads", default: "./data/ipfs-quarantine", required: false },
+            { key: "WEB3_STORAGE_TOKEN", description: "Web3.Storage API token", default: "(optional)", required: false },
+            { key: "PIN_VERIFY_INTERVAL_MS", description: "Pin verification scan interval", default: "3600000", required: false },
+            { key: "PIN_ALERT_THRESHOLD", description: "Failures before alerting", default: "3", required: false },
+            { key: "PIN_AUTO_REPIN", description: "Auto re-pin failed content", default: "true", required: false },
+        ],
+    },
+    {
+        name: "Anti-Spam: Proof of Work",
+        vars: [
+            { key: "POW_ENABLED", description: "Enable PoW anti-spam", default: "true", required: false },
+            { key: "POW_DIFFICULTY", description: "PoW difficulty", default: "20", required: false },
+            { key: "POW_CHALLENGE_TTL_MS", description: "PoW challenge TTL", default: "300000", required: false },
+        ],
+    },
+    {
+        name: "Anti-Spam: Rate Limiting",
+        vars: [
+            { key: "COMMITMENT_RATE_LIMIT", description: "Max commitments per window", default: "5", required: false },
+            { key: "COMMITMENT_RATE_WINDOW_MS", description: "Rate limit window", default: "60000", required: false },
+            { key: "COMMITMENT_REGISTRATION_RATE_LIMIT", description: "Per-member commitment registrations per window (#371)", default: "5", required: false },
+            { key: "COMMITMENT_REGISTRATION_RATE_WINDOW_MS", description: "Per-member registration window", default: "60000", required: false },
+            { key: "RATE_LIMIT_MAX_KEYS", description: "Bounded rate-limit key store size", default: "10000", required: false },
+            { key: "ALLOW_PRIVATE_WEBHOOKS", description: "Allow webhook delivery to private addresses (dangerous)", default: "false", required: false },
+        ],
+    },
+    {
+        name: "Anti-Spam: Community Flagging",
+        vars: [
+            { key: "FLAG_THRESHOLD", description: "Flags to trigger action", default: "3", required: false },
+            { key: "FLAG_POW_DIFFICULTY", description: "PoW difficulty for flags", default: "10", required: false },
+        ],
+    },
+    {
+        name: "TTL Renewal",
+        vars: [
+            { key: "TTL_RENEWAL_INTERVAL_MS", description: "Renewal check interval", default: "604800000", required: false },
+            { key: "TTL_RENEWAL_THRESHOLD_MS", description: "Renewal threshold", default: "1209600000", required: false },
+            { key: "TTL_GRACE_PERIOD_MS", description: "Grace period", default: "259200000", required: false },
+            { key: "TTL_BATCH_SIZE", description: "Max renewals per batch", default: "5", required: false },
+            { key: "TTL_CHECK_ENABLED", description: "Enable periodic TTL checks", default: "true", required: false },
+            { key: "TTL_COST_TRACKING_ENABLED", description: "Track TTL costs", default: "true", required: false },
+            { key: "TTL_MAX_FEE", description: "Max fee for TTL renewal", default: "1000000", required: false },
+            { key: "TTL_SLIPPAGE_LEDGERS", description: "Ledger slippage safety", default: "8640", required: false },
+        ],
+    },
+    {
+        name: "Membership SBT transfer watch (#357)",
+        vars: [
+            { key: "SBT_TRANSFER_WATCH_INTERVAL_MS", description: "Transfer-attempt scan interval", default: "300000", required: false },
+            { key: "ADMIN_ALERT_WEBHOOK_URL", description: "HTTPS webhook for admin alerts", default: "(optional)", required: false },
+            { key: "ABUSE_SIEM_WEBHOOK_URL", description: "HTTPS SIEM webhook for abuse detections", default: "(optional)", required: false },
+        ],
+    },
+    {
+        name: "Backup & Archival",
+        vars: [
+            { key: "BACKUP_INTERVAL_MS", description: "Backup interval", default: "86400000", required: false },
+            { key: "BACKUP_S3_BUCKET", description: "S3 bucket for backups", default: "(optional)", required: false },
+            { key: "OBJECT_STORAGE_URL", description: "S3-compatible endpoint override", default: "(optional)", required: false },
+            { key: "LITESTREAM_ENABLED", description: "Litestream continuous replication", default: "false", required: false },
+            { key: "LITESTREAM_S3_BUCKET", description: "Litestream destination bucket", default: "(optional)", required: false },
+            { key: "ARCHIVAL_AGE_DAYS", description: "Days before archival", default: "90", required: false },
+            { key: "ARCHIVAL_INTERVAL_MS", description: "Archival check interval", default: "86400000", required: false },
+        ],
+    },
+    {
+        name: "Circuit Breakers",
+        vars: [
+            { key: "CIRCUIT_BREAKER_RPC_FAILURE_THRESHOLD", description: "RPC failures before open", default: "5", required: false },
+            { key: "CIRCUIT_BREAKER_RPC_RESET_MS", description: "RPC circuit reset", default: "30000", required: false },
+            { key: "CIRCUIT_BREAKER_PINATA_FAILURE_THRESHOLD", description: "Pinata failures before open", default: "5", required: false },
+            { key: "CIRCUIT_BREAKER_PINATA_RESET_MS", description: "Pinata circuit reset", default: "30000", required: false },
+            { key: "CIRCUIT_BREAKER_GATEWAY_FAILURE_THRESHOLD", description: "Gateway failures before open", default: "5", required: false },
+            { key: "CIRCUIT_BREAKER_GATEWAY_RESET_MS", description: "Gateway circuit reset", default: "30000", required: false },
+        ],
+    },
+    {
+        name: "Memory Monitoring",
+        vars: [
+            { key: "MEMORY_MONITOR_INTERVAL_MS", description: "Memory check interval", default: "60000", required: false },
+            { key: "MEMORY_LIMIT_MB", description: "Container memory limit (MB)", default: "512", required: false },
+            { key: "MEMORY_WARN_RATIO", description: "Warning threshold ratio", default: "0.8", required: false },
+            { key: "MEMORY_CRITICAL_RATIO", description: "Critical threshold ratio", default: "0.95", required: false },
+            { key: "MEMORY_AUTO_RESTART", description: "Auto-restart on critical memory", default: "true", required: false },
+        ],
+    },
+    {
+        name: "Cache",
+        vars: [
+            { key: "MAX_CACHED_DAOS", description: "Max DAOs cached", default: "5000", required: false },
+            { key: "DB_QUERY_CACHE_MAX_ENTRIES", description: "Max DB cache entries", default: "500", required: false },
+        ],
+    },
+    {
+        name: "Test Mode",
+        vars: [{ key: "RELAYER_TEST_MODE", description: "Enable test mode", default: "false", required: false }],
+    },
+    {
+        name: "Logging Sampling",
+        vars: [
+            { key: "LOG_SAMPLING_RATE", description: "Default sampling rate (0.0-1.0)", default: "0.1", required: false },
+            { key: "LOG_SAMPLING_ERROR_RATE", description: "Error response sampling (recommend 1.0)", default: "1.0", required: false },
+            { key: "LOG_SAMPLING_SLOW_RATE", description: "Slow request sampling (recommend 1.0)", default: "1.0", required: false },
+            { key: "LOG_SLOW_THRESHOLD_MS", description: "Slow request threshold (ms)", default: "1000", required: false },
+            { key: "LOG_BODY_MAX_CHARS", description: "Max chars logged from bodies", default: "2000", required: false },
+        ],
+    },
+    {
+        name: "Hot-Reload",
+        vars: [{ key: "HOT_RELOAD_ENABLED", description: "Enable config hot-reload", default: "false", required: false }],
+    },
+];
+/**
+ * Generate a .env.example file from the Zod schema.
+ * Called via: npm run config:generate
+ *
+ * Curated categories above provide the human-facing documentation; every
+ * remaining schema key is appended (sorted, commented out) so the generated
+ * file always covers 100% of `envSchema`.
+ */
+export function generateEnvExample() {
+    const lines = [
+        "# ============================================",
+        "# ZKVote Relayer — Auto-generated .env.example",
+        "# Generated from src/config-schema.ts (single source of truth, #1078)",
+        "# DO NOT EDIT MANUALLY — regenerate with: npm run config:generate",
+        "# ============================================",
+        "",
+    ];
+    const documented = new Set();
+    for (const category of ENV_DOC_CATEGORIES) {
+        lines.push(`# ── ${category.name} ${"─".repeat(Math.max(0, 40 - category.name.length))}`);
+        lines.push("");
+        for (const v of category.vars) {
+            documented.add(v.key);
+            lines.push(`# ${v.description}`);
+            if (v.required) {
+                lines.push(`${v.key}=${v.default}`);
+            }
+            else {
+                lines.push(`# ${v.key}=${v.default}`);
+            }
+            lines.push("");
+        }
+    }
+    const shape = envSchema.shape;
+    const remaining = Object.keys(shape)
+        .filter((key) => !documented.has(key))
+        .sort();
+    if (remaining.length > 0) {
+        lines.push("# ── Additional schema variables (auto-discovered) ────");
+        lines.push("");
+        lines.push("# Declared in envSchema and read by backend modules; optional with");
+        lines.push("# safe defaults. Uncomment and set to override.");
+        lines.push("");
+        for (const key of remaining) {
+            lines.push(`# ${key}=`);
+        }
+        lines.push("");
+    }
+    lines.push("# ============================================");
+    lines.push("# BN254 CONSTANTS (DO NOT CHANGE)");
+    lines.push("# ============================================");
+    lines.push("# BN254 scalar field modulus (Fr):");
+    lines.push("# 21888242871839275222246405745257275088548364400416034343698204186575808495617");
+    lines.push("# BN254 base field modulus (Fq):");
+    lines.push("# 21888242871839275222246405745288696311157297823662689037894645226208583");
+    lines.push("");
+    return lines.join("\n");
 }
 //# sourceMappingURL=config-schema.js.map

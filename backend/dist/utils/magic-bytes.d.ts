@@ -11,6 +11,7 @@ export declare function getImageDimensions(buffer: Buffer): {
     width: number;
     height: number;
 } | null;
+export declare function hasSafeImageDimensions(buffer: Buffer, maxDimension: number, maxPixels?: number): boolean;
 /**
  * Detect whether the buffer appears to contain multiple image format signatures.
  */

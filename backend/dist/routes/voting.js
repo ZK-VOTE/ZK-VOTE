@@ -5,20 +5,37 @@
  * Handles anonymous vote submission with ZK proofs and proposal results retrieval.
  */
 import { Router, } from "express";
-import { randomUUID } from "node:crypto";
+import crypto, { randomUUID } from "node:crypto";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { config } from "../config.js";
 import { log } from "../services/logger.js";
-import { server, relayerKeypair, callWithTimeout, simulateWithBackoff, waitForTransaction, withSequenceLock, acquireSequenceLockForSubmit, releaseLockForConfirmation, sequenceManager, submitVoteViaRelayerQuorum, scheduleCoverTraffic, monitorMissingVotes, u256ToScVal, proofToScVal, batchVoteToScVal, canonicalProofFingerprint, scValToU256Hex, } from "../services/stellar.js";
+import { getAllTierStatus } from "../services/haltStatus.js";
+import { createHaltControl } from "../services/haltControl.js";
+import { recordAuditLog } from "../services/audit.js";
+import { createHaltRouter } from "./halt.js";
+import { server, rpcPoolManager, relayerKeypair, callWithTimeout, simulateWithBackoff, waitForTransaction, withVoteSequenceLock, acquireSequenceLockForSubmit, releaseLockForConfirmation, sequenceManager, submitVoteViaRelayerQuorum, scheduleCoverTraffic, monitorMissingVotes, u256ToScVal, proofToScVal, batchVoteToScVal, canonicalProofFingerprint, scValToU256Hex, } from "../services/stellar.js";
+import { EndpointDisagreementError, StaleReadError, } from "../services/endpoint-pool.js";
 import { anonymousGuard, tlsClientCertGuard, voteLimiter, walletRateLimiter, queryLimiter, validateBody, validateParams, bodyLimit, } from "../middleware/index.js";
 import { voteSchema, voteBatchSchema, commitSchema, proposalParamsSchema, daoParamsSchema, } from "../validation/schemas.js";
 import { ErrorCode } from "../types/index.js";
 import { ApiError } from "../utils/errors.js";
-import { recordTransactionLog, updateTransactionLogStatus, recordProofCommitment, getProofCommitment, updateProofCommitmentStatus, getVoteSubmission, insertVoteSubmission, updateVoteSubmission, cleanupExpiredVoteSubmissions, storeVoteReceipt, getVoteReceipt, createVoteJob, getVoteJobById, updateVoteJobStatus, getVoteQueueDepth, } from "../services/db.js";
+import { recordTransactionLog, updateTransactionLogStatus, recordProofCommitment, getProofCommitment, getProofCommitmentByCanonicalHash, updateProofCommitmentStatus, getVoteSubmission, insertVoteSubmission, updateVoteSubmission, cleanupExpiredVoteSubmissions, storeVoteReceipt, getVoteReceipt, createVoteJob, getVoteJobById, updateVoteJobStatus, getVoteQueueDepth, listPendingVoteJobs, } from "../services/db.js";
 import { calculateProofHash, decryptProofPayload, createSubmissionReceipt, getRelayerPublicKey, } from "../services/proof-encryption.js";
-import { votesProcessed, offlineRetryTotal, } from "../services/metrics.js";
+import { votesProcessed, proofSubmissionsTotal, voteNullifierConflictsTotal, offlineRetryTotal, rootFetchFailuresTotal, } from "../services/metrics.js";
+import { incWithDrilldown } from "../services/metric-drilldown.js";
 import { sharedSingleFlight } from "../utils/singleflight.js";
+import { voteSessionGuard } from "../middleware/voteSession.js";
+import voteSessionRoutes from "./voteSession.js";
 const router = Router();
+/** Privacy-preserving rejection — never disclose which check failed. */
+function voteRejected(res, status = 400) {
+    return res.status(status).json({
+        error: "VOTE_REJECTED",
+        code: "VOTE_REJECTED",
+    });
+}
+// Wallet-session binding for /vote (#750)
+router.use(voteSessionRoutes);
 if (!config.testMode) {
     scheduleCoverTraffic();
     monitorMissingVotes();
@@ -277,6 +294,7 @@ function respondToVoteExecution(res, execution, nullifier, daoId, proposalId) {
             storeVoteReceipt(nullifier, sendResult.hash, proposalId, daoId, "confirmed");
         }
         votesProcessed.inc({ status: "success" });
+        proofSubmissionsTotal.inc({ status: "confirmed" });
         log("info", "vote_success", {
             txHash: sendResult.hash,
             daoId,
@@ -292,6 +310,7 @@ function respondToVoteExecution(res, execution, nullifier, daoId, proposalId) {
         updateTransactionLogStatus(nullifier, "FAILED", sendResult.hash);
     }
     votesProcessed.inc({ status: "failed" });
+    proofSubmissionsTotal.inc({ status: "failed" });
     log("error", "vote_failed", {
         txHash: sendResult.hash,
         status: result.status,
@@ -308,6 +327,37 @@ function respondToVoteExecution(res, execution, nullifier, daoId, proposalId) {
 router.get("/relayer/pubkey", (_req, res) => {
     res.json({ publicKey: getRelayerPublicKey() });
 });
+/**
+ * GET /voting/halt/status - tiered emergency halt status (ZV-114 / #954):
+ * vote submission, tally finalization, treasury execution. Public and
+ * unauthenticated, like the circuit-compatibility matrix - whether voting
+ * is halted is exactly the kind of thing voters/UI need to know, not
+ * privileged operator data, so this intentionally does not live under
+ * /admin (which requires the relayer auth token browser clients must not
+ * hold, #647). Activating/ratifying/resuming is in ./halt.ts (#1100).
+ */
+router.get("/voting/halt/status", queryLimiter, (async (_req, res) => {
+    try {
+        const tiers = await getAllTierStatus();
+        res.json({ tiers });
+    }
+    catch (err) {
+        log("error", "halt_status_failed", { error: err.message });
+        res.status(500).json({ error: "Failed to fetch halt status" });
+    }
+}));
+// Guardian halt control plane (#1100). Signing happens in the guardian's wallet.
+router.use(createHaltRouter({
+    control: createHaltControl({
+        server,
+        votingContractId: config.votingContractId,
+        networkPassphrase: config.networkPassphrase,
+        callWithTimeout,
+    }),
+    waitForTransaction,
+    audit: recordAuditLog,
+    guards: [bodyLimit("20kb"), queryLimiter],
+}));
 /**
  * POST /vote/commit - Commit to a proof hash before revealing
  */
@@ -335,8 +385,27 @@ router.post("/vote/commit", bodyLimit("5kb"), anonymousGuard, tlsClientCertGuard
             .status(400)
             .json({ error: "Proof commitment already revealed" });
     }
+    // Compute canonical proof hash for anti-malleability dedup (#1080).
+    // A negated-but-equivalent Groth16 proof (A,B,C) -> (-A,-B,C) must map to
+    // the same commitment key so it cannot bypass replay detection.
+    let canonicalProofHash = null;
+    if (proof) {
+        try {
+            canonicalProofHash = crypto
+                .createHash("sha256")
+                .update(canonicalProofFingerprint(proof))
+                .digest("hex");
+        }
+        catch {
+            return voteRejected(res);
+        }
+        const existingCanonical = getProofCommitmentByCanonicalHash(canonicalProofHash, { daoId, proposalId });
+        if (existingCanonical && existingCanonical.status === "REVEALED") {
+            return voteRejected(res);
+        }
+    }
     // Do not store client-supplied wallet addresses or plaintext nullifiers (#644)
-    recordProofCommitment(commitmentHash, nullifier, daoId, proposalId, timestamp);
+    recordProofCommitment(commitmentHash, nullifier, daoId, proposalId, timestamp, null, canonicalProofHash);
     log("info", "proof_committed", {
         daoId,
         proposalId,
@@ -349,7 +418,7 @@ router.post("/vote/commit", bodyLimit("5kb"), anonymousGuard, tlsClientCertGuard
         expiresAt: new Date(timestamp + config.maxProofAgeSeconds * 1000).toISOString(),
     });
 }));
-router.post("/vote", bodyLimit("5kb"), anonymousGuard, tlsClientCertGuard, walletRateLimiter, voteLimiter, validateBody(voteSchema), (async (req, res, next) => {
+router.post("/vote", bodyLimit("5kb"), anonymousGuard, tlsClientCertGuard, walletRateLimiter, voteLimiter, validateBody(voteSchema), voteSessionGuard, (async (req, res, next) => {
     let body = config.stripRequestBodies ? {} : req.body;
     if (body.encryptedPayload) {
         try {
@@ -378,6 +447,7 @@ router.post("/vote", bodyLimit("5kb"), anonymousGuard, tlsClientCertGuard, walle
             proposalId,
         });
         offlineRetryTotal.inc({ type: "vote", status: "conflict" });
+        voteNullifierConflictsTotal.inc();
         return res.status(409).json({
             ok: false,
             error: "Nullifier already used: vote already recorded",
@@ -418,6 +488,26 @@ router.post("/vote", bodyLimit("5kb"), anonymousGuard, tlsClientCertGuard, walle
                     .json({ error: "Invalid timestamp: timestamp is in the future" });
             }
         }
+        // Canonical proof hash (anti-malleability / replay defense, #1080).
+        // Groth16 proofs are malleable: (A,B,C) and (-A,-B,C) both verify. We
+        // fingerprint the canonical (lower-half-y A, negated B when needed) form
+        // so the negated variant cannot bypass dedup or commitment checks.
+        let canonicalProofHash;
+        try {
+            canonicalProofHash = crypto
+                .createHash("sha256")
+                .update(canonicalProofFingerprint(proof))
+                .digest("hex");
+        }
+        catch {
+            return voteRejected(res);
+        }
+        // Reject a proof whose canonical hash was already used (cross-replay of a
+        // negated-but-equivalent proof for the same DAO/proposal/nullifier).
+        const existingCanonical = getProofCommitmentByCanonicalHash(canonicalProofHash, { daoId, proposalId });
+        if (existingCanonical && existingCanonical.status === "REVEALED") {
+            return voteRejected(res);
+        }
         // Proof commitment validation
         let commitmentHash;
         if (proof && nullifier && timestamp) {
@@ -428,6 +518,16 @@ router.post("/vote", bodyLimit("5kb"), anonymousGuard, tlsClientCertGuard, walle
                     return res
                         .status(400)
                         .json({ error: "Proof commitment already revealed" });
+                }
+                // Bind commitment to the canonical proof hash on reveal.
+                // A reveal carrying a different (malleated) proof than committed is rejected.
+                if (commitmentRecord.canonicalProofHash &&
+                    commitmentRecord.canonicalProofHash !== canonicalProofHash) {
+                    return voteRejected(res);
+                }
+                if (!commitmentRecord.canonicalProofHash) {
+                    // Backfill legacy commitment rows that predate canonical hash storage.
+                    recordProofCommitment(commitmentHash, nullifier, daoId, proposalId, timestamp, null, canonicalProofHash);
                 }
                 updateProofCommitmentStatus(commitmentHash, "REVEALED");
             }
@@ -532,7 +632,7 @@ router.post("/vote", bodyLimit("5kb"), anonymousGuard, tlsClientCertGuard, walle
         const operation = contract.call("vote", ...args);
         // Serialize account fetch + build + simulate + sign + submit under sequence lock
         // to prevent nonce race conditions between concurrent requests
-        const { sendResult, result } = await withSequenceLock(async () => {
+        const { sendResult, result } = await withVoteSequenceLock(async () => {
             // Get relayer account
             const account = await server.getAccount(relayerKeypair.publicKey());
             // Build transaction
@@ -600,6 +700,11 @@ router.post("/vote", bodyLimit("5kb"), anonymousGuard, tlsClientCertGuard, walle
             updateVoteSubmission(idempotencyKey, "failed");
         }
         votesProcessed.inc({ status: "error" });
+        proofSubmissionsTotal.inc({
+            status: err.message?.includes("SIMULATION_FAILED:VOTE_REJECTED")
+                ? "rejected"
+                : "error",
+        });
         log("error", "vote_exception", {
             message: err.message,
             stack: err.stack,
@@ -700,7 +805,7 @@ router.post("/vote/batch", bodyLimit("256kb"), anonymousGuard, tlsClientCertGuar
         }
         const contract = new StellarSdk.Contract(config.votingContractId);
         const operation = contract.call("cast_votes", StellarSdk.nativeToScVal(daoId, { type: "u64" }), StellarSdk.nativeToScVal(proposalId, { type: "u64" }), scVotes);
-        const { sendResult, result } = await withSequenceLock(async () => {
+        const { sendResult, result } = await withVoteSequenceLock(async () => {
             const account = await server.getAccount(relayerKeypair.publicKey());
             const tx = new StellarSdk.TransactionBuilder(account, {
                 fee: "100000",
@@ -982,26 +1087,40 @@ router.get("/root/:daoId", queryLimiter, validateParams(daoParamsSchema), (async
             const contract = new StellarSdk.Contract(config.treeContractId);
             const args = [StellarSdk.nativeToScVal(daoId, { type: "u64" })];
             const operation = contract.call("get_root", ...args);
-            const account = await server.getAccount(relayerKeypair.publicKey());
-            const tx = new StellarSdk.TransactionBuilder(account, {
-                fee: "100000",
-                networkPassphrase: config.networkPassphrase,
-            })
-                .addOperation(operation)
-                .setTimeout(30)
-                .build();
-            const simResult = await server.simulateTransaction(tx);
-            if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
-                throw new Error("DAO_NOT_FOUND");
+            // The root becomes a proof witness, so it is read through the
+            // arbitrated path (#745): only endpoints within the finality-lag
+            // bound answer, the highest ledger wins, and two endpoints giving
+            // different roots for the same ledger fail closed. Not-found and
+            // empty results are part of the arbitrated value so endpoints must
+            // agree on those too.
+            const readRoot = async (srv) => {
+                const account = await srv.getAccount(relayerKeypair.publicKey());
+                const tx = new StellarSdk.TransactionBuilder(account, {
+                    fee: "100000",
+                    networkPassphrase: config.networkPassphrase,
+                })
+                    .addOperation(operation)
+                    .setTimeout(30)
+                    .build();
+                const simResult = await srv.simulateTransaction(tx);
+                const ledger = Number(simResult.latestLedger ?? 0);
+                if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
+                    return { value: "DAO_NOT_FOUND", ledger };
+                }
+                const resultScVal = simResult.result?.retval;
+                if (!resultScVal)
+                    return { value: "NO_RESULT_RETURNED", ledger };
+                return { value: scValToU256Hex(resultScVal), ledger };
+            };
+            const { value } = config.testMode
+                ? await readRoot(server)
+                : await rpcPoolManager.readArbitrated((srv) => readRoot(srv));
+            if (value === "DAO_NOT_FOUND" || value === "NO_RESULT_RETURNED") {
+                throw new Error(value);
             }
-            const resultScVal = simResult.result?.retval;
-            if (!resultScVal) {
-                throw new Error("NO_RESULT_RETURNED");
-            }
-            const root = scValToU256Hex(resultScVal);
             return {
                 daoId,
-                root,
+                root: value,
             };
         });
         res.json(result);
@@ -1010,11 +1129,24 @@ router.get("/root/:daoId", queryLimiter, validateParams(daoParamsSchema), (async
         if (err instanceof ApiError)
             return next(err);
         const errMsg = err.message;
+        // Aggregate by reason; which DAO lives on the drill-down record (#749).
+        const reason = errMsg === "DAO_NOT_FOUND"
+            ? "dao_not_found"
+            : errMsg === "NO_RESULT_RETURNED"
+                ? "no_result"
+                : "rpc_error";
+        incWithDrilldown(rootFetchFailuresTotal, { reason }, { dao_id: daoId }, { level: reason === "rpc_error" ? "error" : "warn" });
         if (errMsg === "DAO_NOT_FOUND") {
             return next(new ApiError(404, ErrorCode.DAO_NOT_FOUND, "DAO not found or tree not initialized"));
         }
         else if (errMsg === "NO_RESULT_RETURNED") {
             return next(new ApiError(500, ErrorCode.INTERNAL_ERROR, "No result returned"));
+        }
+        else if (err instanceof StaleReadError ||
+            err instanceof EndpointDisagreementError) {
+            // Refuse to hand out a root we cannot vouch for; clients retry.
+            log("warn", "root_fetch_unverified", { daoId, error: errMsg });
+            return next(new ApiError(503, ErrorCode.SERVICE_UNAVAILABLE, "Merkle root temporarily unverifiable; retry shortly"));
         }
         log("error", "root_fetch_error", { daoId, error: errMsg });
         return next(new ApiError(500, ErrorCode.INTERNAL_ERROR, "Failed to fetch Merkle root", errMsg));
@@ -1180,5 +1312,131 @@ router.get("/receipt/:nullifier", queryLimiter, (async (req, res, next) => {
         return next(new ApiError(500, ErrorCode.INTERNAL_ERROR, "Failed to fetch vote receipt", err.message));
     }
 }));
+/**
+ * POST /vote-encrypted — submit an encrypted ballot (vote-choice privacy).
+ *
+ * Body: { daoId, proposalId, nullifier, root, epoch, c1, cYes, cNo, proof }
+ * The plaintext `choice` is never accepted or logged. The contract stores only
+ * the ciphertext; totals appear after the 2-of-3 ceremony finalizes.
+ */
+router.post("/vote-encrypted", bodyLimit("8kb"), voteLimiter, (async (req, res, next) => {
+    const { daoId, proposalId, nullifier, root, epoch, c1, cYes, cNo, proof, } = req.body ?? {};
+    try {
+        if (!Number.isInteger(daoId) ||
+            !Number.isInteger(proposalId) ||
+            typeof nullifier !== "string" ||
+            typeof root !== "string" ||
+            !Number.isInteger(epoch) ||
+            typeof c1 !== "string" ||
+            typeof cYes !== "string" ||
+            typeof cNo !== "string" ||
+            !proof) {
+            return res.status(400).json({ error: "Invalid encrypted vote payload" });
+        }
+        const pointToScVal = (hex) => {
+            const clean = hex.replace(/^0x/, "");
+            if (!/^[0-9a-fA-F]{128}$/.test(clean)) {
+                throw new Error("ciphertext points must be 64 bytes of hex");
+            }
+            return StellarSdk.xdr.ScVal.scvBytes(Buffer.from(clean, "hex"));
+        };
+        let scNullifier;
+        let scRoot;
+        let scProof;
+        let scC1;
+        let scCYes;
+        let scCNo;
+        try {
+            scNullifier = u256ToScVal(nullifier);
+            scRoot = u256ToScVal(root);
+            scProof = proofToScVal(proof);
+            scC1 = pointToScVal(c1);
+            scCYes = pointToScVal(cYes);
+            scCNo = pointToScVal(cNo);
+        }
+        catch (err) {
+            return res.status(400).json({ error: err.message });
+        }
+        if (config.testMode) {
+            return res.status(503).json({
+                error: "Encrypted vote submission unavailable in test mode",
+            });
+        }
+        if (!config.votingContractId) {
+            return res.status(503).json({ error: "Voting contract not configured" });
+        }
+        const contract = new StellarSdk.Contract(config.votingContractId);
+        const operation = contract.call("vote_encrypted", StellarSdk.nativeToScVal(daoId, { type: "u64" }), StellarSdk.nativeToScVal(proposalId, { type: "u64" }), scNullifier, scRoot, StellarSdk.nativeToScVal(epoch, { type: "u32" }), scC1, scCYes, scCNo, scProof);
+        const { sendResult } = await withSequenceLock(async () => {
+            const account = await server.getAccount(relayerKeypair.publicKey());
+            const tx = new StellarSdk.TransactionBuilder(account, {
+                fee: "100000",
+                networkPassphrase: config.networkPassphrase,
+            })
+                .addOperation(operation)
+                .setTimeout(30)
+                .build();
+            const simResult = await callWithTimeout(() => simulateWithBackoff(() => server.simulateTransaction(tx)), "simulate_encrypted_vote");
+            if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
+                throw new Error("SIMULATION_FAILED:VOTE_REJECTED");
+            }
+            const preparedTx = StellarSdk.rpc
+                .assembleTransaction(tx, simResult)
+                .build();
+            preparedTx.sign(relayerKeypair);
+            const sr = await callWithTimeout(() => server.sendTransaction(preparedTx), "send_encrypted_vote");
+            if (sr.status === "ERROR") {
+                throw new Error("SUBMIT_FAILED");
+            }
+            return { sendResult: sr };
+        });
+        const result = await callWithTimeout(() => waitForTransaction(sendResult.hash), "wait_for_encrypted_vote");
+        log("info", "encrypted_vote_submitted", {
+            daoId,
+            proposalId,
+            epoch,
+            txHash: sendResult.hash,
+            status: result.status,
+        });
+        return res.status(result.status === "SUCCESS" ? 200 : 502).json({
+            success: result.status === "SUCCESS",
+            txHash: sendResult.hash,
+            status: result.status,
+            // Ciphertext is public; the plaintext choice is not.
+            ciphertext: { c1, cYes, cNo },
+        });
+    }
+    catch (err) {
+        log("warn", "encrypted_vote_failed", {
+            daoId,
+            proposalId,
+            error: err.message,
+        });
+        return next(new ApiError(502, ErrorCode.INTERNAL_ERROR, "Encrypted vote submission failed", err.message));
+    }
+}));
+export function recoverQueuedVoteJobs() {
+    const pending = listPendingVoteJobs(500);
+    let recovered = 0;
+    for (const row of pending) {
+        if (voteQueue.some((j) => j.id === row.id))
+            continue;
+        try {
+            const payload = JSON.parse(row.payload);
+            voteQueue.push({ id: row.id, payload, attempts: row.attempts || 0 });
+            recovered++;
+        }
+        catch {
+            updateVoteJobStatus(row.id, "FAILED", { errorMessage: "Invalid queued payload on recovery" });
+        }
+    }
+    if (recovered > 0 && !voteQueueWorkerRunning) {
+        voteQueueWorkerRunning = true;
+        void processVoteQueue();
+    }
+    recordAsyncQueueDepth(voteQueue.length);
+    voteQueueDepthGauge.set(voteQueue.length);
+    return recovered;
+}
 export default router;
 //# sourceMappingURL=voting.js.map

@@ -15,7 +15,6 @@
     [],
     [],
     [],
-    [],
     [
       [
         "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARQG5",
@@ -235,63 +234,6 @@
               "key": {
                 "vec": [
                   {
-                    "symbol": "NextRootIdx"
-                  },
-                  {
-                    "u64": "1"
-                  }
-                ]
-              },
-              "durability": "persistent",
-              "val": {
-                "u32": 1
-              }
-            }
-          },
-          "ext": "v0"
-        },
-        "live_until": 4095
-      },
-      {
-        "entry": {
-          "last_modified_ledger_seq": 0,
-          "data": {
-            "contract_data": {
-              "ext": "v0",
-              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M",
-              "key": {
-                "vec": [
-                  {
-                    "symbol": "RootIndex"
-                  },
-                  {
-                    "u64": "1"
-                  },
-                  {
-                    "u256": "12345"
-                  }
-                ]
-              },
-              "durability": "persistent",
-              "val": {
-                "u32": 0
-              }
-            }
-          },
-          "ext": "v0"
-        },
-        "live_until": 4095
-      },
-      {
-        "entry": {
-          "last_modified_ledger_seq": 0,
-          "data": {
-            "contract_data": {
-              "ext": "v0",
-              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M",
-              "key": {
-                "vec": [
-                  {
                     "symbol": "SbtContract"
                   }
                 ]
@@ -420,7 +362,7 @@
           },
           "ext": "v0"
         },
-        "live_until": 6311999
+        "live_until": 535680
       },
       {
         "entry": {
@@ -447,7 +389,7 @@
           },
           "ext": "v0"
         },
-        "live_until": 6311999
+        "live_until": 535680
       },
       {
         "entry": {
@@ -537,7 +479,7 @@
           },
           "ext": "v0"
         },
-        "live_until": 6311999
+        "live_until": 535680
       },
       {
         "entry": {
@@ -575,7 +517,7 @@
                         "symbol": "tr_reg"
                       },
                       "val": {
-                        "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOLZM"
+                        "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4"
                       }
                     },
                     {
@@ -613,7 +555,7 @@
           },
           "ext": "v0"
         },
-        "live_until": 6311999
+        "live_until": 535680
       },
       {
         "entry": {
@@ -621,34 +563,7 @@
           "data": {
             "contract_data": {
               "ext": "v0",
-              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOLZM",
-              "key": {
-                "vec": [
-                  {
-                    "symbol": "AttestAll"
-                  },
-                  {
-                    "bool": true
-                  }
-                ]
-              },
-              "durability": "persistent",
-              "val": {
-                "bool": true
-              }
-            }
-          },
-          "ext": "v0"
-        },
-        "live_until": 4095
-      },
-      {
-        "entry": {
-          "last_modified_ledger_seq": 0,
-          "data": {
-            "contract_data": {
-              "ext": "v0",
-              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOLZM",
+              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4",
               "key": "ledger_key_contract_instance",
               "durability": "persistent",
               "val": {
@@ -697,7 +612,7 @@
           },
           "ext": "v0"
         },
-        "live_until": 6311999
+        "live_until": 535680
       }
     ]
   },

@@ -14,7 +14,6 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const snarkjs = require("snarkjs");
-const axios = require("axios");
 const { program } = require("commander");
 
 const config = require("./config.json");
@@ -22,43 +21,35 @@ const config = require("./config.json");
 /**
  * Fetch latest Bitcoin block hash or hash at specific height as entropy
  */
-async function fetchBitcoinBlockHash(blockHeight, allowSystemEntropy = false) {
-  try {
-    if (blockHeight) {
-      const resp = await axios.get(`https://blockchain.info/block-height/${blockHeight}?format=json`, { timeout: 10000 });
-      if (resp.data && resp.data.blocks && resp.data.blocks[0]) {
-        return resp.data.blocks[0].hash;
-      }
-    } else {
-      const resp = await axios.get("https://blockchain.info/q/latesthash", { timeout: 10000 });
-      if (resp.data) {
-        return resp.data.trim();
-      }
-    }
-  } catch (err) {
-    console.warn(`[Beacon] Could not reach blockchain.info (${err.message}), trying drand fallback...`);
+async function fetchBitcoinBlockHash(blockHeight) {
+  if (!Number.isSafeInteger(Number(blockHeight)) || Number(blockHeight) <= 0) {
+    throw new Error("A pinned Bitcoin beacon block height is required; latest-hash fallback is disabled");
   }
-
-  // Fallback to drand
-  try {
-    const drandResp = await axios.get("https://api.drand.sh/public/latest", { timeout: 10000 });
-    if (drandResp.data && drandResp.data.randomness) {
-      return drandResp.data.randomness;
-    }
-  } catch (err) {
-    console.warn(`[Beacon] Could not reach drand (${err.message}).`);
-  }
-
-  if (allowSystemEntropy) {
-    console.warn("[Beacon] Explicit fallback to system entropy (--allow-system-entropy active).");
-    return crypto.randomBytes(32).toString("hex");
-  }
-
-  throw new Error(
-    "External beacon entropy sources unavailable (blockchain.info and drand unreachable). " +
-    "A public verifiable beacon is required for production finalization. " +
-    "For local testing only, supply an explicit beacon hash or pass --allow-system-entropy."
+  const response = await fetch(
+    `https://blockchain.info/block-height/${Number(blockHeight)}?format=json`,
+    { signal: AbortSignal.timeout(10_000) },
   );
+  if (!response.ok) {
+    throw new Error(`Bitcoin beacon provider returned HTTP ${response.status}`);
+  const data = await response.json();
+  const block = data?.blocks?.find((candidate) => candidate.main_chain === true)
+    || data?.blocks?.[0];
+  const blockHash = block?.hash?.toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(blockHash || "")) {
+    throw new Error(`No valid Bitcoin block hash returned for pinned height ${blockHeight}`);
+  }
+  return blockHash;
+}
+
+async function resolvePinnedBeaconHash(customBeaconHash, blockHeight) {
+  if (!Number.isSafeInteger(Number(blockHeight)) || Number(blockHeight) <= 0) {
+    throw new Error("A pinned Bitcoin beacon block height is required; custom beacon-only finalization is disabled");
+  }
+  const pinnedBeaconHash = await fetchBitcoinBlockHash(blockHeight);
+  if (customBeaconHash && customBeaconHash.toLowerCase() !== pinnedBeaconHash) {
+    throw new Error("Custom beacon does not match the configured pinned Bitcoin block hash");
+  }
+  return pinnedBeaconHash;
 }
 
 /**
@@ -80,9 +71,10 @@ async function applyBeacon(transcriptDir, customBeaconHash, numIterations = 10, 
   }
 
   let beaconHash = customBeaconHash;
-  if (!beaconHash) {
-    console.log("Fetching external random beacon...");
-    beaconHash = await fetchBitcoinBlockHash(config.bitcoinBeaconBlock, allowSystemEntropy);
+  console.log(`Fetching pinned Bitcoin beacon at block ${config.bitcoinBeaconBlock}...`);
+  beaconHash = await resolvePinnedBeaconHash(beaconHash, config.bitcoinBeaconBlock);
+  if (!/^[a-f0-9]{64}$/i.test(beaconHash) || /^0+$/.test(beaconHash)) {
+    throw new Error("Beacon must be a non-zero, 32-byte hexadecimal hash");
   }
 
   console.log(`Applying random beacon:`);
@@ -103,7 +95,19 @@ async function applyBeacon(transcriptDir, customBeaconHash, numIterations = 10, 
   const finalFileHash = crypto.createHash("sha256").update(fileBytes).digest("hex");
 
   state.phase = "COMPLETED";
-  state.beaconHash = beaconHash;
+  state.zkeyBeaconHash = beaconHash.toLowerCase();
+  state.zkeyBeaconBlock = Number(config.bitcoinBeaconBlock);
+  const powersOfTauBeaconHash = state.powersOfTauBeaconHash;
+  if (!/^[a-f0-9]{64}$/i.test(powersOfTauBeaconHash || "") || /^0+$/.test(powersOfTauBeaconHash)) {
+    throw new Error("The transcript is missing its pinned Powers of Tau beacon hash");
+  }
+  state.beaconHash = crypto
+    .createHash("sha256")
+    .update(Buffer.concat([
+      Buffer.from(powersOfTauBeaconHash, "hex"),
+      Buffer.from(state.zkeyBeaconHash, "hex"),
+    ]))
+    .digest("hex");
   state.beaconIterations = numIterations;
   state.finalZkeyHash = finalFileHash;
   state.completedAt = Date.now();
@@ -155,5 +159,6 @@ if (require.main === module) {
 
 module.exports = {
   fetchBitcoinBlockHash,
+  resolvePinnedBeaconHash,
   applyBeacon,
 };

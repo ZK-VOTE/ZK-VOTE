@@ -10,5 +10,11 @@
  * cooldown in the membership-tree contract, so both layers reject spam.
  */
 declare const router: import("express-serve-static-core").Router;
+export declare class CommitmentNotFoundError extends Error {
+    constructor(commitment: string, daoId: number);
+}
+export declare class CommitmentRevokedError extends Error {
+    constructor(commitment: string, daoId: number);
+}
 export default router;
 //# sourceMappingURL=membership.d.ts.map

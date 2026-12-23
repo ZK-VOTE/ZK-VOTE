@@ -79,12 +79,12 @@ export declare const groth16Proof: z.ZodObject<{
     c: z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>;
 }, "strip", z.ZodTypeAny, {
     a: string;
-    b: string;
     c: string;
+    b: string;
 }, {
     a: string;
-    b: string;
     c: string;
+    b: string;
 }>;
 /**
  * Groth16 proof object — anonymous-path variant.
@@ -97,24 +97,36 @@ export declare const groth16ProofAnon: z.ZodObject<{
     c: z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>;
 }, "strip", z.ZodTypeAny, {
     a: string;
-    b: string;
     c: string;
+    b: string;
 }, {
     a: string;
-    b: string;
     c: string;
+    b: string;
 }>;
 /**
  * Positive integer validator for DAO/Proposal/Comment IDs
  */
 export declare const positiveInteger: z.ZodPipeline<z.ZodString, z.ZodNumber>;
 /**
- * IPFS CID validator (CIDv0 or CIDv1)
- */
-/**
- * IPFS CID validator (CIDv0 or CIDv1)
+ * IPFS CID validator (CIDv0 or CIDv1 or plain text <= 64 chars matching contract allowance)
  */
 export declare const ipfsCid: z.ZodEffects<z.ZodString, string, string>;
+/**
+ * DAO name schema matching on-chain MAX_DAO_NAME_LEN = 24 bytes and Unicode NFC normalization.
+ * Rejects zero-width characters, control characters, and inputs exceeding 24 UTF-8 bytes.
+ */
+export declare const daoNameSchema: z.ZodEffects<z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>, string, string>;
+/**
+ * Proposal title schema matching on-chain MAX_TITLE_LEN = 100 bytes and Unicode NFC normalization.
+ * Rejects zero-width characters, control characters, and inputs exceeding 100 UTF-8 bytes.
+ */
+export declare const proposalTitleSchema: z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>;
+/**
+ * Proposal end_time schema matching on-chain voting/src/lib.rs:2320-2325:
+ * Must be a future Unix timestamp (in seconds).
+ */
+export declare const proposalEndTimeSchema: z.ZodEffects<z.ZodNumber, number, number>;
 /**
  * Hex string validator for nullifiers (64 hex chars max)
  */
@@ -226,18 +238,21 @@ export declare const commitSchema: z.ZodObject<{
     nullifier: z.ZodEffects<z.ZodString, string, string>;
     commitmentHash: z.ZodEffects<z.ZodString, string, string>;
     timestamp: z.ZodNumber;
+    proof: z.ZodOptional<z.ZodUnknown>;
 }, "strip", z.ZodTypeAny, {
     nullifier: string;
     daoId: number;
     timestamp: number;
     proposalId: number;
     commitmentHash: string;
+    proof?: unknown;
 }, {
     nullifier: string;
     daoId: number;
     timestamp: number;
     proposalId: number;
     commitmentHash: string;
+    proof?: unknown;
 }>;
 export type CommitRequest = z.infer<typeof commitSchema>;
 /**
@@ -285,12 +300,12 @@ export declare const voteSchema: z.ZodEffects<z.ZodObject<{
         c: z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>;
     }, "strip", z.ZodTypeAny, {
         a: string;
-        b: string;
         c: string;
+        b: string;
     }, {
         a: string;
-        b: string;
         c: string;
+        b: string;
     }>>;
     redundantProof: z.ZodOptional<z.ZodObject<{
         a: z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>;
@@ -298,12 +313,12 @@ export declare const voteSchema: z.ZodEffects<z.ZodObject<{
         c: z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>;
     }, "strip", z.ZodTypeAny, {
         a: string;
-        b: string;
         c: string;
+        b: string;
     }, {
         a: string;
-        b: string;
         c: string;
+        b: string;
     }>>;
     nonce: z.ZodOptional<z.ZodString>;
     timestamp: z.ZodOptional<z.ZodNumber>;
@@ -315,88 +330,88 @@ export declare const voteSchema: z.ZodEffects<z.ZodObject<{
     daoId: number;
     proposalId: number;
     choice: boolean;
+    nullifier?: string | undefined;
+    root?: string | undefined;
+    timestamp?: number | undefined;
+    nonce?: string | undefined;
     proof?: {
         a: string;
-        b: string;
         c: string;
+        b: string;
     } | undefined;
-    nullifier?: string | undefined;
-    timestamp?: number | undefined;
-    root?: string | undefined;
-    nonce?: string | undefined;
+    sponsor?: "relayer" | "voter" | undefined;
+    encryptedPayload?: string | Record<string, unknown> | undefined;
     redundantProof?: {
         a: string;
-        b: string;
         c: string;
+        b: string;
     } | undefined;
-    encryptedPayload?: string | Record<string, unknown> | undefined;
-    sponsor?: "relayer" | "voter" | undefined;
     feePayer?: string | undefined;
     feeBudgetStroops?: number | undefined;
 }, {
     daoId: number;
     proposalId: number;
     choice: boolean;
+    nullifier?: string | undefined;
+    root?: string | undefined;
+    timestamp?: number | undefined;
+    nonce?: string | undefined;
     proof?: {
         a: string;
-        b: string;
         c: string;
+        b: string;
     } | undefined;
-    nullifier?: string | undefined;
-    timestamp?: number | undefined;
-    root?: string | undefined;
-    nonce?: string | undefined;
+    sponsor?: "relayer" | "voter" | undefined;
+    encryptedPayload?: string | Record<string, unknown> | undefined;
     redundantProof?: {
         a: string;
-        b: string;
         c: string;
+        b: string;
     } | undefined;
-    encryptedPayload?: string | Record<string, unknown> | undefined;
-    sponsor?: "relayer" | "voter" | undefined;
     feePayer?: string | undefined;
     feeBudgetStroops?: number | undefined;
 }>, {
     daoId: number;
     proposalId: number;
     choice: boolean;
+    nullifier?: string | undefined;
+    root?: string | undefined;
+    timestamp?: number | undefined;
+    nonce?: string | undefined;
     proof?: {
         a: string;
-        b: string;
         c: string;
+        b: string;
     } | undefined;
-    nullifier?: string | undefined;
-    timestamp?: number | undefined;
-    root?: string | undefined;
-    nonce?: string | undefined;
+    sponsor?: "relayer" | "voter" | undefined;
+    encryptedPayload?: string | Record<string, unknown> | undefined;
     redundantProof?: {
         a: string;
-        b: string;
         c: string;
+        b: string;
     } | undefined;
-    encryptedPayload?: string | Record<string, unknown> | undefined;
-    sponsor?: "relayer" | "voter" | undefined;
     feePayer?: string | undefined;
     feeBudgetStroops?: number | undefined;
 }, {
     daoId: number;
     proposalId: number;
     choice: boolean;
+    nullifier?: string | undefined;
+    root?: string | undefined;
+    timestamp?: number | undefined;
+    nonce?: string | undefined;
     proof?: {
         a: string;
-        b: string;
         c: string;
+        b: string;
     } | undefined;
-    nullifier?: string | undefined;
-    timestamp?: number | undefined;
-    root?: string | undefined;
-    nonce?: string | undefined;
+    sponsor?: "relayer" | "voter" | undefined;
+    encryptedPayload?: string | Record<string, unknown> | undefined;
     redundantProof?: {
         a: string;
-        b: string;
         c: string;
+        b: string;
     } | undefined;
-    encryptedPayload?: string | Record<string, unknown> | undefined;
-    sponsor?: "relayer" | "voter" | undefined;
     feePayer?: string | undefined;
     feeBudgetStroops?: number | undefined;
 }>;
@@ -427,30 +442,30 @@ export declare const batchVoteSchema: z.ZodObject<{
         c: z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>;
     }, "strip", z.ZodTypeAny, {
         a: string;
-        b: string;
         c: string;
+        b: string;
     }, {
         a: string;
-        b: string;
         c: string;
+        b: string;
     }>;
 }, "strip", z.ZodTypeAny, {
-    proof: {
-        a: string;
-        b: string;
-        c: string;
-    };
     nullifier: string;
     root: string;
+    proof: {
+        a: string;
+        c: string;
+        b: string;
+    };
     choice: boolean;
 }, {
-    proof: {
-        a: string;
-        b: string;
-        c: string;
-    };
     nullifier: string;
     root: string;
+    proof: {
+        a: string;
+        c: string;
+        b: string;
+    };
     choice: boolean;
 }>;
 export declare const voteBatchSchema: z.ZodEffects<z.ZodObject<{
@@ -466,82 +481,82 @@ export declare const voteBatchSchema: z.ZodEffects<z.ZodObject<{
             c: z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>;
         }, "strip", z.ZodTypeAny, {
             a: string;
-            b: string;
             c: string;
+            b: string;
         }, {
             a: string;
-            b: string;
             c: string;
+            b: string;
         }>;
     }, "strip", z.ZodTypeAny, {
-        proof: {
-            a: string;
-            b: string;
-            c: string;
-        };
         nullifier: string;
         root: string;
+        proof: {
+            a: string;
+            c: string;
+            b: string;
+        };
         choice: boolean;
     }, {
-        proof: {
-            a: string;
-            b: string;
-            c: string;
-        };
         nullifier: string;
         root: string;
+        proof: {
+            a: string;
+            c: string;
+            b: string;
+        };
         choice: boolean;
     }>, "many">;
 }, "strip", z.ZodTypeAny, {
     daoId: number;
     proposalId: number;
     votes: {
-        proof: {
-            a: string;
-            b: string;
-            c: string;
-        };
         nullifier: string;
         root: string;
+        proof: {
+            a: string;
+            c: string;
+            b: string;
+        };
         choice: boolean;
     }[];
 }, {
     daoId: number;
     proposalId: number;
     votes: {
-        proof: {
-            a: string;
-            b: string;
-            c: string;
-        };
         nullifier: string;
         root: string;
+        proof: {
+            a: string;
+            c: string;
+            b: string;
+        };
         choice: boolean;
     }[];
 }>, {
     daoId: number;
     proposalId: number;
     votes: {
-        proof: {
-            a: string;
-            b: string;
-            c: string;
-        };
         nullifier: string;
         root: string;
+        proof: {
+            a: string;
+            c: string;
+            b: string;
+        };
         choice: boolean;
     }[];
 }, {
     daoId: number;
     proposalId: number;
     votes: {
-        proof: {
-            a: string;
-            b: string;
-            c: string;
-        };
         nullifier: string;
         root: string;
+        proof: {
+            a: string;
+            c: string;
+            b: string;
+        };
         choice: boolean;
     }[];
 }>;
@@ -560,40 +575,40 @@ export declare const anonymousCommentSchema: z.ZodObject<{
         c: z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>;
     }, "strip", z.ZodTypeAny, {
         a: string;
-        b: string;
         c: string;
+        b: string;
     }, {
         a: string;
-        b: string;
         c: string;
+        b: string;
     }>;
     serverId: z.ZodOptional<z.ZodString>;
     workNonce: z.ZodOptional<z.ZodString>;
 }, "strip", z.ZodTypeAny, {
-    proof: {
-        a: string;
-        b: string;
-        c: string;
-    };
     nullifier: string;
+    root: string;
     daoId: number;
     proposalId: number;
-    root: string;
+    proof: {
+        a: string;
+        c: string;
+        b: string;
+    };
     contentCid: string;
     voteChoice: boolean;
     parentId?: number | null | undefined;
     serverId?: string | undefined;
     workNonce?: string | undefined;
 }, {
-    proof: {
-        a: string;
-        b: string;
-        c: string;
-    };
     nullifier: string;
+    root: string;
     daoId: number;
     proposalId: number;
-    root: string;
+    proof: {
+        a: string;
+        c: string;
+        b: string;
+    };
     contentCid: string;
     voteChoice: boolean;
     parentId?: number | null | undefined;
@@ -703,14 +718,62 @@ export declare const notifyEventSchema: z.ZodObject<{
 }>;
 export type NotifyEventRequest = z.infer<typeof notifyEventSchema>;
 export declare const proposalMetadataSchema: z.ZodObject<{
+    template: z.ZodOptional<z.ZodEffects<z.ZodObject<{
+        id: z.ZodString;
+        version: z.ZodNumber;
+    }, "strip", z.ZodTypeAny, {
+        version: number;
+        id: string;
+    }, {
+        version: number;
+        id: string;
+    }>, {
+        version: number;
+        id: string;
+    }, {
+        version: number;
+        id: string;
+    }>>;
     version: z.ZodLiteral<1>;
     body: z.ZodString;
     videoUrl: z.ZodOptional<z.ZodString>;
 }, "passthrough", z.ZodTypeAny, z.objectOutputType<{
+    template: z.ZodOptional<z.ZodEffects<z.ZodObject<{
+        id: z.ZodString;
+        version: z.ZodNumber;
+    }, "strip", z.ZodTypeAny, {
+        version: number;
+        id: string;
+    }, {
+        version: number;
+        id: string;
+    }>, {
+        version: number;
+        id: string;
+    }, {
+        version: number;
+        id: string;
+    }>>;
     version: z.ZodLiteral<1>;
     body: z.ZodString;
     videoUrl: z.ZodOptional<z.ZodString>;
 }, z.ZodTypeAny, "passthrough">, z.objectInputType<{
+    template: z.ZodOptional<z.ZodEffects<z.ZodObject<{
+        id: z.ZodString;
+        version: z.ZodNumber;
+    }, "strip", z.ZodTypeAny, {
+        version: number;
+        id: string;
+    }, {
+        version: number;
+        id: string;
+    }>, {
+        version: number;
+        id: string;
+    }, {
+        version: number;
+        id: string;
+    }>>;
     version: z.ZodLiteral<1>;
     body: z.ZodString;
     videoUrl: z.ZodOptional<z.ZodString>;
@@ -761,17 +824,17 @@ export declare const eventsQuerySchema: z.ZodObject<{
 }, "strip", z.ZodTypeAny, {
     limit: number;
     types: string[] | null;
-    orderBy: "type" | "id" | "ledger" | "timestamp" | "verified" | "created_at";
+    orderBy: "type" | "id" | "created_at" | "timestamp" | "ledger" | "verified";
     orderDirection: "ASC" | "DESC";
-    cursorField: "id" | "ledger" | "timestamp";
+    cursorField: "id" | "timestamp" | "ledger";
     cursor?: string | undefined;
 }, {
     limit?: number | undefined;
     types?: string | undefined;
-    orderBy?: "type" | "id" | "ledger" | "timestamp" | "verified" | "created_at" | undefined;
+    orderBy?: "type" | "id" | "created_at" | "timestamp" | "ledger" | "verified" | undefined;
     orderDirection?: "ASC" | "DESC" | undefined;
     cursor?: string | undefined;
-    cursorField?: "id" | "ledger" | "timestamp" | undefined;
+    cursorField?: "id" | "timestamp" | "ledger" | undefined;
 }>;
 /**
  * `GET /daos` pages on limit/offset but advertises the next page as the opaque
@@ -793,15 +856,15 @@ export declare const daosQuerySchema: z.ZodEffects<z.ZodObject<{
     limit: number;
     offset: number;
     search?: string | undefined;
-    cursor?: number | undefined;
     user?: string | undefined;
+    cursor?: number | undefined;
     membershipType?: "closed" | "open" | undefined;
 }, {
     search?: string | undefined;
+    user?: string | undefined;
     limit?: number | undefined;
     offset?: number | undefined;
     cursor?: number | undefined;
-    user?: string | undefined;
     membershipType?: "closed" | "open" | undefined;
 }>, {
     offset: number;
@@ -811,10 +874,10 @@ export declare const daosQuerySchema: z.ZodEffects<z.ZodObject<{
     membershipType?: "closed" | "open" | undefined;
 }, {
     search?: string | undefined;
+    user?: string | undefined;
     limit?: number | undefined;
     offset?: number | undefined;
     cursor?: number | undefined;
-    user?: string | undefined;
     membershipType?: "closed" | "open" | undefined;
 }>;
 /**
@@ -832,13 +895,13 @@ export declare const proposalsQuerySchema: z.ZodObject<{
     status: z.ZodDefault<z.ZodEnum<["active", "closed", "all"]>>;
     search: z.ZodOptional<z.ZodString>;
 }, "strip", z.ZodTypeAny, {
-    status: "active" | "closed" | "all";
+    status: "all" | "active" | "closed";
     limit: number;
     offset: number;
     search?: string | undefined;
 }, {
-    status?: "active" | "closed" | "all" | undefined;
     search?: string | undefined;
+    status?: "all" | "active" | "closed" | undefined;
     limit?: number | undefined;
     offset?: number | undefined;
 }>;
@@ -875,33 +938,33 @@ export declare const claimSchema: z.ZodObject<{
         c: z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>;
     }, "strip", z.ZodTypeAny, {
         a: string;
-        b: string;
         c: string;
+        b: string;
     }, {
         a: string;
-        b: string;
         c: string;
+        b: string;
     }>;
 }, "strip", z.ZodTypeAny, {
-    proof: {
-        a: string;
-        b: string;
-        c: string;
-    };
+    root: string;
     daoId: number;
     proposalId: number;
-    root: string;
+    proof: {
+        a: string;
+        c: string;
+        b: string;
+    };
     voteNullifier: string;
     claimNullifier: string;
 }, {
-    proof: {
-        a: string;
-        b: string;
-        c: string;
-    };
+    root: string;
     daoId: number;
     proposalId: number;
-    root: string;
+    proof: {
+        a: string;
+        c: string;
+        b: string;
+    };
     voteNullifier: string;
     claimNullifier: string;
 }>;
@@ -917,57 +980,110 @@ export declare const bridgeVoteSchema: z.ZodObject<{
     sbtContractAddr: z.ZodString;
     /** Field element encoding of the member address (public signal 1) */
     memberAddr: z.ZodString;
+    /** EVM chain id bound into the bridge proof (#649) */
+    chainId: z.ZodUnion<[z.ZodNumber, z.ZodString]>;
     proof: z.ZodObject<{
         a: z.ZodString;
         b: z.ZodString;
         c: z.ZodString;
     }, "strip", z.ZodTypeAny, {
         a: string;
-        b: string;
         c: string;
+        b: string;
     }, {
         a: string;
-        b: string;
         c: string;
+        b: string;
     }>;
 }, "strip", z.ZodTypeAny, {
-    proof: {
-        a: string;
-        b: string;
-        c: string;
-    };
     nullifier: string;
     daoId: number;
     proposalId: number;
-    voteChoice: number;
-    voteRoot: string;
+    proof: {
+        a: string;
+        c: string;
+        b: string;
+    };
     sbtRoot: string;
+    voteRoot: string;
+    voteChoice: number;
+    chainId: string | number;
     sbtContractAddr: string;
     memberAddr: string;
 }, {
-    proof: {
-        a: string;
-        b: string;
-        c: string;
-    };
     nullifier: string;
     daoId: number;
     proposalId: number;
-    voteChoice: number;
-    voteRoot: string;
+    proof: {
+        a: string;
+        c: string;
+        b: string;
+    };
     sbtRoot: string;
+    voteRoot: string;
+    voteChoice: number;
+    chainId: string | number;
     sbtContractAddr: string;
     memberAddr: string;
 }>;
 export type BridgeVoteRequest = z.infer<typeof bridgeVoteSchema>;
+export declare const escrowLockRecordSchema: z.ZodObject<{
+    lockId: z.ZodString;
+    daoId: z.ZodNumber;
+    proposalId: z.ZodNumber;
+    depositor: z.ZodString;
+    recipient: z.ZodString;
+    amount: z.ZodString;
+    lockTxHash: z.ZodString;
+}, "strip", z.ZodTypeAny, {
+    daoId: number;
+    amount: string;
+    proposalId: number;
+    lockId: string;
+    depositor: string;
+    recipient: string;
+    lockTxHash: string;
+}, {
+    daoId: number;
+    amount: string;
+    proposalId: number;
+    lockId: string;
+    depositor: string;
+    recipient: string;
+    lockTxHash: string;
+}>;
+export declare const escrowResolutionSchema: z.ZodObject<{
+    sorobanNonce: z.ZodString;
+    resolutionTxHash: z.ZodString;
+}, "strip", z.ZodTypeAny, {
+    sorobanNonce: string;
+    resolutionTxHash: string;
+}, {
+    sorobanNonce: string;
+    resolutionTxHash: string;
+}>;
+export declare const escrowRefundSchema: z.ZodObject<{
+    resolutionTxHash: z.ZodString;
+}, "strip", z.ZodTypeAny, {
+    resolutionTxHash: string;
+}, {
+    resolutionTxHash: string;
+}>;
+export declare const onboardingFunnelStepSchema: z.ZodObject<{
+    step: z.ZodEnum<["registration_started", "explore_readonly_selected", "secret_created", "backup_viewed", "backup_verification_started", "backup_verification_passed", "registration_completed"]>;
+}, "strip", z.ZodTypeAny, {
+    step: "registration_started" | "explore_readonly_selected" | "secret_created" | "backup_viewed" | "backup_verification_started" | "backup_verification_passed" | "registration_completed";
+}, {
+    step: "registration_started" | "explore_readonly_selected" | "secret_created" | "backup_viewed" | "backup_verification_started" | "backup_verification_passed" | "registration_completed";
+}>;
 export declare const circuitParamsSchema: z.ZodObject<{
     dao: z.ZodPipeline<z.ZodString, z.ZodNumber>;
     type: z.ZodEnum<["comment", "vote"]>;
 }, "strip", z.ZodTypeAny, {
-    type: "vote" | "comment";
+    type: "comment" | "vote";
     dao: number;
 }, {
-    type: "vote" | "comment";
+    type: "comment" | "vote";
     dao: string;
 }>;
 export declare const createTokenSchema: z.ZodObject<{
@@ -1170,20 +1286,20 @@ export declare const novaWitnessSchema: z.ZodObject<{
     dao_id: z.ZodNumber;
     proposal_id: z.ZodNumber;
 }, "strip", z.ZodTypeAny, {
-    nullifier: string;
-    salt: string;
-    secret: string;
     dao_id: number;
     proposal_id: number;
+    nullifier: string;
+    secret: string;
+    salt: string;
     path_elements: string[];
     path_indices: number[];
     vote_choice: number;
 }, {
-    nullifier: string;
-    salt: string;
-    secret: string;
     dao_id: number;
     proposal_id: number;
+    nullifier: string;
+    secret: string;
+    salt: string;
     path_elements: string[];
     path_indices: number[];
     vote_choice: number;
@@ -1202,20 +1318,20 @@ export declare const novaAggregateSchema: z.ZodObject<{
         dao_id: z.ZodNumber;
         proposal_id: z.ZodNumber;
     }, "strip", z.ZodTypeAny, {
-        nullifier: string;
-        salt: string;
-        secret: string;
         dao_id: number;
         proposal_id: number;
+        nullifier: string;
+        secret: string;
+        salt: string;
         path_elements: string[];
         path_indices: number[];
         vote_choice: number;
     }, {
-        nullifier: string;
-        salt: string;
-        secret: string;
         dao_id: number;
         proposal_id: number;
+        nullifier: string;
+        secret: string;
+        salt: string;
         path_elements: string[];
         path_indices: number[];
         vote_choice: number;
@@ -1224,11 +1340,11 @@ export declare const novaAggregateSchema: z.ZodObject<{
     daoId: number;
     proposalId: number;
     witnesses: {
-        nullifier: string;
-        salt: string;
-        secret: string;
         dao_id: number;
         proposal_id: number;
+        nullifier: string;
+        secret: string;
+        salt: string;
         path_elements: string[];
         path_indices: number[];
         vote_choice: number;
@@ -1238,11 +1354,11 @@ export declare const novaAggregateSchema: z.ZodObject<{
     daoId: number;
     proposalId: number;
     witnesses: {
-        nullifier: string;
-        salt: string;
-        secret: string;
         dao_id: number;
         proposal_id: number;
+        nullifier: string;
+        secret: string;
+        salt: string;
         path_elements: string[];
         path_indices: number[];
         vote_choice: number;
@@ -1439,6 +1555,37 @@ export declare const adminAuditLogQuerySchema: z.ZodObject<{
     offset?: number | undefined;
     verify?: "true" | "false" | undefined;
 }>;
+export declare const adminDsrCreateSchema: z.ZodObject<{
+    nonPiiRef: z.ZodString;
+    requestId: z.ZodOptional<z.ZodString>;
+}, "strip", z.ZodTypeAny, {
+    nonPiiRef: string;
+    requestId?: string | undefined;
+}, {
+    nonPiiRef: string;
+    requestId?: string | undefined;
+}>;
+export declare const adminDsrListQuerySchema: z.ZodObject<{
+    limit: z.ZodDefault<z.ZodNumber>;
+}, "strip", z.ZodTypeAny, {
+    limit: number;
+}, {
+    limit?: number | undefined;
+}>;
+export declare const adminDsrIdParamSchema: z.ZodObject<{
+    requestId: z.ZodString;
+}, "strip", z.ZodTypeAny, {
+    requestId: string;
+}, {
+    requestId: string;
+}>;
+export declare const adminDsrExecuteSchema: z.ZodObject<{
+    retryFailedOnly: z.ZodDefault<z.ZodOptional<z.ZodBoolean>>;
+}, "strip", z.ZodTypeAny, {
+    retryFailedOnly: boolean;
+}, {
+    retryFailedOnly?: boolean | undefined;
+}>;
 export declare const adminSbtTransferAttemptsQuerySchema: z.ZodObject<{
     daoId: z.ZodNumber;
     limit: z.ZodDefault<z.ZodNumber>;
@@ -1456,14 +1603,86 @@ export declare const adminRelayerRotateSchema: z.ZodObject<{
     targetKeyId: z.ZodOptional<z.ZodString>;
     targetPublicKey: z.ZodOptional<z.ZodString>;
     reason: z.ZodOptional<z.ZodString>;
+    actor: z.ZodOptional<z.ZodString>;
 }, "strip", z.ZodTypeAny, {
     reason?: string | undefined;
+    actor?: string | undefined;
     targetKeyId?: string | undefined;
     targetPublicKey?: string | undefined;
 }, {
     reason?: string | undefined;
+    actor?: string | undefined;
     targetKeyId?: string | undefined;
     targetPublicKey?: string | undefined;
+}>;
+export declare const adminAbuseHoldsQuerySchema: z.ZodObject<{
+    tenantId: z.ZodOptional<z.ZodString>;
+    status: z.ZodOptional<z.ZodEnum<["held", "pending_release", "released", "escalated"]>>;
+}, "strip", z.ZodTypeAny, {
+    status?: "released" | "held" | "pending_release" | "escalated" | undefined;
+    tenantId?: string | undefined;
+}, {
+    status?: "released" | "held" | "pending_release" | "escalated" | undefined;
+    tenantId?: string | undefined;
+}>;
+export declare const adminAbuseHoldReviewSchema: z.ZodObject<{
+    reviewerId: z.ZodString;
+    reason: z.ZodString;
+}, "strip", z.ZodTypeAny, {
+    reason: string;
+    reviewerId: string;
+}, {
+    reason: string;
+    reviewerId: string;
+}>;
+export declare const adminRelayerRotationActionSchema: z.ZodObject<{
+    actor: z.ZodOptional<z.ZodString>;
+    reason: z.ZodOptional<z.ZodString>;
+}, "strip", z.ZodTypeAny, {
+    reason?: string | undefined;
+    actor?: string | undefined;
+}, {
+    reason?: string | undefined;
+    actor?: string | undefined;
+}>;
+export declare const adminRelayerCompromiseSchema: z.ZodObject<{
+    key: z.ZodString;
+    declaredBy: z.ZodString;
+    reason: z.ZodString;
+    confirmation: z.ZodOptional<z.ZodString>;
+}, "strip", z.ZodTypeAny, {
+    key: string;
+    reason: string;
+    declaredBy: string;
+    confirmation?: string | undefined;
+}, {
+    key: string;
+    reason: string;
+    declaredBy: string;
+    confirmation?: string | undefined;
+}>;
+export declare const adminRelayerSweepSchema: z.ZodObject<{
+    key: z.ZodString;
+    requestedBy: z.ZodString;
+    confirmation: z.ZodString;
+}, "strip", z.ZodTypeAny, {
+    key: string;
+    confirmation: string;
+    requestedBy: string;
+}, {
+    key: string;
+    confirmation: string;
+    requestedBy: string;
+}>;
+export declare const adminRelayerHaltSchema: z.ZodObject<{
+    reason: z.ZodString;
+    actor: z.ZodOptional<z.ZodString>;
+}, "strip", z.ZodTypeAny, {
+    reason: string;
+    actor?: string | undefined;
+}, {
+    reason: string;
+    actor?: string | undefined;
 }>;
 export declare const adminRelayerRegisterKeySchema: z.ZodObject<{
     id: z.ZodOptional<z.ZodString>;
@@ -1486,9 +1705,9 @@ export declare const adminRelayerRegisterKeySchema: z.ZodObject<{
 }, {
     role?: "primary" | "secondary" | "standby" | undefined;
     id?: string | undefined;
+    signerType?: "test" | "local" | "aws_kms" | "gcp_kms" | "pkcs11" | undefined;
     publicKey?: string | undefined;
     secretKey?: string | undefined;
-    signerType?: "test" | "local" | "aws_kms" | "gcp_kms" | "pkcs11" | undefined;
     kmsKeyId?: string | undefined;
     kmsRegion?: string | undefined;
     makeActive?: boolean | undefined;
@@ -1520,4 +1739,282 @@ export declare const remediationHistoryQuerySchema: z.ZodObject<{
 }, {
     limit?: number | undefined;
 }>;
+export declare const stellarGAddressSchema: z.ZodString;
+export declare const stellarMuxedAddressSchema: z.ZodString;
+export declare const stellarDestinationSchema: z.ZodEffects<z.ZodString, string, string>;
+export declare const paymentAssetSchema: z.ZodEnum<["XLM", "USDC", "EURC"]>;
+export declare const paymentAmountSchema: z.ZodEffects<z.ZodString, string, string>;
+/**
+ * Memos are public and permanent on the ledger. `memo` is a UTF-8 text memo
+ * (max 28 bytes, denylist applied); `memoHash` is a 32-byte hash reference that
+ * publishes only a commitment. Use at most one. `memoPolicyOverride` waives the
+ * denylist for this op only and is written to the audit log.
+ */
+export declare const memoPolicyOverrideSchema: z.ZodObject<{
+    reason: z.ZodString;
+}, "strip", z.ZodTypeAny, {
+    reason: string;
+}, {
+    reason: string;
+}>;
+export declare const paymentOpSchema: z.ZodEffects<z.ZodObject<{
+    destination: z.ZodEffects<z.ZodString, string, string>;
+    asset: z.ZodEnum<["XLM", "USDC", "EURC"]>;
+    amount: z.ZodEffects<z.ZodString, string, string>;
+    memo: z.ZodOptional<z.ZodString>;
+    memoHash: z.ZodOptional<z.ZodString>;
+    memoPolicyOverride: z.ZodOptional<z.ZodObject<{
+        reason: z.ZodString;
+    }, "strip", z.ZodTypeAny, {
+        reason: string;
+    }, {
+        reason: string;
+    }>>;
+}, "strip", z.ZodTypeAny, {
+    destination: string;
+    asset: "XLM" | "USDC" | "EURC";
+    amount: string;
+    memo?: string | undefined;
+    memoHash?: string | undefined;
+    memoPolicyOverride?: {
+        reason: string;
+    } | undefined;
+}, {
+    destination: string;
+    asset: "XLM" | "USDC" | "EURC";
+    amount: string;
+    memo?: string | undefined;
+    memoHash?: string | undefined;
+    memoPolicyOverride?: {
+        reason: string;
+    } | undefined;
+}>, {
+    destination: string;
+    asset: "XLM" | "USDC" | "EURC";
+    amount: string;
+    memo?: string | undefined;
+    memoHash?: string | undefined;
+    memoPolicyOverride?: {
+        reason: string;
+    } | undefined;
+}, {
+    destination: string;
+    asset: "XLM" | "USDC" | "EURC";
+    amount: string;
+    memo?: string | undefined;
+    memoHash?: string | undefined;
+    memoPolicyOverride?: {
+        reason: string;
+    } | undefined;
+}>;
+export declare const payRequestSchema: z.ZodEffects<z.ZodObject<{
+    destination: z.ZodEffects<z.ZodString, string, string>;
+    asset: z.ZodEnum<["XLM", "USDC", "EURC"]>;
+    amount: z.ZodEffects<z.ZodString, string, string>;
+    memo: z.ZodOptional<z.ZodString>;
+    memoHash: z.ZodOptional<z.ZodString>;
+    memoPolicyOverride: z.ZodOptional<z.ZodObject<{
+        reason: z.ZodString;
+    }, "strip", z.ZodTypeAny, {
+        reason: string;
+    }, {
+        reason: string;
+    }>>;
+}, "strip", z.ZodTypeAny, {
+    destination: string;
+    asset: "XLM" | "USDC" | "EURC";
+    amount: string;
+    memo?: string | undefined;
+    memoHash?: string | undefined;
+    memoPolicyOverride?: {
+        reason: string;
+    } | undefined;
+}, {
+    destination: string;
+    asset: "XLM" | "USDC" | "EURC";
+    amount: string;
+    memo?: string | undefined;
+    memoHash?: string | undefined;
+    memoPolicyOverride?: {
+        reason: string;
+    } | undefined;
+}>, {
+    destination: string;
+    asset: "XLM" | "USDC" | "EURC";
+    amount: string;
+    memo?: string | undefined;
+    memoHash?: string | undefined;
+    memoPolicyOverride?: {
+        reason: string;
+    } | undefined;
+}, {
+    destination: string;
+    asset: "XLM" | "USDC" | "EURC";
+    amount: string;
+    memo?: string | undefined;
+    memoHash?: string | undefined;
+    memoPolicyOverride?: {
+        reason: string;
+    } | undefined;
+}>;
+/** Stellar allows one memo per transaction, so every op in a batch must share it. */
+export declare const payBatchRequestSchema: z.ZodObject<{
+    ops: z.ZodEffects<z.ZodArray<z.ZodEffects<z.ZodObject<{
+        destination: z.ZodEffects<z.ZodString, string, string>;
+        asset: z.ZodEnum<["XLM", "USDC", "EURC"]>;
+        amount: z.ZodEffects<z.ZodString, string, string>;
+        memo: z.ZodOptional<z.ZodString>;
+        memoHash: z.ZodOptional<z.ZodString>;
+        memoPolicyOverride: z.ZodOptional<z.ZodObject<{
+            reason: z.ZodString;
+        }, "strip", z.ZodTypeAny, {
+            reason: string;
+        }, {
+            reason: string;
+        }>>;
+    }, "strip", z.ZodTypeAny, {
+        destination: string;
+        asset: "XLM" | "USDC" | "EURC";
+        amount: string;
+        memo?: string | undefined;
+        memoHash?: string | undefined;
+        memoPolicyOverride?: {
+            reason: string;
+        } | undefined;
+    }, {
+        destination: string;
+        asset: "XLM" | "USDC" | "EURC";
+        amount: string;
+        memo?: string | undefined;
+        memoHash?: string | undefined;
+        memoPolicyOverride?: {
+            reason: string;
+        } | undefined;
+    }>, {
+        destination: string;
+        asset: "XLM" | "USDC" | "EURC";
+        amount: string;
+        memo?: string | undefined;
+        memoHash?: string | undefined;
+        memoPolicyOverride?: {
+            reason: string;
+        } | undefined;
+    }, {
+        destination: string;
+        asset: "XLM" | "USDC" | "EURC";
+        amount: string;
+        memo?: string | undefined;
+        memoHash?: string | undefined;
+        memoPolicyOverride?: {
+            reason: string;
+        } | undefined;
+    }>, "many">, {
+        destination: string;
+        asset: "XLM" | "USDC" | "EURC";
+        amount: string;
+        memo?: string | undefined;
+        memoHash?: string | undefined;
+        memoPolicyOverride?: {
+            reason: string;
+        } | undefined;
+    }[], {
+        destination: string;
+        asset: "XLM" | "USDC" | "EURC";
+        amount: string;
+        memo?: string | undefined;
+        memoHash?: string | undefined;
+        memoPolicyOverride?: {
+            reason: string;
+        } | undefined;
+    }[]>;
+}, "strip", z.ZodTypeAny, {
+    ops: {
+        destination: string;
+        asset: "XLM" | "USDC" | "EURC";
+        amount: string;
+        memo?: string | undefined;
+        memoHash?: string | undefined;
+        memoPolicyOverride?: {
+            reason: string;
+        } | undefined;
+    }[];
+}, {
+    ops: {
+        destination: string;
+        asset: "XLM" | "USDC" | "EURC";
+        amount: string;
+        memo?: string | undefined;
+        memoHash?: string | undefined;
+        memoPolicyOverride?: {
+            reason: string;
+        } | undefined;
+    }[];
+}>;
+export declare const swapQuoteQuerySchema: z.ZodObject<{
+    from: z.ZodEnum<["XLM", "USDC", "EURC"]>;
+    to: z.ZodEnum<["XLM", "USDC", "EURC"]>;
+    amount: z.ZodEffects<z.ZodString, string, string>;
+}, "strip", z.ZodTypeAny, {
+    amount: string;
+    from: "XLM" | "USDC" | "EURC";
+    to: "XLM" | "USDC" | "EURC";
+}, {
+    amount: string;
+    from: "XLM" | "USDC" | "EURC";
+    to: "XLM" | "USDC" | "EURC";
+}>;
+export declare const swapSubmitRequestSchema: z.ZodObject<{
+    from: z.ZodEnum<["XLM", "USDC", "EURC"]>;
+    to: z.ZodEnum<["XLM", "USDC", "EURC"]>;
+    amount: z.ZodEffects<z.ZodString, string, string>;
+    destMin: z.ZodOptional<z.ZodEffects<z.ZodString, string, string>>;
+    destination: z.ZodOptional<z.ZodEffects<z.ZodString, string, string>>;
+}, "strip", z.ZodTypeAny, {
+    amount: string;
+    from: "XLM" | "USDC" | "EURC";
+    to: "XLM" | "USDC" | "EURC";
+    destination?: string | undefined;
+    destMin?: string | undefined;
+}, {
+    amount: string;
+    from: "XLM" | "USDC" | "EURC";
+    to: "XLM" | "USDC" | "EURC";
+    destination?: string | undefined;
+    destMin?: string | undefined;
+}>;
+/** Rejects scientific notation, Unicode digits, overflow, zero, and sub-stroop precision. */
+export declare const safeAmountSchema: z.ZodEffects<z.ZodEffects<z.ZodEffects<z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>, string, string>, string, string>, string, string>;
+/** Accepts G... (base) and M... (muxed) Stellar addresses. */
+export declare const safeAddressSchema: z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>;
+/** Accepts Soroban C... contract IDs. */
+export declare const safeContractIdSchema: z.ZodString;
+/** Stellar asset code: 1-4 chars (alphanum4) or 5-12 chars (alphanum12). */
+export declare const safeAssetCodeSchema: z.ZodString;
+/** Stellar text memo: UTF-8, max 28 bytes. */
+export declare const safeMemoTextSchema: z.ZodEffects<z.ZodString, string, string>;
+/** Stellar hash memo: 64 hex characters. */
+export declare const safeMemoHashSchema: z.ZodString;
+/**
+ * Combined safe payment form schema used by SwapPanel, DepositWithdraw,
+ * DaoMultisigManagement and VoterRegistration.
+ *
+ * Validates all fields at the boundary before any transaction is constructed.
+ */
+export declare const safePaymentFormSchema: z.ZodObject<{
+    destination: z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>;
+    amount: z.ZodEffects<z.ZodEffects<z.ZodEffects<z.ZodEffects<z.ZodEffects<z.ZodString, string, string>, string, string>, string, string>, string, string>, string, string>;
+    asset: z.ZodString;
+    memo: z.ZodOptional<z.ZodEffects<z.ZodString, string, string>>;
+}, "strip", z.ZodTypeAny, {
+    destination: string;
+    asset: string;
+    amount: string;
+    memo?: string | undefined;
+}, {
+    destination: string;
+    asset: string;
+    amount: string;
+    memo?: string | undefined;
+}>;
+export type SafePaymentForm = z.infer<typeof safePaymentFormSchema>;
 //# sourceMappingURL=schemas.d.ts.map

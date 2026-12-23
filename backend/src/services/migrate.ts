@@ -323,20 +323,16 @@ function columnExists(database: DatabaseType, table: string, column: string): bo
 function shouldSkipNoopAddColumn(
   database: DatabaseType,
   sql: string,
-): { skip: boolean; table?: string; column?: string } {
-  const match = sql.match(
-    /ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+ADD\s+COLUMN\s+([A-Za-z_][A-Za-z0-9_]*)/i,
-  );
-  if (!match) {
-    return { skip: false };
-  }
-
-  const [, table, column] = match;
-  if (columnExists(database, table, column)) {
-    return { skip: true, table, column };
-  }
-
-  return { skip: false };
+): { sql: string; skippedColumns: Array<{ table: string; column: string }> } {
+  const skippedColumns: Array<{ table: string; column: string }> = [];
+  const addColumn =
+    /ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+ADD\s+COLUMN\s+([A-Za-z_][A-Za-z0-9_]*)\b[^;]*;?/gi;
+  const remainingSql = sql.replace(addColumn, (statement, table, column) => {
+    if (!columnExists(database, table, column)) return statement;
+    skippedColumns.push({ table, column });
+    return "";
+  });
+  return { sql: remainingSql, skippedColumns };
 }
 
 // ============================================
@@ -357,15 +353,15 @@ function applyMigration(
   try {
     database.transaction(() => {
       const noopAddColumn = shouldSkipNoopAddColumn(database, sql);
-      if (!noopAddColumn.skip && sql.trim()) {
-        database.exec(sql);
+      if (noopAddColumn.sql.trim()) {
+        database.exec(noopAddColumn.sql);
       }
 
-      if (noopAddColumn.skip) {
+      for (const { table, column } of noopAddColumn.skippedColumns) {
         log("info", "migration_skipped_existing_column", {
           migration: migration.name,
-          table: noopAddColumn.table,
-          column: noopAddColumn.column,
+          table,
+          column,
         });
       }
 

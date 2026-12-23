@@ -241,6 +241,13 @@ jobs:
           VOTING_CONTRACT_ID: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
           TREE_CONTRACT_ID: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
           COMMENTS_CONTRACT_ID: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+      - name: Run real-mode 100-way sequence-lock regression
+        run: npm run test:parallel-lock
+        env:
+          NODE_ENV: test
+          RELAYER_TEST_MODE: 'false'
+          SOROBAN_RPC_URL: 'http://127.0.0.1:8000/soroban/rpc'
+          NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015'
       - name: Verify relayer threshold quorum under concurrency
         run: npm run test:threshold
       - name: Enforce bounded metric cardinality
@@ -327,6 +334,7 @@ jobs:
         run: npm run config:security
       - name: Check migration parity with db-types
         run: |
+          npm run migrate:parity
           # Generate types from migration-driven database
           npm run migrate:up
           npm run db:generate-types
@@ -337,6 +345,41 @@ jobs:
         run: npm run audit:check
       - name: Build verification
         run: npm run build
+
+  postgres-migrations:
+    name: PostgreSQL Migration Smoke Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: zkvote
+          POSTGRES_USER: zkvote
+          POSTGRES_PASSWORD: zkvote-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U zkvote -d zkvote"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Check SQLite/PostgreSQL migration parity
+        working-directory: backend
+        run: npm ci --ignore-scripts --audit=false && npm run migrate:parity
+      - name: Apply all PostgreSQL migrations to the service container
+        env:
+          PGPASSWORD: zkvote-ci-only
+        run: |
+          set -euo pipefail
+          for migration in backend/src/migrations/postgres/*.up.sql; do
+            echo "Applying ${migration##*/}"
+            psql --host 127.0.0.1 --username zkvote --dbname zkvote \
+              --set ON_ERROR_STOP=1 --file "$migration"
+          done
 
   circuits:
     name: Circuits
@@ -393,6 +436,8 @@ jobs:
           "
       - name: Run tests
         run: npm test
+      - name: Run ceremony transcript integrity tests
+        run: npm run ceremony:test
       - name: Run Soroban BE conversion parity tests (#369)
         run: npm run test:parity
       - name: Verify VK artifact checksums and single-writer copies

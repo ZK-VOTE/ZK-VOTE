@@ -1,16 +1,19 @@
 #![allow(deprecated)]
 
-use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, String, Symbol};
+use soroban_sdk::{testutils::Address as _, Address, Bytes, BytesN, Env, String, Symbol};
 
 // Import actual contract clients from crates (not WASM)
 use dao_registry::DaoRegistryClient;
 use membership_sbt::MembershipSbtClient;
 use membership_tree::MembershipTreeClient;
+use transcript_registry::TranscriptRegistryClient;
 use voting::{VerificationKey, VoteMode, VotingClient};
 
-// `set_vk` needs an MPC attestation source; without one it panics before
-// the test asserts anything. See zkvote_integration_tests::test_support.
-use zkvote_integration_tests::test_support::attach_transcript_registry;
+fn hash_pair(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
+    let mut bytes = Bytes::from_array(env, &left.to_array());
+    bytes.append(&Bytes::from_array(env, &right.to_array()));
+    env.crypto().sha256(&bytes).into()
+}
 // Real verification key (big-endian) from circuits/build/verification_key_soroban_be.json
 fn get_real_vk(env: &Env) -> VerificationKey {
     // Helper to parse BE hex into BytesN of length 64 or 128
@@ -42,6 +45,54 @@ fn get_real_vk(env: &Env) -> VerificationKey {
     }
 }
 
+fn register_test_attestation(env: &Env, registry_id: &Address, vk: &VerificationKey) {
+    let registry = TranscriptRegistryClient::new(env, registry_id);
+    let circuit_id = String::from_str(env, "budget_smoke_vk_v1");
+    let mut chain_tip = BytesN::from_array(env, &[0; 32]);
+    for step in 1..=20u32 {
+        let contribution_hash = BytesN::from_array(env, &[(step as u8) + 10; 32]);
+        let new_hash = hash_pair(env, &chain_tip, &contribution_hash);
+        let contributor_tag = BytesN::from_array(env, &[(step as u8) + 20; 32]);
+        registry.record_contribution(
+            &circuit_id,
+            &chain_tip,
+            &contribution_hash,
+            &new_hash,
+            &contributor_tag,
+            &step,
+        );
+        chain_tip = new_hash;
+    }
+
+    let beacon_hash = BytesN::from_array(env, &[3; 32]);
+    let powers_of_tau_hash = BytesN::from_array(env, &[4; 32]);
+    let final_zkey_hash = BytesN::from_array(env, &[5; 32]);
+    let mut vk_bytes = Bytes::new(env);
+    vk_bytes.append(&Bytes::from_array(env, &vk.alpha.to_array()));
+    vk_bytes.append(&Bytes::from_array(env, &vk.beta.to_array()));
+    vk_bytes.append(&Bytes::from_array(env, &vk.gamma.to_array()));
+    vk_bytes.append(&Bytes::from_array(env, &vk.delta.to_array()));
+    for index in 0..vk.ic.len() {
+        if let Some(point) = vk.ic.get(index) {
+            vk_bytes.append(&Bytes::from_array(env, &point.to_array()));
+        }
+    }
+    let vk_hash: BytesN<32> = env.crypto().sha256(&vk_bytes).into();
+    let beacon_bound_tip = hash_pair(env, &chain_tip, &beacon_hash);
+    let parameter_hashes = hash_pair(env, &powers_of_tau_hash, &final_zkey_hash);
+    let artifacts_hash = hash_pair(env, &parameter_hashes, &vk_hash);
+    let transcript_hash = hash_pair(env, &beacon_bound_tip, &artifacts_hash);
+    registry.register_transcript(
+        &circuit_id,
+        &transcript_hash,
+        &vk_hash,
+        &powers_of_tau_hash,
+        &final_zkey_hash,
+        &20,
+        &beacon_hash,
+    );
+}
+
 fn setup(
     env: &Env,
 ) -> (
@@ -69,17 +120,15 @@ fn setup(
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    let transcript_registry_id =
+        env.register(transcript_registry::TranscriptRegistry, (registry_id.clone(),));
     dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
-    // `set_vk` is fail-closed without a transcript registry (#662).
-    zkvote_integration_tests::testkit::install_permissive_transcript_registry(env, &voting_id);
-
-    // Attestation source for `set_vk` (see test_support module docs).
-    attach_transcript_registry(env.clone(), &voting_id);
 
     let registry = DaoRegistryClient::new(env, &registry_id);
     let sbt = MembershipSbtClient::new(env, &sbt_id);
     let tree = MembershipTreeClient::new(env, &tree_id);
     let voting = VotingClient::new(env, &voting_id);
+    voting.set_transcript_registry(&transcript_registry_id);
 
     let admin = Address::generate(env);
 
@@ -97,6 +146,7 @@ fn setup(
 
     // Use a real valid VK from shared helpers to avoid VM traps
     let vk = get_real_vk(env);
+    register_test_attestation(env, &transcript_registry_id, &vk);
     voting.set_vk(&dao_id, &vk, &admin);
 
     (registry, sbt, tree, voting, admin, dao_id)
@@ -156,16 +206,14 @@ fn budget_set_vk_within_limit() {
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    let transcript_registry_id =
+        env.register(transcript_registry::TranscriptRegistry, (registry_id.clone(),));
     dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
-    // `set_vk` is fail-closed without a transcript registry (#662).
-    zkvote_integration_tests::testkit::install_permissive_transcript_registry(&env, &voting_id);
-
-    // Attestation source for `set_vk` (see test_support module docs).
-    attach_transcript_registry(env.clone(), &voting_id);
 
     let registry = DaoRegistryClient::new(&env, &registry_id);
     let tree = MembershipTreeClient::new(&env, &tree_id);
     let voting = VotingClient::new(&env, &voting_id);
+    voting.set_transcript_registry(&transcript_registry_id);
 
     let admin = Address::generate(&env);
 
@@ -180,6 +228,7 @@ fn budget_set_vk_within_limit() {
     tree.init_tree(&dao_id, &18, &Symbol::new(&env, "BN254"), &admin);
 
     let vk = get_real_vk(&env);
+    register_test_attestation(&env, &transcript_registry_id, &vk);
 
     let before = env.cost_estimate().budget().cpu_instruction_cost();
     voting.set_vk(&dao_id, &vk, &admin);

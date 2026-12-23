@@ -4,7 +4,8 @@
  * Verifies bounded memory queue, watermark state, and stream ingestion.
  */
 
-import { describe, it, expect } from "@jest/globals";
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
 import {
   pushStreamEvent,
   drainEventQueue,
@@ -25,13 +26,13 @@ describe("Streaming Indexer & Backpressure (#318)", () => {
     };
 
     const pushed = await pushStreamEvent(testEvent);
-    expect(pushed).toBe(true);
+    assert.equal(pushed, true);
 
     const processed = await drainEventQueue();
-    expect(processed).toBeGreaterThanOrEqual(0);
+    assert.ok(processed >= 0);
 
     const status = getIndexerStatus();
-    expect(status).toHaveProperty("isRunning");
-    expect(status).toHaveProperty("queueDepth");
+    assert.ok(Object.hasOwn(status, "isRunning"));
+    assert.ok(Object.hasOwn(status, "queueDepth"));
   });
 });

@@ -24,6 +24,7 @@ membership-sbt = { path = "../../contracts/membership-sbt", features = ["testuti
 membership-tree = { path = "../../contracts/membership-tree", features = ["testutils"] }
 voting = { path = "../../contracts/voting", features = ["testutils"] }
 circuit-registry = { path = "../../contracts/circuit-registry", features = ["testutils"] }
+transcript-registry = { path = "../../contracts/transcript-registry", features = ["testutils"] }
 
 # The one place in the tree where the Groth16 verifier stub is enabled.
 #
@@ -43,5 +44,3 @@ zkvote-groth16 = { path = "../../contracts/zkvote-groth16", features = ["testuti
 
 [dev-dependencies]
 hex = "0.4"
-
-

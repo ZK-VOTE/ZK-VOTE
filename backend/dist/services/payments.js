@@ -4,12 +4,141 @@
  */
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { config } from "../config.js";
-import { relayerKeypair } from "./stellar.js";
+import { buildRelayerFeeBump, callWithTimeout, getRelayerAccount, relayerKeypair, server, simulateWithBackoff, submitRelayerFeeBump, withPaymentSequenceLock, withSequenceLock, } from "./stellar.js";
 import { relayerKeyManager } from "./relayerKeyManager.js";
 import { log } from "./logger.js";
 import { getDb } from "./db.js";
-const horizonServer = new StellarSdk.Horizon.Server(config.horizonUrl || "https://horizon-testnet.stellar.org");
-log("info", "payments_loaded", {});
+import { sponsorshipReserveDepletedTotal, sponsorshipReserveXlm as sponsorshipReserveGauge, trustlinePreflightFailureTotal, } from "./metrics.js";
+import { createEndpointPool, HttpStatusError, parseRetryAfterMs, poolOptionsFromConfig, } from "./endpoint-pool.js";
+import { canonicalizeStellarAmount, horizonStroopsToSorobanAmount, parseStroops, } from "../utils/stellarAmount.js";
+import { estimateFee, recordTransactionFee, assessRelayerReserve, shouldThrottleOperations, stroopsToXlm, } from "./relayer-fee-economics.js";
+// ── Horizon endpoint pool (#745) ─────────────────────────────────────────
+//
+// HORIZON_URL / HORIZON_URLS form one pool. Per-operation rules come from
+// FALLBACK_MATRIX: trustline lookups are plain reads, the relayer account
+// load that supplies a sequence number is a consistent read (fresh endpoints
+// only), quotes must be fresh, and submissions resend the same signed
+// envelope (hash-idempotent) to another endpoint on failure.
+function horizonRoot(url) {
+    return url.endsWith("/") ? url : `${url}/`;
+}
+/** Horizon's root reports the ledger it serves and how far ingestion trails core. */
+export async function probeHorizon(url) {
+    const res = await fetch(horizonRoot(url));
+    if (!res.ok) {
+        throw new HttpStatusError(res.status, `Horizon root returned HTTP ${res.status}`);
+    }
+    const body = await res.json();
+    const history = Number(body.history_latest_ledger);
+    const core = Number(body.core_latest_ledger);
+    if (!Number.isFinite(history))
+        throw new Error("Horizon root missing history_latest_ledger");
+    return {
+        ledger: history,
+        ingestLagLedgers: Number.isFinite(core) ? Math.max(0, core - history) : 0,
+    };
+}
+export const horizonPool = createEndpointPool({
+    dependency: "horizon",
+    serviceName: "horizon",
+    urls: config.horizonUrls,
+    clientFactory: (url) => new StellarSdk.Horizon.Server(url),
+    probe: (_client, url) => probeHorizon(url),
+    ...poolOptionsFromConfig(config),
+});
+log("info", "payments_loaded", { horizonEndpoints: horizonPool.urls.length });
+function loadAccount(accountId, opClass = "read") {
+    return horizonPool.execute(opClass, (server) => server.loadAccount(accountId));
+}
+/**
+ * Submit a signed envelope through the pool. If every attempt failed, check
+ * whether an earlier ambiguous attempt (timeout / 504) actually landed before
+ * reporting failure: a resend to a second endpoint then returns tx_bad_seq,
+ * and surfacing that as a failure would invite the caller to pay twice.
+ */
+async function submitToHorizon(tx) {
+    try {
+        return await horizonPool.execute("submit_idempotent", (server) => server.submitTransaction(tx));
+    }
+    catch (err) {
+        const hash = tx.hash().toString("hex");
+        const landed = await horizonPool
+            .execute("read", (server) => server.transactions().transaction(hash).call())
+            .catch(() => null);
+        if (landed?.successful) {
+            log("warn", "horizon_submit_recovered_landed_tx", { hash });
+            return landed;
+        }
+        throw err;
+    }
+}
+// ── Sponsorship reserve (#540) ───────────────────────────────────────────
+// Each sponsored claimable-balance / M... destination locks 0.5 XLM reserve on
+// the sponsor account until claimed or reclaimed.
+export const CLAIMABLE_BALANCE_RESERVE_XLM = 0.5;
+export const MAX_MUXED_DESTINATIONS_PER_BATCH = 100;
+let sponsorshipReserveXlm = 0;
+export function getSponsorshipReserveXlm() {
+    return sponsorshipReserveXlm;
+}
+export function resetSponsorshipReserveForTests() {
+    sponsorshipReserveXlm = 0;
+}
+/** Pre-flight reserve check: sponsor must cover locked reserves + batch fees. */
+export async function checkSponsorshipReserve(newSponsorships) {
+    sponsorshipReserveGauge.set(sponsorshipReserveXlm);
+    if (newSponsorships === 0)
+        return;
+    const account = await loadAccount(relayerKeypair.publicKey()).catch(() => null);
+    const native = account?.balances?.find((b) => b.asset_type === "native");
+    const available = native
+        ? parseFloat(native.balance) - parseFloat(native.selling_liabilities || "0")
+        : Number.MAX_SAFE_INTEGER;
+    const required = newSponsorships * CLAIMABLE_BALANCE_RESERVE_XLM;
+    if (available < sponsorshipReserveXlm + required + 1) {
+        sponsorshipReserveDepletedTotal.inc();
+        throw new Error(`Insufficient sponsorship reserve: have ${available} XLM, locked ${sponsorshipReserveXlm} XLM, need +${required} XLM`);
+    }
+}
+export function noteSponsorshipCreated(count = 1) {
+    sponsorshipReserveXlm += count * CLAIMABLE_BALANCE_RESERVE_XLM;
+    sponsorshipReserveGauge.set(sponsorshipReserveXlm);
+}
+export function noteSponsorshipReleased(count = 1) {
+    sponsorshipReserveXlm = Math.max(0, sponsorshipReserveXlm - count * CLAIMABLE_BALANCE_RESERVE_XLM);
+    sponsorshipReserveGauge.set(sponsorshipReserveXlm);
+}
+export const ASSET_RISK_REGISTRY = [
+    {
+        code: "XLM",
+        tier: "TIER_1",
+        internalNote: "Native asset; no counterparty risk; deepest liquidity.",
+        relayerEnabled: true,
+    },
+    {
+        code: "USDC",
+        tier: "TIER_1",
+        internalNote: "Circle-issued USDC on Stellar; high liquidity; stable.",
+        relayerEnabled: true,
+    },
+    {
+        code: "EURC",
+        tier: "TIER_2",
+        internalNote: "Circle-issued EURC; growing Stellar pool; slippage risk on >$50k orders.",
+        relayerEnabled: true,
+    },
+];
+export function getAssetRiskProfile(code) {
+    return ASSET_RISK_REGISTRY.find((p) => p.code === code);
+}
+export function assertRelayerEnabled(code) {
+    const profile = getAssetRiskProfile(code);
+    if (!profile)
+        throw new Error(`Asset ${code} is not in the supported-asset registry.`);
+    if (!profile.relayerEnabled) {
+        throw new Error(`Asset ${code} (${profile.tier}) is not enabled for the automated relayer path.`);
+    }
+}
 const ISSUERS = {
     XLM: null,
     USDC: process.env.USDC_ISSUER || null,
@@ -28,6 +157,108 @@ export function getAsset(code) {
         throw new Error(`Issuer not configured for ${code}`);
     return new StellarSdk.Asset(code, issuer);
 }
+function baseAccountId(address) {
+    const extract = StellarSdk.extractBaseAddress;
+    if (typeof extract === "function") {
+        try {
+            return extract(address);
+        }
+        catch {
+            // Fall through to Horizon validation for ordinary G... addresses.
+        }
+    }
+    return address;
+}
+function findTrustline(account, asset) {
+    if (asset.isNative())
+        return undefined;
+    return (account.balances ?? []).find((line) => line.asset_code === asset.getCode() &&
+        line.asset_issuer === asset.getIssuer());
+}
+export async function getTrustlineStatus(accountId, assetCode) {
+    if (assetCode === "XLM") {
+        return {
+            account: baseAccountId(accountId),
+            asset: assetCode,
+            issuer: null,
+            exists: true,
+            authorized: true,
+            ready: true,
+        };
+    }
+    const asset = getAsset(assetCode);
+    const account = await loadAccount(baseAccountId(accountId));
+    const line = findTrustline(account, asset);
+    const exists = Boolean(line);
+    const authorized = exists && line.is_authorized !== false;
+    return {
+        account: baseAccountId(accountId),
+        asset: assetCode,
+        issuer: asset.getIssuer(),
+        exists,
+        authorized,
+        ready: exists && authorized,
+        reason: !exists
+            ? "missing_trustline"
+            : !authorized
+                ? "issuer_authorization_required"
+                : undefined,
+    };
+}
+async function assertDestinationTrustline(accountId, assetCode) {
+    if (assetCode === "XLM")
+        return;
+    const status = await getTrustlineStatus(accountId, assetCode);
+    if (status.ready)
+        return;
+    const reason = status.reason ?? "missing_trustline";
+    trustlinePreflightFailureTotal.inc({
+        asset: assetCode,
+        role: "destination",
+        reason,
+    });
+    throw new Error(reason === "issuer_authorization_required"
+        ? `${assetCode} trustline exists but is not authorized by issuer ${status.issuer}`
+        : `Destination must create a ${assetCode} trustline to issuer ${status.issuer} before payment`);
+}
+export async function ensureRelayerTrustline(assetCode) {
+    if (assetCode === "XLM")
+        return;
+    const relayer = relayerKeypair.publicKey();
+    let status = await getTrustlineStatus(relayer, assetCode);
+    if (status.ready)
+        return;
+    if (status.exists && !status.authorized) {
+        trustlinePreflightFailureTotal.inc({
+            asset: assetCode,
+            role: "relayer",
+            reason: "issuer_authorization_required",
+        });
+        throw new Error(`${assetCode} relayer trustline is awaiting issuer authorization`);
+    }
+    await withPaymentSequenceLock(async () => {
+        const account = await loadAccount(relayer, "consistent_read");
+        const tx = new StellarSdk.TransactionBuilder(account, {
+            fee: "10000",
+            networkPassphrase: config.networkPassphrase,
+        })
+            .addOperation(StellarSdk.Operation.changeTrust({ asset: getAsset(assetCode) }))
+            .setTimeout(30)
+            .build();
+        await relayerKeyManager.signTransaction(tx);
+        await submitToHorizon(tx);
+    });
+    status = await getTrustlineStatus(relayer, assetCode);
+    if (!status.ready) {
+        const reason = status.reason ?? "missing_trustline";
+        trustlinePreflightFailureTotal.inc({
+            asset: assetCode,
+            role: "relayer",
+            reason,
+        });
+        throw new Error(`${assetCode} relayer trustline was created but is not authorized`);
+    }
+}
 /**
  * Creates a MuxedAccount ID (M...) for user routing from a base public key and ID.
  * @param base Base public key (G...)
@@ -45,6 +276,18 @@ export function muxedForUser(base, id) {
     }
 }
 /**
+ * Builds the transaction memo for a batch or single payment. Memos are
+ * validated at the API boundary; this only converts the validated value.
+ */
+function toStellarMemo(fields) {
+    if (fields.memoHash !== undefined) {
+        return StellarSdk.Memo.hash(Buffer.from(fields.memoHash, "hex"));
+    }
+    if (fields.memo)
+        return StellarSdk.Memo.text(fields.memo);
+    return null;
+}
+/**
  * Submits a single payment transaction via Horizon using the relayer account.
  * @param op Payment operation specifications (destination, asset, amount, memo)
  * @returns Transaction submission hash
@@ -53,42 +296,50 @@ export async function sendPayment(op) {
     log("info", "payment_via_horizon", {});
     const asset = getAsset(op.asset);
     const dest = op.destination;
-    const amount = op.amount;
-    const account = await horizonServer.loadAccount(relayerKeypair.publicKey());
-    const tx = new StellarSdk.TransactionBuilder(account, {
-        fee: "10000",
-        networkPassphrase: config.networkPassphrase,
-    })
-        .addOperation(StellarSdk.Operation.payment({ destination: dest, asset, amount }))
-        .setTimeout(30)
-        .build();
-    if (op.memo)
-        tx.addMemo?.(StellarSdk.Memo.text(op.memo));
-    await relayerKeyManager.signTransaction(tx);
-    try {
-        const res = await horizonServer.submitTransaction(tx);
-        log("info", "payment_sent", {
-            asset: op.asset,
-            amount,
-            dest: dest.slice(0, 8) + "...",
-            hash: res.hash,
-        });
-        return { hash: res.hash };
+    const amount = canonicalizeStellarAmount(op.amount);
+    if (op.asset !== "XLM") {
+        await ensureRelayerTrustline(op.asset);
+        await assertDestinationTrustline(dest, op.asset);
     }
-    catch (e) {
-        const data = e.response?.data || e.response?.body || e.message;
-        const extras = data?.extras;
-        log("error", "payment_failed", {
-            asset: op.asset,
-            amount,
-            dest: dest.slice(0, 8) + "...",
-            error: JSON.stringify(data).slice(0, 1000),
-            extras: extras ? JSON.stringify(extras).slice(0, 1000) : undefined,
-        });
-        throw new Error(typeof data === "string"
-            ? data
-            : JSON.stringify(data).slice(0, 500) || e.message);
-    }
+    // Build + sign + submit hold the sequence lock so a concurrent payment or a
+    // key rotation cannot interleave on the relayer's sequence number.
+    return withPaymentSequenceLock(async () => {
+        const account = await loadAccount(relayerKeypair.publicKey(), "consistent_read");
+        const builder = new StellarSdk.TransactionBuilder(account, {
+            fee: "10000",
+            networkPassphrase: config.networkPassphrase,
+        }).addOperation(StellarSdk.Operation.payment({ destination: dest, asset, amount }));
+        // A memo must be set before build(): it is part of the signed payload.
+        const memo = toStellarMemo(op);
+        if (memo)
+            builder.addMemo(memo);
+        const tx = builder.setTimeout(30).build();
+        await relayerKeyManager.signTransaction(tx);
+        try {
+            const res = await submitToHorizon(tx);
+            log("info", "payment_sent", {
+                asset: op.asset,
+                amount,
+                dest: dest.slice(0, 8) + "...",
+                hash: res.hash,
+            });
+            return { hash: res.hash };
+        }
+        catch (e) {
+            const data = e.response?.data || e.response?.body || e.message;
+            const extras = data?.extras;
+            log("error", "payment_failed", {
+                asset: op.asset,
+                amount,
+                dest: dest.slice(0, 8) + "...",
+                error: JSON.stringify(data).slice(0, 1000),
+                extras: extras ? JSON.stringify(extras).slice(0, 1000) : undefined,
+            });
+            throw new Error(typeof data === "string"
+                ? data
+                : JSON.stringify(data).slice(0, 500) || e.message);
+        }
+    });
 }
 /**
  * Parses a decimal string amount into integer stroops (1 unit = 10^7 stroops)
@@ -100,13 +351,7 @@ export function parseAmountToStroops(amount) {
     if (!amount || typeof amount !== "string") {
         throw new Error("Invalid amount: must be a non-empty string");
     }
-    const trimmed = amount.trim();
-    if (!/^\d+(\.\d{1,7})?$/.test(trimmed)) {
-        throw new Error(`Invalid payment amount format: ${amount}`);
-    }
-    const [whole, fraction = ""] = trimmed.split(".");
-    const paddedFraction = fraction.padEnd(7, "0");
-    return BigInt(whole) * 10000000n + BigInt(paddedFraction);
+    return parseStroops(amount.trim());
 }
 /**
  * Submits a batch of payments (up to 100 ops/tx) via Horizon with tenant-scoped idempotency.
@@ -119,6 +364,10 @@ export async function sendBatch(ops, tenantId = "default") {
         throw new Error("No ops");
     if (ops.length > 100)
         throw new Error("Batch max 100 ops");
+    const muxedCount = ops.filter((o) => o.destination?.startsWith("M")).length;
+    if (muxedCount > MAX_MUXED_DESTINATIONS_PER_BATCH) {
+        throw new Error("MuxedAccount limit exceeded");
+    }
     const opsJson = JSON.stringify(ops);
     const hash = StellarSdk.hash(Buffer.from(`${tenantId}:${opsJson}`, "utf8")).toString("hex");
     const totalAmount = ops.reduce((sum, op) => sum + parseAmountToStroops(op.amount), 0n);
@@ -134,6 +383,18 @@ export async function sendBatch(ops, tenantId = "default") {
         });
         return { hash, ops: ops.length };
     }
+    // Validate every credit-asset trustline before persisting idempotency state.
+    // A rejected preflight must remain retryable and must not look completed.
+    const creditAssets = Array.from(new Set(ops.map((op) => op.asset).filter((asset) => asset !== "XLM")));
+    for (const assetCode of creditAssets) {
+        await ensureRelayerTrustline(assetCode);
+    }
+    for (const op of ops) {
+        if (op.asset !== "XLM") {
+            await assertDestinationTrustline(op.destination, op.asset);
+        }
+    }
+    await checkSponsorshipReserve(muxedCount);
     try {
         db.prepare("INSERT INTO payment_jobs (id, tenant_id, amount, ops, created_at) VALUES (?,?,?,?,?)").run(hash, tenantId, totalAmount.toString(), opsJson, new Date().toISOString());
     }
@@ -143,24 +404,49 @@ export async function sendBatch(ops, tenantId = "default") {
         }
         throw err;
     }
-    const account = await horizonServer.loadAccount(relayerKeypair.publicKey());
-    const builder = new StellarSdk.TransactionBuilder(account, {
-        fee: (10000 * ops.length).toString(),
-        networkPassphrase: config.networkPassphrase,
-    });
-    for (const op of ops) {
-        const asset = getAsset(op.asset);
-        builder.addOperation(StellarSdk.Operation.payment({
-            destination: op.destination,
-            asset,
-            amount: op.amount,
-        }));
+    // SPIKE-760: Reserve defense + surge-aware fee estimation
+    const relayerAccount = await loadAccount(relayerKeypair.publicKey(), "consistent_read");
+    const relayerBalance = parseFloat(relayerAccount.balances.find((b) => b.asset_type === "native")?.balance || "0");
+    const reserveStatus = await assessRelayerReserve(relayerBalance, sponsorshipReserveXlm, 0.1);
+    const feeEstimate = await estimateFee(ops.length, relayerBalance, muxedCount);
+    if (await shouldThrottleOperations(reserveStatus, feeEstimate)) {
+        throw new Error(`Batch rejected: ${reserveStatus.status} reserve (${relayerBalance.toFixed(2)} XLM) + ${feeEstimate.networkStatus} network. Try again with fewer ops or higher batch size for better fees.`);
     }
-    const tx = builder.setTimeout(30).build();
-    await relayerKeyManager.signTransaction(tx);
-    const res = await horizonServer.submitTransaction(tx);
-    log("info", "batch_sent", { ops: ops.length, hash: res.hash });
-    return { hash: res.hash, ops: ops.length };
+    // The whole batch build + sign + submit holds the sequence lock.
+    return withPaymentSequenceLock(async () => {
+        const account = await loadAccount(relayerKeypair.publicKey(), "consistent_read");
+        const builder = new StellarSdk.TransactionBuilder(account, {
+            fee: feeEstimate.recommendedForOps.toString(),
+            networkPassphrase: config.networkPassphrase,
+        });
+        for (const op of ops) {
+            const asset = getAsset(op.asset);
+            builder.addOperation(StellarSdk.Operation.payment({
+                destination: op.destination,
+                asset,
+                amount: canonicalizeStellarAmount(op.amount),
+            }));
+        }
+        // The batch validator guarantees every op carries the same memo.
+        const batchMemo = toStellarMemo(ops[0]);
+        if (batchMemo)
+            builder.addMemo(batchMemo);
+        const tx = builder.setTimeout(30).build();
+        await relayerKeyManager.signTransaction(tx);
+        const res = await submitToHorizon(tx);
+        log("info", "batch_sent", {
+            ops: ops.length,
+            hash: res.hash,
+            feePerOp: feeEstimate.baseFee,
+            surgeMultiplier: feeEstimate.surgeMultiplier,
+            reserveStatus: reserveStatus.status,
+        });
+        // Record fee for historical tracking
+        await recordTransactionFee(res.hash, feeEstimate.baseFee, ops.length, feeEstimate.recommendedForOps);
+        if (muxedCount > 0)
+            noteSponsorshipCreated(muxedCount);
+        return { hash: res.hash, ops: ops.length };
+    });
 }
 /**
  * Executes a path payment to swap assets via Stellar DEX using strictSend.
@@ -172,54 +458,87 @@ export async function sendBatch(ops, tenantId = "default") {
  * @returns Transaction hash of the swap
  */
 export async function swapStrictSend(sendAsset, destAsset, sendAmount, destMin, destination) {
+    if (sendAsset === destAsset)
+        throw new Error("Swap assets must be distinct");
+    // SPIKE-027: Validate slippage parameters before execution
+    if (!destMin || destMin === "0") {
+        throw new Error("Slippage protection required: destMin must be > 0");
+    }
     const sendA = getAsset(sendAsset);
     const destA = getAsset(destAsset);
-    const account = await horizonServer.loadAccount(relayerKeypair.publicKey());
-    const tx = new StellarSdk.TransactionBuilder(account, {
-        fee: "10000",
-        networkPassphrase: config.networkPassphrase,
-    })
-        .addOperation(StellarSdk.Operation.pathPaymentStrictSend({
-        sendAsset: sendA,
-        sendAmount,
-        destination,
-        destAsset: destA,
-        destMin,
-        path: [],
-    }))
-        .setTimeout(30)
-        .build();
-    await relayerKeyManager.signTransaction(tx);
-    const res = await horizonServer.submitTransaction(tx);
-    return { hash: res.hash };
+    const canonicalSendAmount = canonicalizeStellarAmount(sendAmount);
+    const canonicalDestMin = canonicalizeStellarAmount(destMin, true);
+    if (sendAsset !== "XLM") {
+        await ensureRelayerTrustline(sendAsset);
+    }
+    if (destAsset !== "XLM") {
+        if (baseAccountId(destination) === relayerKeypair.publicKey()) {
+            await ensureRelayerTrustline(destAsset);
+        }
+        else {
+            await assertDestinationTrustline(destination, destAsset);
+        }
+    }
+    return withPaymentSequenceLock(async () => {
+        const account = await loadAccount(relayerKeypair.publicKey(), "consistent_read");
+        const tx = new StellarSdk.TransactionBuilder(account, {
+            fee: "10000",
+            networkPassphrase: config.networkPassphrase,
+        })
+            .addOperation(StellarSdk.Operation.pathPaymentStrictSend({
+            sendAsset: sendA,
+            sendAmount: canonicalSendAmount,
+            destination,
+            destAsset: destA,
+            destMin: canonicalDestMin,
+            path: [],
+        }))
+            .setTimeout(30)
+            .build();
+        await relayerKeyManager.signTransaction(tx);
+        const res = await submitToHorizon(tx);
+        return { hash: res.hash };
+    });
 }
-/**
- * Queries simulated strictSend payment paths from Horizon to obtain a price quote.
- * @param sendAsset Asset to send
- * @param sendAmount Amount to send
- * @param destAsset Asset to receive
- * @returns Estimated destination amount and payment routing path
- */
 export async function quoteStrictSend(sendAsset, sendAmount, destAsset) {
+    if (sendAsset === destAsset)
+        throw new Error("Swap assets must be distinct");
     const sendA = getAsset(sendAsset);
     const destA = getAsset(destAsset);
-    // Horizon Server strictSendPaths
-    const horizonUrl = config.horizonUrl || "https://horizon-testnet.stellar.org";
+    const canonicalSendAmount = canonicalizeStellarAmount(sendAmount);
+    const sendStroops = parseStroops(canonicalSendAmount);
     const params = new URLSearchParams({
         source_account: relayerKeypair.publicKey(),
         send_asset_type: sendA.isNative() ? "native" : "credit_alphanum4",
         send_asset_code: sendA.isNative() ? "" : sendA.getCode(),
         send_asset_issuer: sendA.isNative() ? "" : sendA.getIssuer(),
-        send_amount: sendAmount,
-        destination_assets: `${destA.getCode()}:${destA.getIssuer()}`, // for native, handled
+        send_amount: canonicalSendAmount,
+        destination_assets: destA.isNative()
+            ? "native"
+            : `${destA.getCode()}:${destA.getIssuer()}`,
     });
     try {
-        const url = `${horizonUrl}/paths/strict-send?${params.toString()}`;
-        const res = await fetch(url);
-        const j = await res.json();
+        // Quotes only come from endpoints within the finality-lag bound: a
+        // lagging order book yields a destMin the live book cannot honour.
+        const j = await horizonPool.execute("quote", async (_server, { url }) => {
+            const res = await fetch(`${horizonRoot(url)}paths/strict-send?${params.toString()}`);
+            if (!res.ok) {
+                throw new HttpStatusError(res.status, `Horizon strict-send returned HTTP ${res.status}`, parseRetryAfterMs(res.headers.get("retry-after")));
+            }
+            return res.json();
+        });
         if (j._embedded && j._embedded.records && j._embedded.records[0]) {
             const r = j._embedded.records[0];
-            return { destAmount: r.destination_amount, path: r.path };
+            const destStroops = parseStroops(String(r.destination_amount));
+            return {
+                sendAmount: canonicalSendAmount,
+                sendStroops: sendStroops.toString(),
+                sendSorobanAmount: horizonStroopsToSorobanAmount(sendStroops).toString(),
+                destAmount: canonicalizeStellarAmount(String(r.destination_amount)),
+                destStroops: destStroops.toString(),
+                destSorobanAmount: horizonStroopsToSorobanAmount(destStroops).toString(),
+                path: Array.isArray(r.path) ? r.path : [],
+            };
         }
         throw new Error("No path found for the requested swap");
     }
@@ -227,5 +546,110 @@ export async function quoteStrictSend(sendAsset, sendAmount, destAsset) {
         log("error", "quote_failed", { error: e.message });
         throw new Error(`Quote unavailable: ${e.message}`);
     }
+}
+function sponsoredVoteArgs(auth, contractId) {
+    const contract = new StellarSdk.Contract(contractId);
+    const scBytes = (value) => StellarSdk.xdr.ScVal.scvBytes(Buffer.from(value.startsWith("0x") ? value.slice(2) : value, "hex"));
+    const scString = (value) => StellarSdk.xdr.ScVal.scvString(value.slice(0, 256));
+    const choice = typeof auth.choice === "boolean" ? (auth.choice ? 1 : 0) : auth.choice;
+    // Field order mirrors the vote_with_auth contract interface. Arguments are
+    // passed explicitly instead of as a single opaque blob so the contract can
+    // validate each value against its on-chain proposal state.
+    return contract.call(process.env.SPONSORED_VOTE_FUNCTION || "vote_with_auth", StellarSdk.nativeToScVal(BigInt(auth.daoId), { type: "u64" }), StellarSdk.nativeToScVal(BigInt(auth.proposalId), { type: "u64" }), StellarSdk.nativeToScVal(choice, { type: "u32" }), scBytes(auth.nullifier), scBytes(auth.commitment ?? ""), scString(auth.voter), StellarSdk.nativeToScVal(BigInt(Math.floor(auth.expiry)), { type: "i64" }), scString(auth.nonce), scString(auth.signerPublicKey), scBytes(auth.signature));
+}
+/** Deterministic valid account for dry runs; test-mode relayer ids are GTEST placeholders. */
+let dryRunSourceCache;
+function dryRunSource() {
+    if (!dryRunSourceCache) {
+        dryRunSourceCache = StellarSdk.Keypair.fromRawEd25519Seed(StellarSdk.hash(Buffer.from("zkvote:sponsored-vote-dry-run-source", "utf8")));
+    }
+    return dryRunSourceCache.publicKey();
+}
+/** A deterministic, valid contract id for dry runs where env ids are placeholders. */
+function dryRunContractId() {
+    const fromConfig = config.votingContractId;
+    if (fromConfig && StellarSdk.StrKey.isValidContract(fromConfig))
+        return fromConfig;
+    return StellarSdk.StrKey.encodeContract(StellarSdk.hash(Buffer.from("zkvote:sponsored-vote-dry-run", "utf8")));
+}
+export async function submitSponsoredVote(auth, options) {
+    if (!Number.isFinite(options.feeStroops) || options.feeStroops <= 0) {
+        throw new Error("A positive fee estimate is required for sponsorship");
+    }
+    const feeStroops = Math.floor(options.feeStroops);
+    // Build + simulate + fee-bump + submit must be atomic on the relayer's
+    // sequence: an interleaving rotation or payment would invalidate the inner
+    // transaction. The caller has already reserved budget and consumed the
+    // nonce, so releasing the lock here cannot double-spend.
+    return withSequenceLock(async () => {
+        const contractId = config.testMode ? dryRunContractId() : config.votingContractId;
+        if (!contractId || !StellarSdk.StrKey.isValidContract(contractId)) {
+            throw new Error("VOTING_CONTRACT_ID is not a valid Soroban contract id");
+        }
+        const operation = sponsoredVoteArgs(auth, contractId);
+        const buildInner = async () => {
+            const account = config.testMode
+                ? new StellarSdk.Account(dryRunSource(), "1")
+                : await getRelayerAccount();
+            let tx = new StellarSdk.TransactionBuilder(account, {
+                fee: String(Math.max(100, Math.floor(feeStroops / 2))),
+                networkPassphrase: config.networkPassphrase,
+            })
+                .addOperation(operation)
+                .setTimeout(60)
+                .build();
+            if (!config.testMode) {
+                const simResult = await callWithTimeout(() => simulateWithBackoff(() => server.simulateTransaction(tx)), "simulate_sponsored_vote");
+                if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
+                    throw new Error("SIMULATION_FAILED:SPONSORED_VOTE_REJECTED");
+                }
+                tx = StellarSdk.rpc.assembleTransaction(tx, simResult).build();
+            }
+            // The relayer owns the inner source account; it signs the invocation,
+            // while the voter's Ed25519 authorization travels inside the arguments.
+            await relayerKeyManager.signTransaction(tx);
+            return tx;
+        };
+        const inner = await buildInner();
+        const buildFeeBump = () => buildRelayerFeeBump(inner, feeStroops, {
+            networkPassphrase: config.networkPassphrase,
+            feeSource: config.testMode ? dryRunSource() : relayerKeypair.publicKey(),
+        });
+        const result = await submitRelayerFeeBump(buildFeeBump(), {
+            label: "sponsored_vote",
+            skipLock: true, // already held by withSequenceLock above
+            rebuildFeeBump: async () => {
+                const rebuiltInner = await buildInner();
+                return buildRelayerFeeBump(rebuiltInner, feeStroops, {
+                    networkPassphrase: config.networkPassphrase,
+                    feeSource: config.testMode ? dryRunSource() : relayerKeypair.publicKey(),
+                });
+            },
+            submitFn: options.submitFn,
+        });
+        if (result.status === "ERROR") {
+            throw new Error(`Sponsored vote submission failed: ${result.errorResult ?? "unknown"}`);
+        }
+        log("info", "sponsored_vote_submitted", {
+            hash: result.hash,
+            innerHash: inner.hash().toString("hex"),
+            feeStroops,
+            feeXlm: stroopsToXlm(feeStroops),
+            daoId: auth.daoId,
+            proposalId: auth.proposalId,
+            dryRun: config.testMode,
+        });
+        if (!config.testMode) {
+            sponsorshipReserveGauge.set(getSponsorshipReserveXlm());
+        }
+        return {
+            hash: result.hash ?? inner.hash().toString("hex"),
+            innerHash: inner.hash().toString("hex"),
+            feeStroops,
+            feeXlm: stroopsToXlm(feeStroops),
+            dryRun: config.testMode,
+            status: result.status,
+        };
+    });
 }
 //# sourceMappingURL=payments.js.map

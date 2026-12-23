@@ -1,61 +1,65 @@
 /**
- * Structured Logger Service with PII Redaction
+ * Structured logger with PII/sensitive-data redaction.
  *
- * Provides:
- *  - Structured JSON logging to stdout
- *  - PII redaction (field- and pattern-based)
- *  - Per-request correlation context via AsyncLocalStorage so every nested
- *    log call carries the request's correlation ID + trace ID automatically
- *  - Trace sampling (`LOG_SAMPLE_RATE`) so high-volume requests can be
- *    probabilistically dropped while keeping an entire request consistent
+ * Security fix (ZV-083): detailedLevels (debug bypass) is now disabled in
+ * production so pattern-based redaction (Stellar addresses, IPs, tx hashes,
+ * IPFS CIDs) is never skipped regardless of log level.  Even outside
+ * production, pattern-based redaction always runs on string values — only the
+ * field-name exclusion list was relaxed in development to aid debugging.
  */
 export type LogLevel = "debug" | "info" | "warn" | "error";
-export type LogMeta = Record<string, any>;
-export interface RedactionPolicy {
-    redactedFields: string[];
-    detailedLevels: LogLevel[];
-    showClientIp: "plain" | "hash" | "none";
-    showBodyKeysOnly: boolean;
-    stellarTruncateLength: number;
+export interface LogMeta {
+    [key: string]: unknown;
 }
-/**
- * Per-request correlation context. Populated by the request logging
- * middleware and propagated through AsyncLocalStorage to every nested
- * log call (services, routes, background work spawned from a request).
- */
 export interface RequestContext {
-    ctx: string;
-    traceId: string;
-    path?: string;
+    requestId: string;
     method?: string;
+    path?: string;
+    userId?: string;
 }
-/**
- * Runs `fn` within the given correlation context. Every log call made
- * synchronously or asynchronously (via awaited promises, timers, etc.)
- * spawned from `fn` will automatically include `ctx` and `traceId`.
- */
-export declare function runWithContext<T>(context: RequestContext, fn: () => T): T;
-/**
- * Returns the correlation context active for the current async execution,
- * or `undefined` when no request context is present (e.g. background jobs).
- */
-export declare function getRequestContext(): RequestContext | undefined;
-export declare function setLogSampleRate(rate: number): void;
-export declare function getLogSampleRate(): number;
+export interface RedactionPolicy {
+    /**
+     * Field names (case-insensitive substring match) that are always fully
+     * redacted regardless of log level.
+     */
+    redactedFields: string[];
+    /**
+     * Log levels at which field-name redaction is relaxed.  MUST be empty in
+     * production — set by IS_PRODUCTION guard below.
+     */
+    detailedLevels: LogLevel[];
+    /** Maximum string length before truncation. */
+    maxStringLength: number;
+}
 export declare function setRedactionPolicy(policy: Partial<RedactionPolicy>): void;
 export declare function getRedactionPolicy(): RedactionPolicy;
-export declare function truncateStellarAddress(address: string): string;
+export declare function hashIp(ip: string): string;
+/**
+ * Redact a log metadata object.
+ *
+ * Rules:
+ * 1. Fields whose names match `redactedFields` are always replaced with
+ *    `[REDACTED]`, regardless of log level or policy.
+ * 2. String values are always pattern-scanned (Stellar addresses, IPs, etc.),
+ *    even in detailed/debug mode — this is the production-safety fix.
+ * 3. In non-production, debug-level logs relax the *field-name* exclusion so
+ *    developers can see unredacted values, but pattern redaction still applies.
+ */
 export declare function redact(meta: LogMeta, level?: LogLevel): LogMeta;
-export interface Logger {
-    log(level: LogLevel, event: string, meta?: LogMeta): void;
-    debug(event: string, meta?: LogMeta): void;
-    info(event: string, meta?: LogMeta): void;
-    warn(event: string, meta?: LogMeta): void;
-    error(event: string, meta?: LogMeta): void;
-}
-export declare function createLogger(service: string): Logger;
-export declare function generateRequestId(): string;
-export declare function hashIp(ip: string | undefined): string;
+export declare function runWithContext<T>(context: RequestContext, fn: () => T): T;
+export declare function getRequestContext(): RequestContext | undefined;
 export declare function log(level: LogLevel, event: string, meta?: LogMeta): void;
-export declare const logger: Logger;
+export declare function createLogger(defaultMeta?: LogMeta): {
+    debug: (event: string, meta?: LogMeta) => void;
+    info: (event: string, meta?: LogMeta) => void;
+    warn: (event: string, meta?: LogMeta) => void;
+    error: (event: string, meta?: LogMeta) => void;
+};
+/** Shared logger instance used by modules that import `{ logger }` directly. */
+export declare const logger: {
+    debug: (event: string, meta?: LogMeta) => void;
+    info: (event: string, meta?: LogMeta) => void;
+    warn: (event: string, meta?: LogMeta) => void;
+    error: (event: string, meta?: LogMeta) => void;
+};
 //# sourceMappingURL=logger.d.ts.map

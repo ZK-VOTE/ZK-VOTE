@@ -148,6 +148,48 @@ export interface TtlTracking {
   urgency: Generated<string | null>;
 }
 
+export interface Sep24Sessions {
+  session_id: string;
+  asset: "USDC" | "EURC";
+  account: string;
+  original_origin: string;
+  popup_nonce: string;
+  popup_nonce_consumed: Generated<boolean | number>;
+  created_at: Generated<Date | string>;
+  last_activity_at: Generated<Date | string>;
+  expires_at: Date | string;
+  created_by_ip: string | null;
+}
+
+export interface Sep24SessionTokens {
+  id: Generated<number | null>;
+  session_id: string;
+  token_hash: string;
+  issued_at: Generated<Date | string>;
+  rotated_from_token_id: number | null;
+  is_current: Generated<boolean | number>;
+  revoked_at: Date | string | null;
+}
+
+export interface Sep24Completions {
+  id: Generated<number | null>;
+  session_id: string;
+  transaction_id: string;
+  asset: "USDC" | "EURC";
+  account: string;
+  completed_at: Generated<Date | string>;
+}
+
+export interface Sep24SecurityEvents {
+  id: Generated<number | null>;
+  session_id: string | null;
+  event_type: string;
+  details: string | null;
+  ip_address: string | null;
+  user_agent: string | null;
+  occurred_at: Generated<Date | string>;
+}
+
 export interface DB {
   _migrations: _Migrations;
   audit_log: AuditLog;
@@ -163,4 +205,8 @@ export interface DB {
   transaction_log: TransactionLog;
   ttl_cost_log: TtlCostLog;
   ttl_tracking: TtlTracking;
+  sep24_sessions: Sep24Sessions;
+  sep24_session_tokens: Sep24SessionTokens;
+  sep24_completions: Sep24Completions;
+  sep24_security_events: Sep24SecurityEvents;
 }

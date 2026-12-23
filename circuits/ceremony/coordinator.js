@@ -14,6 +14,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { fetchBitcoinBlockHash } = require("./random-beacon");
 
 let express;
 try {
@@ -388,7 +389,10 @@ app.post(
         if (isPhase1) {
           verification = await snarkjs.powersOfTau.verify(tempFilePath);
         } else {
-          const r1csPath = config.circuitPath.replace(".circom", ".r1cs");
+          const r1csPath = path.resolve(
+            __dirname,
+            config.r1csPath || config.circuitPath.replace(".circom", ".r1cs"),
+          );
           verification = await snarkjs.zKey.verifyFromR1cs(
             r1csPath,
             previousFile,
@@ -474,24 +478,40 @@ async function transitionToPhase2() {
   try {
     console.log(chalk.yellow("⏳ Preparing Phase 2..."));
 
-    // Apply beacon to Phase 1
+    // Apply the configured public beacon to Phase 1; never substitute local
+    // entropy or an unpinned "latest" value for ceremony finalization.
     const phase1Final = path.join(
       transcriptDir,
       `phase1_${state.contributionCount}.ptau`,
     );
     const phase1Beacon = path.join(transcriptDir, "phase1_beacon.ptau");
 
+    if (Number(config.powersOfTauBeaconBlock) === Number(config.bitcoinBeaconBlock)) {
+      throw new Error("Powers of Tau and zkey beacon heights must be distinct");
+    }
+    const powersOfTauBeaconHash = await fetchBitcoinBlockHash(
+      config.powersOfTauBeaconBlock,
+    );
+    state.powersOfTauBeaconHash = powersOfTauBeaconHash;
+    state.powersOfTauBeaconBlock = Number(config.powersOfTauBeaconBlock);
     await snarkjs.powersOfTau.beacon(
       phase1Final,
       phase1Beacon,
       "ZK-VOTE",
       10,
-      crypto.randomBytes(32).toString("hex"),
+      powersOfTauBeaconHash,
     );
+    state.powersOfTauFinalHash = crypto
+      .createHash("sha256")
+      .update(fs.readFileSync(phase1Beacon))
+      .digest("hex");
 
     // Prepare Phase 2 initial zkey
     const phase2Initial = path.join(transcriptDir, "phase2_0.zkey");
-    const r1csPath = config.circuitPath.replace(".circom", ".r1cs");
+    const r1csPath = path.resolve(
+      __dirname,
+      config.r1csPath || config.circuitPath.replace(".circom", ".r1cs"),
+    );
     await snarkjs.zKey.newZKey(
       r1csPath,
       phase1Beacon,

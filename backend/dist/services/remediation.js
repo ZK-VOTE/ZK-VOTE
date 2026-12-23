@@ -7,6 +7,13 @@
 import { Counter, Gauge } from "prom-client";
 import { register } from "./metrics.js";
 import { logger } from "./logger.js";
+/** Authoritative remedy per failure class.  Drives support tooling. */
+export const PAYMENT_REMEDY_MAP = {
+    USER_ERROR: "NO_REMEDY_FINAL", // Stellar finality; user's mistake
+    RELAYER_ERROR: "COMPENSABLE_VIA_POOL", // Relayer-caused → compensation pool
+    MARKET_DRIFT: "WITHIN_QUOTED_TOLERANCE", // Covered by slippage tolerance
+    ANCHOR_ERROR: "ESCALATE_TO_ANCHOR", // Anchor SLA applies
+};
 // ============================================
 // METRICS
 // ============================================

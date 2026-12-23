@@ -20,6 +20,7 @@ import crypto from "node:crypto";
 let vaultConfig;
 let encryptionKey;
 let backend = "env";
+let _environment = "development"; // set by initSecretManager; gates fail-closed behaviour
 const rotationMetadata = {};
 // Track in-flight fetches to avoid duplicate requests
 const pendingFetches = new Map();
@@ -40,6 +41,7 @@ export function initSecretManager(options) {
         backend = options.fallbackToEnv !== false ? "fly-secrets" : "env";
     }
     encryptionKey = options.encryptionKey ?? generateMasterKey();
+    _environment = options.environment ?? process.env.NODE_ENV ?? "development";
     log("info", "secret_manager_initialized", {
         backend,
         vaultConfigured: !!vaultConfig,
@@ -180,9 +182,12 @@ async function fetchSecretValue(key) {
         if (vaultValue !== null) {
             return vaultValue;
         }
+        if (_environment === "production") {
+            throw new Error(`[secrets] Vault unavailable in production for key "${key}". Configure a reachable Vault or remove the Vault configuration to allow env fallback.`);
+        }
         log("warn", "vault_fallback_to_env", { key });
     }
-    // Fallback to environment variables (Fly.io secrets or .env)
+    // Fallback to environment variables (Fly.io secrets or .env — allowed outside production)
     const envValue = process.env[key];
     if (envValue) {
         backend =
@@ -260,6 +265,17 @@ export async function checkRotationHealth() {
         vaultAvailable: !!vaultConfig,
         lastCheckedAt: new Date().toISOString(),
     };
+}
+// ============================================
+// READINESS
+/**
+ * Returns false when any tracked secret is overdue for rotation.
+ * Wire into the `/healthz/ready` response so load-balancers can drain the
+ * replica before its secrets expire (#919 acceptance criterion 3).
+ */
+export async function isReadinessHealthy() {
+    const health = await checkRotationHealth();
+    return health.overall !== "critical" && health.overall !== "degraded";
 }
 // ============================================
 // HELPERS

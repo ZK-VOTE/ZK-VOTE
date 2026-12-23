@@ -1,16 +1,26 @@
 /**
- * Environment Configuration
+ * Environment Configuration — runtime view of the single schema (#1078).
  *
- * Centralizes all environment variables and configuration.
- * Secrets can be retrieved dynamically via the SecretManager
- * for runtime fetch from Vault or Fly.io secrets.
+ * All environment variables are declared exactly once, in
+ * `src/config-schema.ts` (`envSchema`, aliased `configSchema`). This module
+ * loads dotenv files, parses that schema fail-fast (SPIKE-130), and derives the
+ * frozen `config` object consumed by the rest of the backend. Startup-profile
+ * helpers are owned by the schema module and re-exported here for backwards
+ * compatibility with existing import sites.
  */
+import { type StartupProfile, type StartupProfileInput } from "./config-schema.js";
+export { envSchema, resolveStartupProfile, STARTUP_PROFILES, configSchema, maskSecrets, detectConfigChanges, isHotReloadable, applyHotReload, } from "./config-schema.js";
+export type { EnvConfig, ResolvedStartupProfile, StartupProfile, StartupProfileInput, ConfigSnapshot, } from "./config-schema.js";
 /**
  * Validate Stellar contract ID format
  */
 export declare function isValidContractId(contractId: string | undefined): contractId is string;
 export declare const config: {
     readonly NODE_ENV: "development" | "production" | "test";
+    readonly startupProfile: "all" | "relayer" | "indexer" | "api";
+    readonly enableRelayer: boolean;
+    readonly enableIndexer: boolean;
+    readonly enableApi: boolean;
     readonly port: number;
     readonly otelExporterOtlpEndpoint: string | undefined;
     readonly otelServiceName: string;
@@ -29,20 +39,33 @@ export declare const config: {
     readonly relayerSecondaryPublicKey: string | undefined;
     readonly relayerMinBalanceXlm: number;
     readonly relayerAutoRotateLowBalance: boolean;
+    readonly relayerRotationDrainWindowMs: number;
+    readonly relayerRotationMinFundingXlm: number;
+    readonly relayerKeyMaxAgeDays: number;
+    readonly relayerCompromiseSloSeconds: number;
+    readonly relayerCompromiseCooldownMs: number;
+    readonly relayerSweepSafeAccount: string | undefined;
+    readonly relayerSigningTiersEnabled: boolean;
+    readonly relayerTierLimits: string | undefined;
+    readonly relayerCosignerKeys: string | undefined;
+    readonly relayerBreakGlassSecret: string | undefined;
     readonly friendbotUrl: string | undefined;
-    readonly relayerSignerType: "local" | "aws_kms" | "gcp_kms" | "pkcs11";
+    readonly relayerSignerType: "local" | "aws_kms" | "gcp_kms" | "pkcs11" | "threshold";
     readonly relayerPublicKey: string;
+    readonly relayerThresholdParticipants: string | undefined;
     readonly kmsKeyId: string | undefined;
     readonly kmsRegion: string | undefined;
     readonly kmsProvider: string | undefined;
     readonly decentralizedRelayEnabled: any;
     readonly mpcQuorumSize: any;
     readonly mpcRelayNodeUrls: any;
+    readonly relayQuorumSize: any;
     readonly coverTrafficEnabled: any;
     readonly coverTrafficIntervalMs: any;
     readonly coverTrafficBatchSize: any;
     readonly missingVoteMonitorIntervalMs: any;
     readonly missingVoteMonitorThreshold: any;
+    readonly missingVoteAlertThresholdMs: any;
     readonly anonymousSubmissionEnabled: any;
     readonly authMasterKey: string | undefined;
     readonly tokenRotationEnabled: boolean;
@@ -57,16 +80,37 @@ export declare const config: {
     readonly membershipSbtContractId: string | undefined;
     readonly bridgeContractId: string | undefined;
     readonly bridgeVkeyPath: string | undefined;
+    readonly bridgeEvm: {
+        readonly rpcUrl: string | null;
+        readonly contractAddress: string | null;
+        readonly confirmations: number;
+        readonly startBlock: number;
+        readonly maxBlockRange: number;
+        readonly relayMaxAttempts: number;
+    };
     readonly ipHashSalt: string;
     readonly circuitRegistryContractId: string | undefined;
     readonly rewardsContractId: string | undefined;
     readonly treasuryContractId: string | undefined;
+    readonly tokenContractId: any;
     readonly usdcIssuer: string;
     readonly eurcIssuer: string;
     readonly horizonUrl: string;
     readonly anchorUsdcUrl: string;
     readonly anchorEurcUrl: string;
+    readonly horizonUrls: string[];
+    readonly anchorUsdcUrls: string[];
+    readonly anchorEurcUrls: string[];
+    readonly endpointMaxFinalityLagLedgers: number;
+    readonly endpointHealthIntervalMs: number;
+    readonly endpointRequestTimeoutMs: number;
+    readonly endpointRetryMaxAttempts: number;
+    readonly endpointRetryBaseMs: number;
+    readonly endpointRetryMaxMs: number;
+    readonly endpointRetryBudgetRatio: number;
+    readonly endpointArbitrationQuorum: number;
     readonly soroswapApi: string;
+    readonly soroswapContractId: string | undefined;
     readonly staticVkVersion: number | undefined;
     readonly corsOrigins: string[];
     readonly corsAllowedMethods: string[];
@@ -75,6 +119,8 @@ export declare const config: {
     readonly logClientIp: "plain" | "hash" | undefined;
     readonly logRequestBody: boolean;
     readonly stripRequestBodies: boolean;
+    readonly voteSessionRequired: boolean;
+    readonly voteAuthChainId: any;
     readonly logSampleRate: number | undefined;
     readonly genericErrors: boolean;
     readonly healthExposeDetails: boolean;
@@ -93,6 +139,7 @@ export declare const config: {
     readonly pinataGateway: string | undefined;
     readonly ipfsEnabled: boolean;
     readonly ipfsSubdomain: string | undefined;
+    readonly ipfsQuarantineDir: any;
     readonly ipfsBackupDir: string;
     readonly web3StorageToken: string | undefined;
     readonly pinVerifyIntervalMs: number;
@@ -117,8 +164,12 @@ export declare const config: {
     readonly ttlSlippageLedgers: number;
     readonly sbtTransferWatchIntervalMs: number;
     readonly adminAlertWebhookUrl: string | undefined;
+    readonly abuseSiemWebhookUrl: any;
     readonly backupIntervalMs: number;
     readonly s3Bucket: string | undefined;
+    readonly objectStorageUrl: any;
+    readonly litestreamEnabled: boolean;
+    readonly litestreamS3Bucket: any;
     readonly backupEncryptionEnabled: boolean;
     readonly backupEncryptionAutoInit: boolean;
     readonly backupEncryptionKey: string | undefined;
@@ -127,14 +178,25 @@ export declare const config: {
     readonly backupRetentionCount: number;
     readonly archivalAgeDays: number;
     readonly archivalIntervalMs: number;
+    readonly archivalRetentionDays: number;
     readonly auditLogRetentionDays: number;
     readonly auditLogRotationIntervalMs: number;
     readonly auditLogArchiveDir: string;
+    readonly auditAnchorSecretKey: string | undefined;
+    readonly auditAnchorIntervalMs: number;
     readonly maxProofAgeSeconds: number;
     readonly requireClientCert: boolean;
     readonly walletRateLimitMax: number;
     readonly walletRateLimitWindowMs: number;
+    readonly rateLimitTokenHmacSecret: string | undefined;
+    readonly rateLimitOverridesJson: string | undefined;
+    readonly rateLimitStore: "memory" | "database";
+    readonly factoryContractId: string | undefined;
+    readonly factoryTxPollTimeoutMs: number;
+    readonly factoryTxPollIntervalMs: number;
+    readonly circuitRegistryAllowMock: boolean;
     readonly maxSponsoredFeeStroops: number;
+    readonly sponsoredVoteFunction: any;
     readonly circuitBreakerRpcFailureThreshold: number;
     readonly circuitBreakerRpcResetMs: number;
     readonly circuitBreakerPinataFailureThreshold: number;
@@ -152,6 +214,8 @@ export declare const config: {
     readonly databaseUrl: string | undefined;
     readonly dbDualWrite: boolean;
     readonly dbDualWriteUrl: string | undefined;
+    readonly dbDualWriteStrict: boolean;
+    readonly dbWriteCutover: "legacy" | "repository";
     readonly dbBusyTimeoutMs: number;
     readonly dbCheckpointIntervalMs: number;
     readonly dbCheckpointTransactionCount: number;
@@ -160,6 +224,17 @@ export declare const config: {
     readonly dbRetryCount: number;
     readonly dbRetryBaseDelayMs: number;
     readonly dbRetryMaxDelayMs: number;
+    readonly dbSlowQueryThresholdMs: any;
+    readonly dbExplainThresholdMs: any;
+    readonly circuitsBuildDir: any;
+    readonly registryAllowlist: any;
+    readonly daoProvisioningDir: any;
+    readonly blackoutBufferSeconds: any;
+    readonly blackoutOverrideToken: any;
+    readonly blackoutOverrideTtlSeconds: any;
+    readonly relaySessionPrivateKey: any;
+    readonly relayReplayCapture: any;
+    readonly relayReplayDir: any;
     readonly submitQueueMaxDepth: number;
     readonly submitQueueItemTimeoutMs: number;
     readonly rpcMaxConcurrentRequests: number;
@@ -171,6 +246,7 @@ export declare const config: {
     readonly maxSequenceRetryAttempts: number;
     readonly voteSubmissionPendingTtlMs: number;
     readonly voteQueueMaxDepth: number;
+    readonly daRequired: boolean;
     readonly testMode: boolean;
     readonly confirmationQueueEnabled: boolean;
     readonly confirmationInitialDelayMs: number;
@@ -190,6 +266,24 @@ export declare const config: {
     readonly quotaAbuseAlertThreshold: number;
     readonly quotaAbuseAlertWindowMs: number;
     readonly quotaOverageJson: string | undefined;
+    readonly notifications: {
+        readonly emailRelayUrl: string | null;
+        readonly emailRelayToken: string | null;
+        readonly emailFrom: string;
+        readonly vapidPublicKey: string | null;
+        readonly vapidPrivateKey: string | null;
+        readonly vapidSubject: string;
+        readonly publicUrl: string;
+        readonly subscriptionTtlDays: number;
+        readonly batchSize: number;
+        readonly maxAttempts: number;
+    };
+    readonly clamav: {
+        readonly socket: any;
+        readonly host: any;
+        readonly port: any;
+        readonly timeoutMs: any;
+    };
 };
 export declare const corsOptions: {
     origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => void;
@@ -226,4 +320,29 @@ export declare const BN254_SCALAR_FIELD: bigint;
  * Throws if validation fails.
  */
 export declare function validateEnv(): void;
+/** Thrown by `validateStartupConfig` (throwable counterpart of `validateEnv`). */
+export declare class StartupConfigError extends Error {
+    readonly errors: readonly string[];
+    constructor(errors: readonly string[]);
+}
+export interface StartupValidationInput {
+    /** Profile whose enabled roles determine which keys are critical. */
+    profile?: StartupProfileInput | StartupProfile;
+    /** Env overrides for tests (only keys present here override config). */
+    env?: Record<string, string | undefined>;
+    /** Override the production check (defaults to config.NODE_ENV). */
+    isProduction?: boolean;
+    /** Override test-mode relaxations (defaults to config.testMode). */
+    testMode?: boolean;
+}
+/**
+ * Fail-closed startup validation. Unlike `validateEnv()` (which hard-exits for
+ * backwards compatibility), this throws `StartupConfigError` so the startup
+ * phase helper can record a failed `config` phase.
+ *
+ * Production (or any non-test-mode process) requires the keys needed to sign
+ * and submit votes. `testMode` keeps the existing relaxations for optional
+ * contract IDs and short auth tokens.
+ */
+export declare function validateStartupConfig(input?: StartupValidationInput): void;
 //# sourceMappingURL=config.d.ts.map

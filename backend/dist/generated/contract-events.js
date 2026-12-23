@@ -1,15 +1,5 @@
-/**
- * Auto-generated TypeScript types for Soroban contract events.
- * Generated from docs/EVENTS.md and contract source (contracts)
- *
- * Update by reviewing event definitions in:
- * - contracts/dao-registry/src/lib.rs
- * - contracts/membership-sbt/src/lib.rs
- * - contracts/membership-tree/src/lib.rs
- * - contracts/voting/src/lib.rs
- * - contracts/comments/src/lib.rs
- * - contracts/circuit-registry/src/lib.rs
- */
+// GENERATED FILE - do not edit.
+// Regenerate with: node scripts/generate-event-types.mjs
 /**
  * Type guard to check if an event matches a specific type
  */
@@ -20,10 +10,7 @@ export function isEventType(event, type) {
  * Extract all events of a specific DAO from a list
  */
 export function filterEventsByDao(events, daoId) {
-    return events.filter((e) => {
-        const typed = e;
-        return "daoId" in typed && typed.daoId === daoId;
-    });
+    return events.filter((e) => "daoId" in e && e.daoId === daoId);
 }
 /**
  * Extract vote events for a proposal

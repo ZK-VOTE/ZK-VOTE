@@ -73,10 +73,12 @@ export function commitContent(cid, content) {
     };
 }
 export function getStoredBlob(daRoot) {
-    const row = database().prepare(`
+    const row = database()
+        .prepare(`
     SELECT cid, namespace, da_root, content_hash, content_size, da_height
     FROM da_blobs WHERE tenant_id = ? AND da_root = ?
-  `).get(defaultTenant(), daRoot);
+  `)
+        .get(defaultTenant(), daRoot);
     if (!row)
         return null;
     return {
@@ -98,10 +100,12 @@ export function getStoredContent(daRoot) {
     const blob = getStoredBlob(daRoot);
     if (!blob)
         return null;
-    const rows = database().prepare(`
+    const rows = database()
+        .prepare(`
     SELECT share_index, data_hex FROM da_shares
     WHERE tenant_id = ? AND da_root = ? ORDER BY share_index
-  `).all(defaultTenant(), daRoot);
+  `)
+        .all(defaultTenant(), daRoot);
     try {
         const content = reconstructBlob(rows.map((row) => ({
             index: row.share_index,
@@ -114,25 +118,34 @@ export function getStoredContent(daRoot) {
     }
 }
 export function recordSamplingAudit(result, cid = null) {
-    database().prepare(`
+    database()
+        .prepare(`
     INSERT INTO da_sampling_audit
       (tenant_id, cid, da_root, available, verified, sampled_indices,
        valid_samples, missing_samples, invalid_samples, error, duration_ms)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(defaultTenant(), cid, result.root, result.available ? 1 : 0, result.verified ? 1 : 0, JSON.stringify(result.sampledIndices), result.validSamples, result.missingSamples, result.invalidSamples, result.error ?? null, result.durationMs);
+  `)
+        .run(defaultTenant(), cid, result.root, result.available ? 1 : 0, result.verified ? 1 : 0, JSON.stringify(result.sampledIndices), result.validSamples, result.missingSamples, result.invalidSamples, result.error ?? null, result.durationMs);
 }
 export const fetchStoredShare = async (root, index, namespace) => {
     const db = database();
-    const blob = db.prepare(`
+    const blob = db
+        .prepare(`
     SELECT namespace FROM da_blobs WHERE tenant_id = ? AND da_root = ?
-  `).get(defaultTenant(), root);
+  `)
+        .get(defaultTenant(), root);
     if (!blob || blob.namespace !== namespace)
         return null;
-    const rows = db.prepare(`
+    const rows = db
+        .prepare(`
     SELECT share_index, data_hex FROM da_shares
     WHERE tenant_id = ? AND da_root = ? ORDER BY share_index
-  `).all(defaultTenant(), root);
-    const shares = rows.map((row) => ({ index: row.share_index, data: Buffer.from(row.data_hex, "hex") }));
+  `)
+        .all(defaultTenant(), root);
+    const shares = rows.map((row) => ({
+        index: row.share_index,
+        data: Buffer.from(row.data_hex, "hex"),
+    }));
     const target = shares.find((share) => share.index === index);
     if (!target || shares.length !== 6)
         return null;
@@ -140,7 +153,15 @@ export const fetchStoredShare = async (root, index, namespace) => {
         const prefix = Buffer.from("zkvote.da.leaf.v1:");
         const indexBytes = Buffer.alloc(4);
         indexBytes.writeUInt32BE(share.index);
-        return crypto.createHash("sha256").update(Buffer.concat([prefix, Buffer.from(namespace, "utf8"), indexBytes, share.data])).digest();
+        return crypto
+            .createHash("sha256")
+            .update(Buffer.concat([
+            prefix,
+            Buffer.from(namespace, "utf8"),
+            indexBytes,
+            share.data,
+        ]))
+            .digest();
     });
     const proof = buildShareProof(leaves, index);
     if (proof.root !== root)

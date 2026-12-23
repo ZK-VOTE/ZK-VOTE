@@ -21,6 +21,22 @@ const SERVICE_META = {
         tier: "critical",
         description: "Soroban RPC for voting and proposal queries",
     },
+    horizon: {
+        tier: "critical",
+        description: "Horizon for payments, swaps and account state",
+    },
+    anchor_usdc: {
+        tier: "important",
+        description: "USDC anchor for SEP-6/31 on/off-ramp",
+    },
+    anchor_eurc: {
+        tier: "important",
+        description: "EURC anchor for SEP-6/31 on/off-ramp",
+    },
+    swap_quotes: {
+        tier: "important",
+        description: "Swap quotes (Horizon strict-send, Soroswap fallback)",
+    },
     sqlite: {
         tier: "important",
         description: "Local event/DAO storage",
@@ -130,18 +146,83 @@ export function getDegradedServiceNames() {
 }
 const lkg = new Map();
 const DEFAULT_LKG_TTL_MS = 30 * 60 * 1000; // 30 minutes
-export function setLkg(key, value, ttlMs = DEFAULT_LKG_TTL_MS) {
-    lkg.set(key, { value, storedAt: Date.now(), ttlMs });
+// Per-endpoint freshness ceilings (max age before data is considered too stale)
+const FRESHNESS_CEILINGS = {
+    "comments": 60 * 60 * 1000, // 1 hour
+    "ipfs": 24 * 60 * 60 * 1000, // 24 hours (IPFS data is immutable)
+    "dao_state": 15 * 60 * 1000, // 15 minutes
+    "proposals": 5 * 60 * 1000, // 5 minutes
+    "swap_quotes": 60 * 1000, // 1 minute
+    "default": 30 * 60 * 1000, // 30 minutes
+};
+export function setLkg(key, value, options) {
+    const now = Date.now();
+    const asOf = options?.asOf ?? now;
+    const sourceAvailable = options?.sourceAvailable ?? true;
+    // Determine data status based on freshness
+    let dataStatus = "authoritative";
+    if (!sourceAvailable) {
+        dataStatus = "cached";
+    }
+    const entry = {
+        value,
+        storedAt: now,
+        ttlMs: options?.ttlMs ?? DEFAULT_LKG_TTL_MS,
+        sourceAvailable,
+        dataStatus,
+        asOf,
+    };
+    lkg.set(key, entry);
+    log("debug", "lkg_cache_set", {
+        key,
+        ttlMs: entry.ttlMs,
+        sourceAvailable,
+        dataStatus,
+    });
 }
-export function getLkg(key) {
+export function getLkg(key, options) {
     const entry = lkg.get(key);
     if (!entry)
-        return null;
-    if (Date.now() - entry.storedAt > entry.ttlMs) {
+        return { value: null };
+    const now = Date.now();
+    const age = now - entry.storedAt;
+    const dataAge = now - entry.asOf;
+    // Determine endpoint-specific freshness ceiling
+    const endpoint = key.split(":")[0];
+    const maxAge = FRESHNESS_CEILINGS[endpoint] || FRESHNESS_CEILINGS.default;
+    // Check if data is beyond TTL
+    if (age > entry.ttlMs) {
         lkg.delete(key);
-        return null;
+        return { value: null };
     }
-    return entry.value;
+    // Check if data is beyond freshness ceiling
+    if (options?.enforceFreshness && dataAge > maxAge) {
+        log("warn", "lkg_cache_too_stale", {
+            key,
+            dataAge,
+            maxAge,
+            status: "refusing_to_serve",
+        });
+        return { value: null };
+    }
+    // Update data status based on age
+    let dataStatus = entry.dataStatus;
+    if (dataAge > maxAge) {
+        dataStatus = "stale";
+    }
+    else if (!entry.sourceAvailable) {
+        dataStatus = "cached";
+    }
+    return {
+        value: entry.value,
+        metadata: {
+            sourceAvailable: entry.sourceAvailable,
+            dataStatus,
+            asOf: new Date(entry.asOf),
+            age: dataAge,
+            maxAge,
+        },
+    };
 }
 export function commentsLkgKey(daoId, proposalId) {
     return `comments:${daoId}:${proposalId}`;
@@ -171,8 +252,21 @@ function saveQueue(items) {
     ensureDataDir();
     fs.writeFileSync(QUEUE_FILE, JSON.stringify(items, null, 2));
 }
-export function enqueueDegradedWrite(service, operation, payload) {
+export function enqueueDegradedWrite(service, operation, payload, deduplicationKey) {
     const items = loadQueue();
+    // Check for duplicate if deduplication key provided
+    if (deduplicationKey) {
+        const existing = items.find((i) => i.deduplicationKey === deduplicationKey && !i.replayedAt);
+        if (existing) {
+            log("info", "degraded_write_deduplicated", {
+                id: existing.id,
+                service,
+                operation,
+                deduplicationKey,
+            });
+            return existing;
+        }
+    }
     const item = {
         id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
         service,
@@ -181,6 +275,7 @@ export function enqueueDegradedWrite(service, operation, payload) {
         createdAt: new Date().toISOString(),
         attempts: 0,
         lastError: null,
+        deduplicationKey,
     };
     items.push(item);
     saveQueue(items);
@@ -188,6 +283,7 @@ export function enqueueDegradedWrite(service, operation, payload) {
         id: item.id,
         service,
         operation,
+        deduplicationKey: deduplicationKey || undefined,
     });
     return item;
 }
@@ -215,27 +311,67 @@ export function updateQueuedWriteError(id, error) {
 /**
  * Drain queued IPFS pinJSON operations when the service recovers.
  * handler should return the resulting CID or throw.
+ * Implements deduplication to ensure exactly-once replay.
  */
 export async function drainIpfsPinQueue(handler) {
-    const items = listQueuedWrites("ipfs").filter((i) => i.operation === "pinJSON");
+    const items = listQueuedWrites("ipfs").filter((i) => i.operation === "pinJSON" && !i.replayedAt);
     let drained = 0;
     let failed = 0;
+    let skipped = 0;
     for (const item of items) {
+        // Skip if already replayed (dedup check)
+        if (item.replayedAt) {
+            skipped++;
+            continue;
+        }
         try {
             await handler(item.payload);
-            removeQueuedWrite(item.id);
+            // Mark as replayed instead of removing
+            const allItems = loadQueue();
+            const idx = allItems.findIndex((i) => i.id === item.id);
+            if (idx >= 0) {
+                allItems[idx].replayedAt = new Date().toISOString();
+                saveQueue(allItems);
+            }
             drained++;
+            log("info", "degraded_write_replayed", {
+                id: item.id,
+                service: item.service,
+                operation: item.operation,
+                attempts: item.attempts,
+            });
         }
         catch (err) {
             updateQueuedWriteError(item.id, err.message);
             failed++;
+            log("warn", "degraded_write_replay_failed", {
+                id: item.id,
+                service: item.service,
+                operation: item.operation,
+                attempts: item.attempts + 1,
+                error: err.message,
+            });
         }
     }
     if (drained > 0) {
         markHealthy("ipfs");
-        log("info", "ipfs_queue_drained", { drained, failed });
+        log("info", "ipfs_queue_drained", { drained, failed, skipped });
     }
-    return { drained, failed };
+    // Clean up old replayed items (older than 7 days)
+    const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const allItems = loadQueue();
+    const cleaned = allItems.filter((i) => {
+        if (!i.replayedAt)
+            return true;
+        return new Date(i.replayedAt).getTime() > sevenDaysAgo;
+    });
+    if (cleaned.length < allItems.length) {
+        saveQueue(cleaned);
+        log("info", "degraded_write_queue_cleaned", {
+            removed: allItems.length - cleaned.length,
+        });
+    }
+    return { drained, failed, skipped };
 }
 /** Clear queue file (tests). */
 export function clearDegradedWriteQueue() {

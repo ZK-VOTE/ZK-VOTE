@@ -22,7 +22,10 @@
                   "bytes": "0000000000000000000000000000000000000000000000000000000000000000"
                 },
                 {
-                  "bytes": "0101010101010101010101010101010101010101010101010101010101010101"
+                  "bytes": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+                },
+                {
+                  "bytes": "34ca80544a021bbb45b4455c0b89ef3d04094ff6d6bbc6c9681108dead4671c6"
                 },
                 {
                   "bytes": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
@@ -50,10 +53,13 @@
                   "string": "vote_v1"
                 },
                 {
-                  "bytes": "0101010101010101010101010101010101010101010101010101010101010101"
+                  "bytes": "34ca80544a021bbb45b4455c0b89ef3d04094ff6d6bbc6c9681108dead4671c6"
                 },
                 {
-                  "bytes": "0202020202020202020202020202020202020202020202020202020202020202"
+                  "bytes": "1616161616161616161616161616161616161616161616161616161616161616"
+                },
+                {
+                  "bytes": "4ec2f06a7d26806eedccc2a142ab258a484d3bd6d0c983e3fa9f2e5b35f2daab"
                 },
                 {
                   "bytes": "1414141414141414141414141414141414141414141414141414141414141414"
@@ -129,10 +135,44 @@
               "key": {
                 "vec": [
                   {
+                    "symbol": "ContributionHead"
+                  },
+                  {
+                    "string": "vote_v1"
+                  }
+                ]
+              },
+              "durability": "persistent",
+              "val": {
+                "vec": [
+                  {
+                    "u32": 2
+                  },
+                  {
+                    "bytes": "4ec2f06a7d26806eedccc2a142ab258a484d3bd6d0c983e3fa9f2e5b35f2daab"
+                  }
+                ]
+              }
+            }
+          },
+          "ext": "v0"
+        },
+        "live_until": 535680
+      },
+      {
+        "entry": {
+          "last_modified_ledger_seq": 0,
+          "data": {
+            "contract_data": {
+              "ext": "v0",
+              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+              "key": {
+                "vec": [
+                  {
                     "symbol": "ContributionStep"
                   },
                   {
-                    "bytes": "0101010101010101010101010101010101010101010101010101010101010101"
+                    "bytes": "34ca80544a021bbb45b4455c0b89ef3d04094ff6d6bbc6c9681108dead4671c6"
                   },
                   {
                     "u32": 1
@@ -142,6 +182,14 @@
               "durability": "persistent",
               "val": {
                 "map": [
+                  {
+                    "key": {
+                      "symbol": "contribution_hash"
+                    },
+                    "val": {
+                      "bytes": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+                    }
+                  },
                   {
                     "key": {
                       "symbol": "contributor_tag"
@@ -155,7 +203,7 @@
                       "symbol": "new_hash"
                     },
                     "val": {
-                      "bytes": "0101010101010101010101010101010101010101010101010101010101010101"
+                      "bytes": "34ca80544a021bbb45b4455c0b89ef3d04094ff6d6bbc6c9681108dead4671c6"
                     }
                   },
                   {
@@ -203,7 +251,7 @@
                     "symbol": "ContributionStep"
                   },
                   {
-                    "bytes": "0202020202020202020202020202020202020202020202020202020202020202"
+                    "bytes": "4ec2f06a7d26806eedccc2a142ab258a484d3bd6d0c983e3fa9f2e5b35f2daab"
                   },
                   {
                     "u32": 2
@@ -213,6 +261,14 @@
               "durability": "persistent",
               "val": {
                 "map": [
+                  {
+                    "key": {
+                      "symbol": "contribution_hash"
+                    },
+                    "val": {
+                      "bytes": "1616161616161616161616161616161616161616161616161616161616161616"
+                    }
+                  },
                   {
                     "key": {
                       "symbol": "contributor_tag"
@@ -226,7 +282,7 @@
                       "symbol": "new_hash"
                     },
                     "val": {
-                      "bytes": "0202020202020202020202020202020202020202020202020202020202020202"
+                      "bytes": "4ec2f06a7d26806eedccc2a142ab258a484d3bd6d0c983e3fa9f2e5b35f2daab"
                     }
                   },
                   {
@@ -234,7 +290,7 @@
                       "symbol": "prev_hash"
                     },
                     "val": {
-                      "bytes": "0101010101010101010101010101010101010101010101010101010101010101"
+                      "bytes": "34ca80544a021bbb45b4455c0b89ef3d04094ff6d6bbc6c9681108dead4671c6"
                     }
                   },
                   {
@@ -254,6 +310,66 @@
                     }
                   }
                 ]
+              }
+            }
+          },
+          "ext": "v0"
+        },
+        "live_until": 535680
+      },
+      {
+        "entry": {
+          "last_modified_ledger_seq": 0,
+          "data": {
+            "contract_data": {
+              "ext": "v0",
+              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+              "key": {
+                "vec": [
+                  {
+                    "symbol": "ContributorTag"
+                  },
+                  {
+                    "string": "vote_v1"
+                  },
+                  {
+                    "bytes": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+                  }
+                ]
+              },
+              "durability": "persistent",
+              "val": {
+                "u32": 1
+              }
+            }
+          },
+          "ext": "v0"
+        },
+        "live_until": 535680
+      },
+      {
+        "entry": {
+          "last_modified_ledger_seq": 0,
+          "data": {
+            "contract_data": {
+              "ext": "v0",
+              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+              "key": {
+                "vec": [
+                  {
+                    "symbol": "ContributorTag"
+                  },
+                  {
+                    "string": "vote_v1"
+                  },
+                  {
+                    "bytes": "1414141414141414141414141414141414141414141414141414141414141414"
+                  }
+                ]
+              },
+              "durability": "persistent",
+              "val": {
+                "u32": 2
               }
             }
           },
@@ -330,7 +446,7 @@
                 "symbol": "contribution_recorded_event"
               },
               {
-                "bytes": "0202020202020202020202020202020202020202020202020202020202020202"
+                "bytes": "4ec2f06a7d26806eedccc2a142ab258a484d3bd6d0c983e3fa9f2e5b35f2daab"
               }
             ],
             "data": {

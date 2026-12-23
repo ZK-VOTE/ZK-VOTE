@@ -24,13 +24,13 @@ import {
   failClosedOnStoreError,
   startSharedRateLimitSweeper,
 } from "../services/sharedRateLimitStore.js";
+import { isCriticalRequest } from "../priority/priorityConfig.js";
 import {
   membershipRegistrationLimited,
   rateLimitBlockedTotal,
   rate_limit_store_size,
   rateLimitRejectionsTotal,
 } from "../services/metrics.js";
-import { isCriticalRequest } from "../priority/priorityConfig.js";
 
 const isTestMode = process.env.RELAYER_TEST_MODE === "true";
 const METRIC_LIMITER_LABELS = new Set([
@@ -272,6 +272,10 @@ interface RateLimitMetricEntry {
 }
 
 const rateLimitMetrics: Record<string, RateLimitMetricEntry> = {};
+const observedRateLimitKeys = new Map<string, number>();
+const RATE_LIMIT_OBSERVATION_TTL_MS = 60_000;
+const MAX_OBSERVED_RATE_LIMIT_KEYS = 50_000;
+let lastRateLimitKeySweep = 0;
 
 function recordRequest(name: string): void {
   const entry = (rateLimitMetrics[name] ??= { total: 0, blocked: 0 });
@@ -282,6 +286,33 @@ function recordBlocked(name: string): void {
   const entry = (rateLimitMetrics[name] ??= { total: 0, blocked: 0 });
   entry.blocked++;
   rateLimitBlockedTotal.inc({ limiter: name });
+}
+
+export function updateRateLimitStoreMetric(now = Date.now()): number {
+  if (now - lastRateLimitKeySweep >= 10_000) {
+    for (const [key, expiresAt] of observedRateLimitKeys) {
+      if (expiresAt <= now) observedRateLimitKeys.delete(key);
+    }
+    lastRateLimitKeySweep = now;
+  }
+  rate_limit_store_size.set(observedRateLimitKeys.size);
+  return observedRateLimitKeys.size;
+}
+
+function recordObservedRateLimitKey(name: string, req: Request): void {
+  const now = Date.now();
+  updateRateLimitStoreMetric(now);
+
+  const wallet =
+    (req as any).body?.walletAddress || req.headers["x-wallet-address"];
+  const principal = wallet
+    ? `wallet:${String(wallet)}`
+    : `ip:${String(req.ip || "")}`;
+  const key = `${name}:${crypto.createHash("sha256").update(principal).digest("hex")}`;
+  if (observedRateLimitKeys.has(key) || observedRateLimitKeys.size < MAX_OBSERVED_RATE_LIMIT_KEYS) {
+    observedRateLimitKeys.set(key, now + RATE_LIMIT_OBSERVATION_TTL_MS);
+  }
+  updateRateLimitStoreMetric(now);
 }
 
 /**
@@ -309,6 +340,7 @@ export function getRateLimitMetrics(): Record<
 function withMetrics(name: string, limiter: RequestHandler): RequestHandler {
   return (req: Request, res: Response, next: NextFunction) => {
     recordRequest(name);
+    recordObservedRateLimitKey(name, req);
     limiter(req, res, next);
   };
 }
@@ -660,7 +692,6 @@ export function costBasedLimiter(opts: {
   windowMs: number;
   message: string;
 }): RequestHandler {
-  getStore(opts.name);
   const costTracking = new Map<string, { cost: number; resetTime: number }>();
 
   return (req: Request, res: Response, next: NextFunction) => {

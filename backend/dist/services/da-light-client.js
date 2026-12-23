@@ -20,10 +20,7 @@ function withTimeout(promise, timeoutMs) {
         if (typeof timer.unref === "function")
             timer.unref();
     });
-    return Promise.race([
-        promise.catch(() => null),
-        timeout,
-    ]).finally(() => {
+    return Promise.race([promise.catch(() => null), timeout]).finally(() => {
         if (timer)
             clearTimeout(timer);
     });
@@ -156,7 +153,9 @@ export class DaLightClient {
                 durationMs: Date.now() - started,
             };
         }
-        if (!Number.isInteger(request.size) || request.size < 1 || request.size > 102_400) {
+        if (!Number.isInteger(request.size) ||
+            request.size < 1 ||
+            request.size > 102_400) {
             return {
                 ...base,
                 available: false,

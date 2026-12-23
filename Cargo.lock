@@ -3140,6 +3140,7 @@ dependencies = [
  "membership-sbt",
  "membership-tree",
  "soroban-sdk",
+ "transcript-registry",
  "voting",
  "zkvote-groth16",
 ]
