@@ -1190,7 +1190,8 @@ export const qvTallySchema = z.object({
     .array(
       z.object({ allocations: z.array(qvAllocationSchema).min(1).max(16) }),
     )
-    .min(1),
+    .min(1)
+    .max(1_000),
 });
 
 export type QvTallyRequest = z.infer<typeof qvTallySchema>;

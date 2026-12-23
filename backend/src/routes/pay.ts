@@ -1,5 +1,6 @@
 // @ts-nocheck
-import { Router, type Request } from "express";
+import { createHash } from "node:crypto";
+import { Router } from "express";
 import {
   sendPayment,
   sendBatch,
@@ -49,7 +50,10 @@ import {
 log("info", "pay_routes_loaded", {});
 
 // In-memory idempotency store (keyed by idempotency header)
-const paymentIdempotency = new Map<string, { hash: string; timestamp: number }>();
+const paymentIdempotency = new Map<
+  string,
+  { hash: string; timestamp: number; requestFingerprint?: string }
+>();
 
 // Clean up old entries every minute
 setInterval(() => {
@@ -149,7 +153,6 @@ router.post("/pay", masterKeyGuard, csrfOriginGuard, bodyLimit("5kb"), async (re
 });
 
 import {
-  batch_partial_failure_total,
   abuseDetectionTotal,
   abusePatternConfidence,
   suspiciousPaymentVolume,
@@ -165,7 +168,7 @@ import {
   AbusePattern,
 } from "../services/abuseDetection.js";
 
-router.post("/pay/batch", csrfOriginGuard, bodyLimit("256kb"), async (req, res) => {
+router.post("/pay/batch", masterKeyGuard, csrfOriginGuard, paymentBatchCostLimiter, bodyLimit("256kb"), async (req, res) => {
   try {
     const parsed = payBatchRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -174,6 +177,34 @@ router.post("/pay/batch", csrfOriginGuard, bodyLimit("256kb"), async (req, res) 
     const { ops } = parsed.data;
     auditMemoOverrides(req, ops);
 
+    const suppliedIdempotencyKey = req.header("Idempotency-Key");
+    if (
+      suppliedIdempotencyKey !== undefined &&
+      !/^[\x21-\x7e]{1,128}$/.test(suppliedIdempotencyKey)
+    ) {
+      return res.status(400).json({ error: "Invalid Idempotency-Key" });
+    }
+    const idempotencyKey = suppliedIdempotencyKey
+      ? `batch:${suppliedIdempotencyKey}`
+      : undefined;
+
+    // Charge every valid request, including idempotent replays.
+    const costFn = (req as any).rateLimit?.cost;
+    if (costFn?.(ops.length)) return;
+
+    const requestFingerprint = createHash("sha256")
+      .update(JSON.stringify(ops))
+      .digest("hex");
+    if (idempotencyKey) {
+      const existing = paymentIdempotency.get(idempotencyKey);
+      if (existing) {
+        if (existing.requestFingerprint !== requestFingerprint) {
+          return res.status(409).json({ error: "Idempotency-Key already used" });
+        }
+        return res.status(200).json({ hash: existing.hash, idempotent: true });
+      }
+    }
+
     // Record ops per minute metric
     paymentOpsPerMinute.observe(ops.length);
     
@@ -181,19 +212,9 @@ router.post("/pay/batch", csrfOriginGuard, bodyLimit("256kb"), async (req, res) 
     const uniqueDestinations = new Set(ops.map((op: any) => op.destination)).size;
     paymentDestinationFanout.observe(uniqueDestinations);
     
-    // Apply cost-based rate limiting
-    const costFn = (req as any).rateLimit?.cost;
-    if (costFn && costFn(ops.length)) {
-      // Already sent 429 response
-      return;
-    }
-
-    const headerTenant = req.headers["x-tenant-id"];
-    const tenantId =
-      typeof headerTenant === "string" &&
-      /^[a-zA-Z0-9_-]{1,64}$/.test(headerTenant)
-        ? headerTenant
-        : "default";
+    // This endpoint uses the global master credential. Never trust a
+    // caller-supplied tenant header as an authorization boundary.
+    const tenantId = "default";
     
     // Abuse detection analysis (metadata-only, privacy-bounded)
     const abuseResult = analyzeBatchPayment(tenantId, ops);
@@ -266,7 +287,11 @@ router.post("/pay/batch", csrfOriginGuard, bodyLimit("256kb"), async (req, res) 
 
     // Store idempotency result
     if (idempotencyKey) {
-      paymentIdempotency.set(idempotencyKey, { hash: r.hash, timestamp: Date.now() });
+      paymentIdempotency.set(idempotencyKey, {
+        hash: r.hash,
+        requestFingerprint,
+        timestamp: Date.now(),
+      });
     }
 
     res.json(r);

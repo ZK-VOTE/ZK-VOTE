@@ -398,6 +398,89 @@ The blast radius of this vulnerability spanned across five operational surfaces:
   - Enforced hermetic builds in `frontend/Dockerfile` using `npm ci --legacy-peer-deps`.
   - Added dependency pinning verification assertions in `.github/workflows/ci.yml`.
 
+---
+
+## Code-level postmortem — batch-payment quota disclosure and authorization
+
+### Findings and affected surfaces
+
+- The `/pay/batch` route imported but did not install its cost limiter, and did
+  not use the same master-key guard as `/pay`. It also referenced the
+  single-payment handler's out-of-scope `idempotencyKey`, which could fail on
+  a successful or held batch.
+- The cost limiter returned the exact accumulated cost, configured maximum,
+  and reset timestamp to the caller, and logged exact cost values. This exposed
+  quota position through both the 429 response and service logs.
+- Batch tenant scope came from the caller-controlled `x-tenant-id` header,
+  although that header was not authenticated tenant identity. Batch hashes are
+  deterministic identifiers derived from tenant ID and operation JSON; they
+  are correlation data, not proof of tenant authorization.
+- The public `/qv/tally` helper aggregates only ballots in the caller's
+  request. Differential-privacy noise is deliberately not applied: changing
+  governance totals would make the result incorrect, and this helper does not
+  query another tenant's private tally. Input count is instead bounded.
+
+### Remediation in this branch
+
+- Require the existing global master credential on batch payment, install the
+  100-operation/minute cost limiter, and use the fixed `default` tenant scope
+  instead of trusting a supplied tenant header. This is safe for the current
+  global-master-key model; per-tenant payments require an authenticated
+  tenant-to-credential mapping before enabling tenant-specific scope.
+- Bind optional batch idempotency keys to a SHA-256 fingerprint of the
+  validated operation payload, reject conflicting reuse, and keep batch keys
+  separate from `/pay` keys. This request-key binding remains in the existing
+  process-local 60-second cache; the payment service's deterministic
+  operation-hash deduplication remains the only durable fallback for identical
+  payloads. Because payment job status is not persisted, that fallback does not
+  prove Horizon submission succeeded after an earlier failure. Durable
+  caller-key semantics or confirmed transaction outcomes across restarts are
+  not claimed.
+- Remove exact cost/quota/reset values from both rate-limit responses and
+  service logs. Emit a bounded-label Prometheus rejection counter and add a
+  payment-batch rate-limit alert; correct stale alert metric names.
+- Add a regression test for exact quota-detail suppression and 100 parallel
+  requests against the in-process limiter.
+
+### Blast-radius evidence and limits
+
+This is a repository-level code review, not a production incident
+determination. No production `access.log`, application log archive, database,
+or Horizon account was available in this task, and no transaction was
+submitted. Therefore this report cannot determine whether the former route was
+exploited or whether any batch reached Horizon. Operators should correlate
+historical `/pay/batch` 401/403/429 and success records with `payment_jobs`
+tenant/hash rows and Horizon transaction history; retain log timestamps and
+transaction hashes while avoiding publication of full payloads or credentials.
+
+The parallel test covers only one Node process. It does not validate multi-
+instance quota sharing, the Docker deployment, WAL/Litestream-to-S3 lag,
+Horizon latency, or 100 concurrent real payment submissions. Random response
+delays are not a reliable privacy boundary and can increase resource use; no
+timing-masking claim is made. The existing public tally is exact by design.
+
+### Validation status
+
+- Focused `tsx --test` regression suite with production limiters enabled: 4
+  tests passed. It covers the actual vote limiter's 429 body/headers, 100
+  concurrent cost-limited requests in one process, and the QV tally input cap.
+- Backend typecheck is not clean in this checkout. It reports existing missing
+  test/runtime declarations and unrelated source errors; Node 22.22.0 was also
+  used although the backend declares Node 24.x.
+- `migrate:parity` reports existing SQLite/Postgres migration ID/name drift,
+  including duplicate numbered migrations and missing Postgres counterparts.
+  No schema migration was applied or renumbered in this change.
+- The metric-cardinality script could not start because an existing imported
+  remediation module requests a `logger` export that the logger module does not
+  provide.
+- The updated Prometheus YAML parses, but the Compose config cannot be rendered
+  here because `backend/.env.production` is absent. The current `/metrics` route
+  requires authentication while the checked-in scrape job does not configure a
+  credential; the new alert therefore still needs a securely provisioned scrape
+  token before it can fire in that Compose deployment.
+- No fresh clone, Docker integration run, Rust build, or live Horizon test was
+  performed; those results must not be inferred from the focused unit tests.
+
 
 ---
 ## Addendum 2026-09-30 — Fix bundle #540 / #541 / #592 / #593

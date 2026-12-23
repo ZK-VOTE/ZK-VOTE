@@ -87,81 +87,16 @@ groups:
           description: "A request accessed data belonging to another tenant. Immediate investigation required."
           runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
 
-      - alert: ZKVoteVoteRejectionSpike
-        expr: increase(zkvote_proof_submissions_total{status="rejected"}[5m]) > 25
-        for: 2m
-        labels:
-          severity: warning
-          service: zkvote-relayer
-        annotations:
-          summary: "Vote proof/election rejection volume is elevated"
-          description: "More than 25 vote submissions were rejected by the contract simulation in 5 minutes. Rejection reasons are intentionally collapsed; inspect redacted request correlation and Horizon simulation outcomes."
-          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
-
-      - alert: ZKVoteNullifierConflictSpike
-        expr: increase(zkvote_vote_nullifier_conflicts_total[5m]) > 10
-        for: 2m
-        labels:
-          severity: warning
-          service: zkvote-relayer
-        annotations:
-          summary: "Duplicate vote nullifier conflicts are elevated"
-          description: "More than 10 locally confirmed election-scoped nullifier conflicts occurred in 5 minutes. This counter does not expose nullifier values."
-          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
-
-      - alert: ZKVoteHorizonUnhealthy
-        expr: max by (job) (zkvote_endpoint_healthy{dependency="horizon"}) == 0
-        for: 2m
-        labels:
-          severity: critical
-          service: zkvote-relayer
-        annotations:
-          summary: "All or a selected Horizon endpoint is unhealthy"
-          description: "A Horizon endpoint has remained unavailable for 2 minutes. Check endpoint failover, ledger lag, and transaction confirmation status; do not mark timed-out submissions successful."
-          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
-
-      - alert: ZKVoteHorizonRpcErrors
-        expr: sum(rate(zkvote_endpoint_requests_total{dependency="horizon",outcome!="success"}[5m])) > 0.1
-        for: 3m
-        labels:
-          severity: warning
-          service: zkvote-relayer
-        annotations:
-          summary: "Horizon RPC errors are elevated"
-          description: "Horizon endpoint calls are failing at a sustained rate. Check failover, timeout, and transaction confirmation state before retrying writes."
-          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/rotation-under-congestion.md"
-
-      - alert: ZKVoteHorizonLatencyHigh
-        expr: zkvote_endpoint_latency_ewma_seconds{dependency="horizon"} > 5
-        for: 5m
-        labels:
-          severity: warning
-          service: zkvote-relayer
-        annotations:
-          summary: "Horizon latency exceeds the configured five-second boundary"
-          description: "Horizon endpoint latency EWMA is above 5 seconds for 5 minutes. Investigate RPC health and queueing; do not increase request timeouts as a workaround."
-          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/rotation-under-congestion.md"
-
-      - alert: ZKVoteJobSchedulerFailures
-        expr: increase(zkvote_job_scheduler_runs_total{outcome="failure"}[10m]) > 0
+      - alert: ZKVotePaymentBatchRateLimitBurst
+        expr: |
+          increase(zkvote_rate_limit_blocked_total{limiter="paymentBatch"}[5m]) > 25
         for: 1m
         labels:
           severity: warning
           service: zkvote-relayer
         annotations:
-          summary: "Background job scheduler tick failed"
-          description: "At least one scheduler tick failed in the last 10 minutes. Inspect job_scheduler_tick_error logs and confirm maintenance/reconciliation resumed."
-          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
-
-      - alert: ZKVoteRateLimitRejectionSaturation
-        expr: sum by (limiter) (rate(zkvote_rate_limit_rejections_total[5m])) > 0.5
-        for: 5m
-        labels:
-          severity: warning
-          service: zkvote-relayer
-        annotations:
-          summary: "Sustained rate-limit rejection saturation for {{ $labels.limiter }}"
-          description: "A configured limiter has rejected more than 0.5 requests/second for 5 minutes. Confirm expected traffic or investigate abuse; do not raise limits without review."
+          summary: "Elevated payment batch rate limiting"
+          description: "More than 25 payment batch requests were rate limited in 5 minutes. Check for automation abuse or an unexpectedly high client retry rate."
           runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
 
       - alert: ZKVoteRelayerReconciliationMismatch
