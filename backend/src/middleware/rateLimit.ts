@@ -5,7 +5,7 @@
  * Disabled in test mode (RELAYER_TEST_MODE=true) to allow test suite to run without rate limit interference.
  */
 
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import type {
   Store,
   ClientRateLimitInfo,
@@ -27,6 +27,7 @@ import {
 import { isCriticalRequest } from "../priority/priorityConfig.js";
 import {
   membershipRegistrationLimited,
+  rateLimitBlockedTotal,
   rate_limit_store_size,
   rateLimitRejectionsTotal,
 } from "../services/metrics.js";
@@ -259,7 +260,7 @@ function hashIp(ip: string | undefined): string {
  */
 const keyGenerator = (req: Express.Request): string =>
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  hashIp((req as any).ip || "");
+  hashIp(ipKeyGenerator((req as any).ip || ""));
 
 // ============================================
 // PER-ENDPOINT METRICS (#193)
@@ -284,6 +285,7 @@ function recordRequest(name: string): void {
 function recordBlocked(name: string): void {
   const entry = (rateLimitMetrics[name] ??= { total: 0, blocked: 0 });
   entry.blocked++;
+  rateLimitBlockedTotal.inc({ limiter: name });
 }
 
 export function updateRateLimitStoreMetric(now = Date.now()): number {
@@ -344,21 +346,11 @@ function withMetrics(name: string, limiter: RequestHandler): RequestHandler {
 }
 
 /**
- * Build a 429 handler that includes structured rate-limit info in the body
- * (limit/remaining/retryAfter/resetTime), on top of the standard headers
- * express-rate-limit already sets (RateLimit-*, X-RateLimit-*, Retry-After).
+ * Build a 429 response without quota counters or reset timing. Exact remaining
+ * counts and window boundaries are intentionally not exposed to callers.
  */
 function makeHandler(name: string, message: string) {
   return (req: Request, res: Response): void => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const info = (req as any).rateLimit as
-      | { limit: number; remaining: number; resetTime?: Date }
-      | undefined;
-    const resetTime = info?.resetTime;
-    const retryAfter = resetTime
-      ? Math.max(0, Math.ceil((resetTime.getTime() - Date.now()) / 1000))
-      : 60;
-
     recordBlocked(name);
     rateLimitRejectionsTotal.inc({
       limiter: METRIC_LIMITER_LABELS.has(name) ? name : "other",
@@ -368,21 +360,17 @@ function makeHandler(name: string, message: string) {
     res.status(429).json({
       error: message,
       limiter: name,
-      limit: info?.limit,
-      remaining: info?.remaining ?? 0,
-      retryAfter,
-      resetTime: resetTime ? resetTime.toISOString() : undefined,
     });
   };
 }
 
 /**
- * Shared header config: both the modern RateLimit-* (draft-6) headers and the
- * legacy X-RateLimit-* headers are sent, since API consumers may expect either.
+ * Suppress exact counters and reset times in both modern and legacy rate-limit
+ * headers. Clients receive a stable 429 body but no remaining-quota oracle.
  */
 const headerOptions = {
-  standardHeaders: true as const,
-  legacyHeaders: true,
+  standardHeaders: false as const,
+  legacyHeaders: false,
 };
 
 /**
@@ -406,38 +394,24 @@ const walletKeyGenerator = (req: Express.Request): string => {
  *
  * NOTE (#131): this and every limiter below use express-rate-limit's default
  * in-memory MemoryStore (or ClusterRateLimitStore when RELAYER_CLUSTER is
- * enabled, which only shares state across worker processes on the *same*
- * host). Neither is a true distributed store: when the backend runs as
- * multiple separate instances behind a load balancer (e.g. Fly.io scaling
- * across machines), each instance still counts independently, so the
- * effective limit is multiplied by the instance count. Fixing that requires
- * a shared external store (e.g. Redis via `rate-limit-redis`), which is a
- * new runtime dependency and real infra work — intentionally out of scope
- * for this pass. What's included here instead: both limiters now emit the
- * standard `RateLimit-*` headers plus the legacy `X-RateLimit-Remaining` /
- * `X-RateLimit-Reset` headers (previously only some limiters set the legacy
- * form), so clients can see and react to their remaining budget regardless
- * of which store ends up backing this later.
+ * enabled, which only shares state across worker processes on the same host).
+ * Neither is a true distributed store across separately scaled instances.
+ * Quota headers are disabled so exact remaining counts and window timing are
+ * not exposed to callers.
  */
 export const walletRateLimiter = isTestMode
   ? noopMiddleware
-  : withMetrics(
-      "wallet",
-      failClosedOnStoreError(
-      rateLimit({
-        windowMs: 60 * 1000,
-        max: 5,
-        message: {
-          error:
-            "Too many proof submissions for this wallet address, please try again later",
-        },
-        standardHeaders: true,
-        legacyHeaders: true,
-        keyGenerator: walletKeyGenerator,
-        store: getSecureStore("wallet", 5),
-      }),
-      ),
-    );
+  : rateLimit({
+      windowMs: 60 * 1000,
+      max: 5,
+      message: {
+        error:
+          "Too many proof submissions for this wallet address, please try again later",
+      },
+      standardHeaders: false,
+      legacyHeaders: false,
+      keyGenerator: walletKeyGenerator,
+    });
 
 /**
  * Rate limiter for vote submissions
@@ -572,17 +546,14 @@ export const graduatedSlowDown = isTestMode
  */
 export const claimLimiter = isTestMode
   ? noopMiddleware
-  : failClosedOnStoreError(
-      rateLimit({
-        windowMs: 60 * 1000, // 1 minute
-        max: 10,
-        message: { error: "Too many claim requests, please try again later" },
-        standardHeaders: true,
-        legacyHeaders: false,
-        keyGenerator: walletKeyGenerator,
-        store: getSecureStore("claim", 10),
-      }),
-    );
+  : rateLimit({
+      windowMs: 60 * 1000, // 1 minute
+      max: 10,
+      message: { error: "Too many claim requests, please try again later" },
+      standardHeaders: false,
+      legacyHeaders: false,
+      keyGenerator: walletKeyGenerator,
+    });
 
 /**
  * Rate limiter for blind signature issuance (end-to-end RSA blind-signature
@@ -593,19 +564,16 @@ export const claimLimiter = isTestMode
  */
 export const blindSignLimiter = isTestMode
   ? noopMiddleware
-  : failClosedOnStoreError(
-        rateLimit({
-          windowMs: 60 * 1000, // 1 minute
-          max: 5,
-          message: {
-            error: "Too many blind signature requests, please try again later",
-          },
-          store: getSecureStore("blindSign", 5),
-          standardHeaders: true,
-          legacyHeaders: false,
-          keyGenerator: walletKeyGenerator,
-        }),
-      );
+  : rateLimit({
+      windowMs: 60 * 1000, // 1 minute
+      max: 5,
+      message: {
+        error: "Too many blind signature requests, please try again later",
+      },
+      standardHeaders: false,
+      legacyHeaders: false,
+      keyGenerator: walletKeyGenerator,
+    });
 
 // ============================================
 // PER-MEMBER RATE LIMITING (#371)
@@ -620,10 +588,11 @@ const memberKeyGenerator = (req: Express.Request): string => {
   const member =
     (req as any).body?.caller ||
     (req as any).body?.walletAddress ||
-    (req as any).headers?.["x-wallet-address"] ||
-    (req as any).ip ||
-    "";
-  return crypto.createHash("sha256").update(String(member)).digest("hex");
+    (req as any).headers?.["x-wallet-address"];
+  const key = member
+    ? String(member)
+    : ipKeyGenerator((req as any).ip || "");
+  return crypto.createHash("sha256").update(key).digest("hex");
 };
 
 interface PerMemberLimiterOptions {
@@ -755,21 +724,13 @@ export function costBasedLimiter(opts: {
         // Check if over limit
         if (entry.cost > opts.maxCost) {
           recordBlocked(opts.name);
-          const retryAfter = Math.ceil((entry.resetTime - Date.now()) / 1000);
           log("warn", "cost_rate_limit_exceeded", {
             limiter: opts.name,
             path: req.path,
-            cost: entry.cost,
-            maxCost: opts.maxCost,
           });
 
           res.status(429).json({
             error: opts.message,
-            limiter: opts.name,
-            cost: entry.cost,
-            maxCost: opts.maxCost,
-            retryAfter,
-            resetTime: new Date(entry.resetTime).toISOString(),
           });
           return true; // Blocked
         }
