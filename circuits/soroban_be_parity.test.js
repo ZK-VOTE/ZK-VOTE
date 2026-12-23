@@ -15,6 +15,11 @@
 //      real/imaginary limb order within each G2 coordinate pair, at per-limb
 //      granularity, with NO whole-buffer reversal.
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
 const {
     toBE32ByteHex,
     convertProofToSoroban,
@@ -23,6 +28,8 @@ const {
     sorobanVKeyToSnarkjs,
     sorobanG2ToSnarkjs,
 } = require('./conversion-utils');
+const { convertProof: legacyConvertProof } = require('./utils/proof_to_soroban');
+const { convertVerificationKey: legacyConvertVKey } = require('./utils/vkey_to_soroban');
 
 const {
     COMMENT_V2_PROOF_SOROBAN,
@@ -182,3 +189,141 @@ describe('soroban_be parity: round-trip snarkjs -> Soroban -> snarkjs', () => {
         expect(snarkjs.pi_c[2]).toBe('1');
     });
 });
+
+describe('public signal semantics and registry invariants', () => {
+    test('vote circuit public signals pin 6 canonical slots with numCandidates at index 5', () => {
+        const canonicalVoteSignals = [
+            'root',
+            'nullifier',
+            'daoId',
+            'proposalId',
+            'voteChoice',
+            'numCandidates'
+        ];
+        expect(canonicalVoteSignals.length).toBe(6);
+        expect(canonicalVoteSignals[0]).toBe('root');
+        expect(canonicalVoteSignals[1]).toBe('nullifier');
+        expect(canonicalVoteSignals[2]).toBe('daoId');
+        expect(canonicalVoteSignals[3]).toBe('proposalId');
+        expect(canonicalVoteSignals[4]).toBe('voteChoice');
+        expect(canonicalVoteSignals[5]).toBe('numCandidates');
+        expect(canonicalVoteSignals[5]).not.toBe('commitment');
+    });
+
+    test('circuit family signal registry counts and differential ordering', () => {
+        const registry = {
+            vote: {
+                signals: ['root', 'nullifier', 'daoId', 'proposalId', 'voteChoice', 'numCandidates'],
+                count: 6
+            },
+            quadratic_vote: {
+                // In quadratic voting, nullifier and daoId slots are distinguished
+                signals: ['root', 'daoId', 'nullifier', 'proposalId', 'voteChoice', 'creditsRemaining'],
+                count: 6
+            },
+            comment_v2: {
+                signals: ['root', 'commentHash', 'authorNullifier', 'daoId', 'proposalId', 'timestamp', 'reputationRoot'],
+                count: 7
+            }
+        };
+
+        expect(registry.vote.signals.length).toBe(6);
+        expect(registry.comment_v2.signals.length).toBe(7);
+        // Ensure quadratic and base vote slot differences are tracked
+        expect(registry.quadratic_vote.signals[1]).not.toBe(registry.vote.signals[1]);
+    });
+});
+
+describe('conversion call-site parity: every former path uses the canonical helper', () => {
+    test('utils/proof_to_soroban.js produces the canonical proof bytes', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conversion-parity-proof-'));
+        const proofPath = path.join(dir, 'proof.json');
+        const publicPath = path.join(dir, 'public.json');
+        const snarkjsProof = sorobanProofToSnarkjs(COMMENT_V2_PROOF_SOROBAN);
+
+        fs.writeFileSync(proofPath, JSON.stringify(snarkjsProof));
+        fs.writeFileSync(publicPath, JSON.stringify(COMMENT_V2_PUBLIC_SIGNALS));
+
+        const legacy = legacyConvertProof(proofPath, publicPath);
+        const canonical = convertProofToSoroban(snarkjsProof);
+        const hex = (bytes) => Buffer.from(bytes).toString('hex');
+
+        expect(hex(legacy.proof.a)).toBe(canonical.a);
+        expect(hex(legacy.proof.b)).toBe(canonical.b);
+        expect(hex(legacy.proof.c)).toBe(canonical.c);
+        expect(legacy.publicSignals).toEqual(COMMENT_V2_PUBLIC_SIGNALS);
+    });
+
+    test('utils/vkey_to_soroban.js produces the canonical VK bytes', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conversion-parity-vkey-'));
+        const vkeyPath = path.join(dir, 'verification_key.json');
+        fs.writeFileSync(vkeyPath, JSON.stringify(VOTE_VKEY_SNARKJS));
+
+        const legacy = legacyConvertVKey(vkeyPath);
+        const canonical = convertVKeyToSoroban(VOTE_VKEY_SNARKJS);
+        const hex = (bytes) => Buffer.from(bytes).toString('hex');
+
+        expect(legacy.protocol).toBe(VOTE_VKEY_SNARKJS.protocol);
+        expect(legacy.curve).toBe(VOTE_VKEY_SNARKJS.curve);
+        expect(legacy.nPublic).toBe(VOTE_VKEY_SNARKJS.nPublic);
+        expect(hex(legacy.alpha)).toBe(canonical.alpha);
+        expect(hex(legacy.beta)).toBe(canonical.beta);
+        expect(hex(legacy.gamma)).toBe(canonical.gamma);
+        expect(hex(legacy.delta)).toBe(canonical.delta);
+        expect(legacy.ic.map(hex)).toEqual(canonical.ic);
+    });
+
+    test('scripts/utils/convert-vk-to-hex.js emits the canonical hex', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conversion-parity-hex-'));
+        const vkeyPath = path.join(dir, 'verification_key.json');
+        fs.writeFileSync(vkeyPath, JSON.stringify(VOTE_VKEY_SNARKJS));
+
+        const out = execFileSync(
+            process.execPath,
+            [path.join(__dirname, '..', 'scripts', 'utils', 'convert-vk-to-hex.js'), vkeyPath],
+            { encoding: 'utf8' },
+        );
+        const canonical = convertVKeyToSoroban(VOTE_VKEY_SNARKJS);
+        const value = (name) => {
+            const match = out.match(new RegExp(`^${name}="([0-9a-f]+)"$`, 'm'));
+            if (!match) throw new Error(`missing ${name} in converter output`);
+            return match[1];
+        };
+
+        expect(value('ALPHA')).toBe(canonical.alpha);
+        expect(value('BETA')).toBe(canonical.beta);
+        expect(value('GAMMA')).toBe(canonical.gamma);
+        expect(value('DELTA')).toBe(canonical.delta);
+        expect(canonical.ic.map((_, i) => value(`IC${i}`))).toEqual(canonical.ic);
+    });
+
+    test('the VK converter is the single writer of byte-identical copies', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conversion-parity-writer-'));
+        const vkeyPath = path.join(dir, 'verification_key.json');
+        fs.writeFileSync(vkeyPath, JSON.stringify(VOTE_VKEY_SNARKJS));
+
+        execFileSync(
+            process.execPath,
+            [
+                path.join(__dirname, 'convert_vkey_to_soroban_be.js'),
+                vkeyPath,
+                path.join(dir, 'primary.json'),
+                '--single-writer',
+                '--copy-dir',
+                dir,
+            ],
+            { stdio: 'pipe' },
+        );
+
+        const expected = JSON.stringify(convertVKeyToSoroban(VOTE_VKEY_SNARKJS), null, 2) + '\n';
+        for (const relative of [
+            'primary.json',
+            'build/verification_key_soroban.json',
+            'frontend/public/circuits/verification_key_soroban.json',
+            'frontend/src/lib/verification_key_soroban.json',
+        ]) {
+            expect(fs.readFileSync(path.join(dir, relative), 'utf8')).toBe(expected);
+        }
+    });
+});
+

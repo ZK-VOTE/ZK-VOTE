@@ -20,6 +20,9 @@ use membership_sbt::MembershipSbtClient;
 use membership_tree::MembershipTreeClient;
 use voting::{Proof, VerificationKey, VoteMode, VotingClient};
 
+// `set_vk` needs an MPC attestation source; without one it panics before
+// the test asserts anything. See zkvote_integration_tests::test_support.
+use zkvote_integration_tests::test_support::attach_transcript_registry;
 fn hex_to_bytes<const N: usize>(env: &Env, hex: &str) -> BytesN<N> {
     let bytes = hex::decode(hex).expect("invalid hex");
     assert_eq!(bytes.len(), N, "hex string wrong length");
@@ -119,7 +122,10 @@ fn test_pairing_security_boundary() {
     let admin = Address::generate(&env);
 
     println!("Deploying contracts...\n");
-    let registry_address = env.register(dao_registry::DaoRegistry, ());
+    let registry_address = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let registry_client = DaoRegistryClient::new(&env, &registry_address);
 
     let sbt_address = env.register(membership_sbt::MembershipSbt, (registry_address.clone(),));
@@ -129,6 +135,8 @@ fn test_pairing_security_boundary() {
         membership_tree::MembershipTree,
         (sbt_address.clone(), registry_address.clone()),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_address)
+        .set_storage_writer(&2, &tree_address);
     let tree_client = MembershipTreeClient::new(&env, &tree_address);
 
     let voting_address = env.register(
@@ -139,6 +147,11 @@ fn test_pairing_security_boundary() {
             admin.clone(),
         ),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_address)
+        .set_storage_writer(&1, &voting_address);
+
+    // Attestation source for `set_vk` (see test_support module docs).
+    attach_transcript_registry(env.clone(), &voting_address);
     let voting_client = VotingClient::new(&env, &voting_address);
 
     println!("Creating DAO...\n");

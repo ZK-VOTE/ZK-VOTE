@@ -1,3 +1,4 @@
+import { Buffer } from "buffer";
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { getZkVoteClient } from "../lib/client";
@@ -347,6 +348,9 @@ export default function DAODashboard({
   const handleCreateProposal = async (data: {
     title: string;
     contentCid: string;
+    daRoot: string;
+    namespace: string;
+    contentHash: string;
     voteMode: "fixed" | "trailing";
     deadlineSeconds: number;
   }) => {
@@ -363,7 +367,7 @@ export default function DAODashboard({
         endTime = BigInt(Math.floor(Date.now() / 1000) + data.deadlineSeconds);
       }
 
-      const tx = await clients.voting.create_proposal({
+      const tx = await clients.voting.create_proposal_with_da({
         dao_id: BigInt(daoId),
         title: data.title,
         content_cid: data.contentCid,
@@ -373,6 +377,9 @@ export default function DAODashboard({
           tag: data.voteMode === "fixed" ? "Fixed" : "Trailing",
           values: void 0,
         },
+        da_root: Buffer.from(data.daRoot, "hex"),
+        namespace: Buffer.from(data.namespace, "hex"),
+        content_hash: Buffer.from(data.contentHash, "hex"),
       });
 
       if (!kit) {

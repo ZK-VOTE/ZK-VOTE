@@ -1,22 +1,35 @@
 # zkvote-backend — hardened multi-stage build.
 # Built ON the box from /opt/apps/zkvote/backend. Frontend is on Pages.
+#
+# Known limitation (#507): this build is pinned (package-lock.json / Cargo.lock)
+# but not yet SLSA-provenance-attested or independently verified reproducible —
+# that needs a dedicated CI pipeline (sigstore signing, SBOM generation/attestation,
+# a from-scratch rebuild-and-diff check), which is out of scope for a single PR.
 
 # ---- builder ----
-FROM node:22-bookworm-slim AS builder
-# python3 + build-essential: only used if better-sqlite3 has no prebuilt for
-# this platform. Discarded with the builder stage either way.
+# Match the repository's Node 24.x package engines and .nvmrc. Builder and
+# runtime must stay on the same major ABI for better-sqlite3 and sharp.
+FROM node:24-bookworm-slim AS builder
+# python3 + build-essential: required to rebuild better-sqlite3/sharp from
+# source for the selected Node ABI. Discarded with the builder stage either way.
 RUN apt-get update && apt-get install -y --no-install-recommends python3 build-essential \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
+# Rebuild native modules for the selected Node ABI even when the layer cache holds
+# Node 20-compiled artifacts.
+RUN npm rebuild better-sqlite3 --build-from-source && npm rebuild sharp --build-from-source || true
 COPY . .
 RUN npm run build
 # prune dev dependencies (native modules already compiled in npm ci above)
 RUN npm prune --omit=dev
+# Smoke test the native ABI before shipping the layer: fails the build instead
+# of degrading /health at runtime on Fly.
+RUN node -e "require('better-sqlite3'); console.log('better-sqlite3 ABI ok:', process.versions.modules)"
 
 # ---- runner ----
-FROM node:22-bookworm-slim AS runner
+FROM node:24-bookworm-slim AS runner
 ENV NODE_ENV=production PORT=8080
 WORKDIR /app
 COPY --from=builder --chown=node:node /app /app
@@ -24,4 +37,4 @@ COPY --from=builder --chown=node:node /app /app
 RUN mkdir -p /app/data && chown node:node /app/data
 USER node
 EXPOSE 8080
-CMD ["node", "dist/index.js"]
+CMD ["sh", "-c", "node dist/migrations/run.js && node dist/index.js"]

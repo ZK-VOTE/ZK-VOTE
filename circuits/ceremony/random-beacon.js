@@ -31,7 +31,6 @@ async function fetchBitcoinBlockHash(blockHeight) {
   );
   if (!response.ok) {
     throw new Error(`Bitcoin beacon provider returned HTTP ${response.status}`);
-  }
   const data = await response.json();
   const block = data?.blocks?.find((candidate) => candidate.main_chain === true)
     || data?.blocks?.[0];
@@ -56,7 +55,7 @@ async function resolvePinnedBeaconHash(customBeaconHash, blockHeight) {
 /**
  * Apply random beacon to the final contribution zkey
  */
-async function applyBeacon(transcriptDir, customBeaconHash, numIterations = 10) {
+async function applyBeacon(transcriptDir, customBeaconHash, numIterations = 10, allowSystemEntropy = false) {
   const stateFile = path.join(transcriptDir, "coordinator-state.json");
   let state = {};
   if (fs.existsSync(stateFile)) {
@@ -113,7 +112,9 @@ async function applyBeacon(transcriptDir, customBeaconHash, numIterations = 10) 
   state.finalZkeyHash = finalFileHash;
   state.completedAt = Date.now();
 
-  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+  const tempStateFile = `${stateFile}.tmp`;
+  fs.writeFileSync(tempStateFile, JSON.stringify(state, null, 2));
+  fs.renameSync(tempStateFile, stateFile);
 
   console.log("✓ Random beacon successfully applied!");
   console.log(`  Final zkey SHA-256: ${finalFileHash}`);
@@ -130,12 +131,14 @@ program
   .option("--dir <path>", "Transcript directory", "./transcript")
   .option("--beacon <hash>", "Custom beacon hash (e.g. BTC block hash)")
   .option("--iter <number>", "Number of iterations (exponent)", 10)
+  .option("--allow-system-entropy", "Explicitly allow local entropy fallback if external sources fail")
   .action(async (options) => {
     try {
       await applyBeacon(
         path.resolve(options.dir),
         options.beacon,
-        parseInt(options.iter, 10)
+        parseInt(options.iter, 10),
+        Boolean(options.allowSystemEntropy)
       );
     } catch (err) {
       console.error("✗ Failed to apply random beacon:", err.message);

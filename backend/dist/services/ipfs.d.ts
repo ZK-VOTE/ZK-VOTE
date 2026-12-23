@@ -6,6 +6,8 @@
  * Integrates with the Pin Manager for backup, redundancy, and verification.
  */
 import { type MonitorStatus } from "./ipfs-monitor.js";
+export declare function assertSbtMetadataSafe(input: string): void;
+export declare function sanitizeSbtUri(uri: string): string;
 export interface PinResult {
     cid: string;
     size: number;

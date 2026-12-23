@@ -7,6 +7,15 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import type { Event, EventInput, EventQueryOptions, DbStatus } from "./db.js";
 import { type RelayReplayFixture } from "./replay.js";
+/** Parsed event from the chain */
+interface ParsedEvent {
+    type: string;
+    daoId: number | null;
+    data: Record<string, unknown>;
+    ledger: number;
+    txHash: string | null;
+    timestamp: string;
+}
 /** Indexer status response */
 export interface IndexerStatus extends DbStatus {
     isRunning: boolean;
@@ -33,6 +42,27 @@ export interface EventsResult {
     total: number;
 }
 export type { Event, EventQueryOptions };
+/**
+ * Parse contract event data from Soroban RPC
+ */
+export declare function parseEventData(event: {
+    topic?: StellarSdk.xdr.ScVal[];
+    value?: StellarSdk.xdr.ScVal;
+    ledger?: number;
+    txHash?: string;
+}): ParsedEvent | null;
+/**
+ * Fetch *every* event for `contractId` in `[startLedger, endLedger]` (#562).
+ *
+ * A single `getEvents` call returns at most `EVENTS_PAGE_LIMIT` events. The
+ * previous single call silently dropped anything past the first page while
+ * the watermark still advanced past those ledgers, so busy windows lost
+ * events permanently. Follow the response cursor until a short page, and
+ * drop anything past `endLedger` (cursor pages aren't bounded by it).
+ */
+export declare function fetchContractEvents(server: StellarSdk.rpc.Server, contractId: string, startLedger: number, endLedger: number, signal: AbortSignal): Promise<{
+    events: StellarSdk.rpc.Api.EventResponse[];
+}>;
 /**
  * The replay fixture for the most recently captured poll cycle, or `null`
  * when capture is disabled or no cycle has completed yet.

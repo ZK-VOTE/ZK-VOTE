@@ -1,16 +1,21 @@
-// @ts-nocheck
 /**
- * Environment Configuration
+ * Environment Configuration — runtime view of the single schema (#1078).
  *
- * Centralizes all environment variables and configuration.
- * Secrets can be retrieved dynamically via the SecretManager
- * for runtime fetch from Vault or Fly.io secrets.
+ * All environment variables are declared exactly once, in
+ * `src/config-schema.ts` (`envSchema`, aliased `configSchema`). This module
+ * loads dotenv files, parses that schema fail-fast (SPIKE-130), and derives the
+ * frozen `config` object consumed by the rest of the backend. Startup-profile
+ * helpers are owned by the schema module and re-exported here for backwards
+ * compatibility with existing import sites.
  */
 import dotenv from "dotenv";
 import os from "node:os";
 import fs from "fs";
 import path from "path";
 import { z } from "zod";
+import { resolveStartupProfile, STARTUP_PROFILES, } from "./config-schema.js";
+// Re-exported for the historical import sites (composition root, scripts).
+export { envSchema, resolveStartupProfile, STARTUP_PROFILES, configSchema, maskSecrets, detectConfigChanges, isHotReloadable, applyHotReload, } from "./config-schema.js";
 const nodeEnv = process.env.NODE_ENV || "development";
 // Load environment variables in order of priority (highest to lowest)
 // 1. Existing process.env variables (dotenv doesn't override by default)
@@ -32,10 +37,36 @@ for (const file of envFiles) {
 }
 // Fallback in case none existed
 dotenv.config();
+function parseOptionalBoolean(value) {
+    return value === undefined ? undefined : value === "true";
+}
 // ============================================
 // ENVIRONMENT SCHEMA (ZOD VALIDATION)
 // ============================================
-const envSchema = z.object({
+function urlListSchema(name) {
+    return z
+        .string()
+        .optional()
+        .refine((value) => !value ||
+        value
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .every((s) => z.string().url().safeParse(s).success), `${name} must be a comma-separated list of URLs`);
+}
+/** Merge singular + plural URL env vars into a de-duplicated pool. */
+function urlPool(fallback, ...values) {
+    const urls = values
+        .flatMap((v) => (v ? v.split(",") : []))
+        .map((s) => s.trim())
+        .filter(Boolean);
+    return urls.length > 0 ? Array.from(new Set(urls)) : [fallback];
+}
+const legacyEnvSchema = z.object({
+    STARTUP_PROFILE: z.enum(STARTUP_PROFILES).default("all"),
+    ENABLE_RELAYER: z.enum(["true", "false"]).optional(),
+    ENABLE_INDEXER: z.enum(["true", "false"]).optional(),
+    ENABLE_API: z.enum(["true", "false"]).optional(),
     NODE_ENV: z
         .enum(["development", "production", "test"])
         .default("development"),
@@ -61,11 +92,41 @@ const envSchema = z.object({
         .enum(["true", "false"])
         .default("true")
         .transform((v) => v !== "false"),
+    // Relayer key lifecycle (#746)
+    // Notification delivery (ZV-037 / #886). Every provider is optional: an
+    // unconfigured channel is simply not offered, and nothing is sent.
+    NOTIFY_EMAIL_RELAY_URL: z.string().url().optional(),
+    NOTIFY_EMAIL_RELAY_TOKEN: z.string().min(1).optional(),
+    NOTIFY_EMAIL_FROM: z.string().min(3).default("ZK-VOTE <no-reply@zkvote.local>"),
+    NOTIFY_VAPID_PUBLIC_KEY: z.string().min(1).optional(),
+    NOTIFY_VAPID_PRIVATE_KEY: z.string().min(1).optional(),
+    NOTIFY_VAPID_SUBJECT: z.string().min(1).default("mailto:ops@zkvote.local"),
+    NOTIFY_PUBLIC_URL: z.string().url().default("http://localhost:3000"),
+    NOTIFY_SUBSCRIPTION_TTL_DAYS: z.coerce.number().int().positive().default(180),
+    NOTIFY_BATCH_SIZE: z.coerce.number().int().positive().max(500).default(50),
+    NOTIFY_MAX_ATTEMPTS: z.coerce.number().int().positive().max(20).default(5),
+    RELAYER_ROTATION_DRAIN_WINDOW_MS: z.coerce.number().int().min(0).default(300000),
+    RELAYER_ROTATION_MIN_FUNDING_XLM: z.coerce.number().min(0).default(10),
+    RELAYER_KEY_MAX_AGE_DAYS: z.coerce.number().positive().default(90),
+    RELAYER_COMPROMISE_SLO_SECONDS: z.coerce.number().positive().default(300),
+    RELAYER_COMPROMISE_COOLDOWN_MS: z.coerce.number().int().min(0).default(600000),
+    RELAYER_SWEEP_SAFE_ACCOUNT: z
+        .string()
+        .regex(/^G[A-Z2-7]{55}$/, "RELAYER_SWEEP_SAFE_ACCOUNT must be a Stellar G... account")
+        .optional(),
+    RELAYER_SIGNING_TIERS_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((v) => v !== "false"),
+    RELAYER_TIER_LIMITS: z.string().optional(),
+    RELAYER_COSIGNER_KEYS: z.string().optional(),
+    RELAYER_BREAK_GLASS_SECRET: z.string().min(32).optional(),
     FRIENDBOT_URL: z.string().url().optional(),
     RELAYER_SIGNER_TYPE: z
-        .enum(["local", "aws_kms", "gcp_kms", "pkcs11"])
+        .enum(["local", "aws_kms", "gcp_kms", "pkcs11", "threshold"])
         .default("local"),
     RELAYER_PUBLIC_KEY: z.string().optional(),
+    RELAYER_THRESHOLD_PARTICIPANTS: z.string().optional(),
     KMS_KEY_ID: z.string().optional(),
     KMS_REGION: z.string().optional(),
     KMS_PROVIDER: z.string().optional(),
@@ -101,6 +162,17 @@ const envSchema = z.object({
     BRIDGE_CONTRACT_ID: z.string().min(1).optional(),
     /** Path to bridge circuit verification_key.json used by POST /bridge/vote */
     BRIDGE_VKEY_PATH: z.string().min(1).optional(),
+    // EVM side of the bridge relayer (ZV-038 / #887). The relay loop runs only
+    // when both the RPC URL and the Bridge.sol address are set.
+    BRIDGE_EVM_RPC_URL: z.string().url().optional(),
+    BRIDGE_EVM_CONTRACT_ADDRESS: z
+        .string()
+        .regex(/^0x[0-9a-fA-F]{40}$/, "must be a 0x-prefixed 20-byte address")
+        .optional(),
+    BRIDGE_EVM_CONFIRMATIONS: z.coerce.number().int().min(0).default(12),
+    BRIDGE_EVM_START_BLOCK: z.coerce.number().int().min(0).default(0),
+    BRIDGE_EVM_MAX_BLOCK_RANGE: z.coerce.number().int().positive().default(2000),
+    BRIDGE_RELAY_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
     /** Salt mixed into IP hashes so truncated SHA-256 is not rainbow-tableable */
     IP_HASH_SALT: z.string().default(""),
     CIRCUIT_REGISTRY_CONTRACT_ID: z.string().min(1).optional(),
@@ -111,7 +183,24 @@ const envSchema = z.object({
     HORIZON_URL: z.string().url().optional(),
     ANCHOR_USDC_URL: z.string().url().optional(),
     ANCHOR_EURC_URL: z.string().url().optional(),
+    // Endpoint pools (#745): comma-separated, tried in health-weighted order.
+    // The singular *_URL stays the first member for backward compatibility.
+    HORIZON_URLS: urlListSchema("HORIZON_URLS"),
+    ANCHOR_USDC_URLS: urlListSchema("ANCHOR_USDC_URLS"),
+    ANCHOR_EURC_URLS: urlListSchema("ANCHOR_EURC_URLS"),
+    ENDPOINT_MAX_FINALITY_LAG_LEDGERS: z.coerce.number().int().min(0).default(5),
+    ENDPOINT_HEALTH_INTERVAL_MS: z.coerce.number().int().positive().default(15000),
+    ENDPOINT_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
+    ENDPOINT_RETRY_MAX_ATTEMPTS: z.coerce.number().int().min(1).default(3),
+    ENDPOINT_RETRY_BASE_MS: z.coerce.number().int().positive().default(200),
+    ENDPOINT_RETRY_MAX_MS: z.coerce.number().int().positive().default(5000),
+    ENDPOINT_RETRY_BUDGET_RATIO: z.coerce.number().min(0).max(1).default(0.2),
+    ENDPOINT_ARBITRATION_QUORUM: z.coerce.number().int().min(1).default(2),
     SOROSWAP_API: z.string().url().optional(),
+    SOROSWAP_CONTRACT_ID: z
+        .string()
+        .regex(/^C[A-Z2-7]{55}$/, "SOROSWAP_CONTRACT_ID must be a Stellar C... contract id")
+        .optional(),
     VOTING_VK_VERSION: z.coerce.number().int().optional(),
     CORS_ORIGIN: z.string().optional(),
     CORS_ORIGINS: z.string().optional(),
@@ -125,6 +214,12 @@ const envSchema = z.object({
         .default("true")
         .transform((v) => v !== "false"),
     STRIP_REQUEST_BODIES: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    // Reject /vote without a wallet-session binding (#750). Off by default so
+    // the backend can ship before the frontend that sends it.
+    VOTE_SESSION_REQUIRED: z
         .enum(["true", "false"])
         .default("false")
         .transform((v) => v === "true"),
@@ -243,6 +338,7 @@ const envSchema = z.object({
     BACKUP_RETENTION_COUNT: z.coerce.number().int().positive().default(10),
     ARCHIVAL_AGE_DAYS: z.coerce.number().int().positive().default(90),
     ARCHIVAL_INTERVAL_MS: z.coerce.number().int().positive().default(86400000),
+    ARCHIVE_RETENTION_DAYS: z.coerce.number().int().positive().default(365),
     AUDIT_LOG_RETENTION_DAYS: z.coerce.number().int().positive().default(90),
     AUDIT_LOG_ROTATION_INTERVAL_MS: z.coerce
         .number()
@@ -250,6 +346,9 @@ const envSchema = z.object({
         .positive()
         .default(86400000),
     AUDIT_LOG_ARCHIVE_DIR: z.string().default("./data/audit-archive"),
+    // Dedicated Stellar account that publishes audit chain heads (#1098).
+    AUDIT_ANCHOR_SECRET_KEY: z.string().optional(),
+    AUDIT_ANCHOR_INTERVAL_MS: z.coerce.number().int().positive().default(3600000),
     MAX_PROOF_AGE_SECONDS: z.coerce.number().int().positive().default(300),
     REQUIRE_CLIENT_CERT: z
         .enum(["true", "false"])
@@ -261,6 +360,20 @@ const envSchema = z.object({
         .int()
         .positive()
         .default(60000),
+    // Shared (cross-replica) token-bucket limiter. A signed membership token is
+    // keyed by HMAC of this secret; without it, IP is only a weak fallback.
+    RATE_LIMIT_TOKEN_HMAC_SECRET: z.string().min(16).optional(),
+    RATE_LIMIT_OVERRIDES_JSON: z.string().optional(),
+    RATE_LIMIT_STORE: z.enum(["memory", "database"]).default("memory"),
+    // DAO factory saga: real transaction-status polling (no simulated sleeps).
+    FACTORY_CONTRACT_ID: z.string().optional(),
+    FACTORY_TX_POLL_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
+    FACTORY_TX_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(1_000),
+    // Fail closed: mock VK fallbacks are rejected unless explicitly enabled.
+    CIRCUIT_REGISTRY_ALLOW_MOCK: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
     RELAYER_PUBLIC_KEY: z.string().default(""),
     MAX_SPONSORED_FEE_STROOPS: z.coerce
         .number()
@@ -315,6 +428,13 @@ const envSchema = z.object({
         .default("false")
         .transform((v) => v === "true"),
     DB_DUAL_WRITE_URL: z.string().optional(),
+    DB_DUAL_WRITE_STRICT: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((v) => v === "true"),
+    // `repository` routes hot-path writes through the Kysely repository layer;
+    // `legacy` keeps the historical raw prepares until parity is proven.
+    DB_WRITE_CUTOVER: z.enum(["legacy", "repository"]).default("legacy"),
     DB_BUSY_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
     DB_CHECKPOINT_INTERVAL_MS: z.coerce.number().int().positive().default(60000),
     DB_CHECKPOINT_TRANSACTION_COUNT: z.coerce
@@ -405,7 +525,7 @@ const envSchema = z.object({
     QUOTA_OVERAGE_JSON: z.string().optional(),
 });
 function validateBootEnv() {
-    const parseResult = envSchema.safeParse(process.env);
+    const parseResult = legacyEnvSchema.safeParse(process.env);
     if (!parseResult.success) {
         const errors = parseResult.error.issues.map((issue) => {
             const field = issue.path.join(".");
@@ -425,6 +545,13 @@ function validateBootEnv() {
 }
 // Validate environment on module load
 const validatedEnv = validateBootEnv();
+/** Role flags derived from STARTUP_PROFILE + explicit ENABLE_* overrides. */
+const resolvedStartupProfile = resolveStartupProfile({
+    profile: validatedEnv.STARTUP_PROFILE,
+    enableRelayer: parseOptionalBoolean(validatedEnv.ENABLE_RELAYER),
+    enableIndexer: parseOptionalBoolean(validatedEnv.ENABLE_INDEXER),
+    enableApi: parseOptionalBoolean(validatedEnv.ENABLE_API),
+});
 // ============================================
 // VALIDATION HELPERS
 // ============================================
@@ -448,6 +575,12 @@ export function isValidContractId(contractId) {
 export const config = {
     // Environment
     NODE_ENV: validatedEnv.NODE_ENV,
+    // Startup profile (#358 follow-up). `all` keeps legacy behaviour: relayer,
+    // indexer and API are all started in a single process.
+    startupProfile: resolvedStartupProfile.profile,
+    enableRelayer: resolvedStartupProfile.enableRelayer,
+    enableIndexer: resolvedStartupProfile.enableIndexer,
+    enableApi: resolvedStartupProfile.enableApi,
     // Server
     port: validatedEnv.PORT,
     otelExporterOtlpEndpoint: validatedEnv.OTEL_EXPORTER_OTLP_ENDPOINT,
@@ -480,13 +613,26 @@ export const config = {
     relayerSecondaryPublicKey: validatedEnv.RELAYER_SECONDARY_PUBLIC_KEY,
     relayerMinBalanceXlm: validatedEnv.RELAYER_MIN_BALANCE_XLM,
     relayerAutoRotateLowBalance: validatedEnv.RELAYER_AUTO_ROTATE_LOW_BALANCE,
+    // Relayer key lifecycle (#746)
+    relayerRotationDrainWindowMs: validatedEnv.RELAYER_ROTATION_DRAIN_WINDOW_MS,
+    relayerRotationMinFundingXlm: validatedEnv.RELAYER_ROTATION_MIN_FUNDING_XLM,
+    relayerKeyMaxAgeDays: validatedEnv.RELAYER_KEY_MAX_AGE_DAYS,
+    relayerCompromiseSloSeconds: validatedEnv.RELAYER_COMPROMISE_SLO_SECONDS,
+    relayerCompromiseCooldownMs: validatedEnv.RELAYER_COMPROMISE_COOLDOWN_MS,
+    relayerSweepSafeAccount: validatedEnv.RELAYER_SWEEP_SAFE_ACCOUNT,
+    relayerSigningTiersEnabled: validatedEnv.RELAYER_SIGNING_TIERS_ENABLED,
+    relayerTierLimits: validatedEnv.RELAYER_TIER_LIMITS,
+    relayerCosignerKeys: validatedEnv.RELAYER_COSIGNER_KEYS,
+    relayerBreakGlassSecret: validatedEnv.RELAYER_BREAK_GLASS_SECRET,
     friendbotUrl: validatedEnv.FRIENDBOT_URL,
     relayerSignerType: validatedEnv.RELAYER_SIGNER_TYPE,
     relayerPublicKey: validatedEnv.RELAYER_PUBLIC_KEY,
+    relayerThresholdParticipants: validatedEnv.RELAYER_THRESHOLD_PARTICIPANTS,
     kmsKeyId: validatedEnv.KMS_KEY_ID,
     kmsRegion: validatedEnv.KMS_REGION,
     kmsProvider: validatedEnv.KMS_PROVIDER,
-    // Decentralized relay network (MPC submitter + cover traffic)
+    // Decentralized relay network (MPC submitter + cover traffic). Every knob is
+    // declared in envSchema (#1078) so it is never silently undefined.
     decentralizedRelayEnabled: validatedEnv.DECENTRALIZED_RELAY_ENABLED,
     mpcQuorumSize: validatedEnv.MPC_QUORUM_SIZE,
     mpcRelayNodeUrls: validatedEnv.MPC_RELAY_NODE_URLS
@@ -494,11 +640,13 @@ export const config = {
             .map((s) => s.trim())
             .filter(Boolean)
         : [],
+    relayQuorumSize: validatedEnv.RELAY_QUORUM_SIZE,
     coverTrafficEnabled: validatedEnv.COVER_TRAFFIC_ENABLED,
     coverTrafficIntervalMs: validatedEnv.COVER_TRAFFIC_INTERVAL_MS,
     coverTrafficBatchSize: validatedEnv.COVER_TRAFFIC_BATCH_SIZE,
     missingVoteMonitorIntervalMs: validatedEnv.MISSING_VOTE_MONITOR_INTERVAL_MS,
     missingVoteMonitorThreshold: validatedEnv.MISSING_VOTE_MONITOR_THRESHOLD,
+    missingVoteAlertThresholdMs: validatedEnv.MISSING_VOTE_ALERT_THRESHOLD_MS,
     anonymousSubmissionEnabled: validatedEnv.ANONYMOUS_SUBMISSION_ENABLED,
     // Master key for token management endpoints (REQUIRED - must be at least 32 chars)
     authMasterKey: validatedEnv.AUTH_MASTER_KEY,
@@ -509,26 +657,51 @@ export const config = {
     defaultTokenLifetimeMs: validatedEnv.DEFAULT_TOKEN_LIFETIME_MS,
     // Audit logging
     tokenAuditLogEnabled: validatedEnv.TOKEN_AUDIT_LOG_ENABLED,
-    // Contract IDs
-    votingContractId: process.env.VOTING_CONTRACT_ID,
-    treeContractId: process.env.TREE_CONTRACT_ID,
-    commentsContractId: process.env.COMMENTS_CONTRACT_ID,
-    daoRegistryContractId: process.env.DAO_REGISTRY_CONTRACT_ID,
-    membershipSbtContractId: process.env.MEMBERSHIP_SBT_CONTRACT_ID,
-    bridgeContractId: process.env.BRIDGE_CONTRACT_ID,
+    // Contract IDs — read from the validated schema, never raw process.env,
+    // so an undeclared read cannot slip back in (#1078).
+    votingContractId: validatedEnv.VOTING_CONTRACT_ID,
+    treeContractId: validatedEnv.TREE_CONTRACT_ID,
+    commentsContractId: validatedEnv.COMMENTS_CONTRACT_ID,
+    daoRegistryContractId: validatedEnv.DAO_REGISTRY_CONTRACT_ID,
+    membershipSbtContractId: validatedEnv.MEMBERSHIP_SBT_CONTRACT_ID,
+    bridgeContractId: validatedEnv.BRIDGE_CONTRACT_ID,
     bridgeVkeyPath: validatedEnv.BRIDGE_VKEY_PATH,
+    bridgeEvm: {
+        rpcUrl: validatedEnv.BRIDGE_EVM_RPC_URL ?? null,
+        contractAddress: validatedEnv.BRIDGE_EVM_CONTRACT_ADDRESS ?? null,
+        confirmations: validatedEnv.BRIDGE_EVM_CONFIRMATIONS,
+        startBlock: validatedEnv.BRIDGE_EVM_START_BLOCK,
+        maxBlockRange: validatedEnv.BRIDGE_EVM_MAX_BLOCK_RANGE,
+        relayMaxAttempts: validatedEnv.BRIDGE_RELAY_MAX_ATTEMPTS,
+    },
     ipHashSalt: validatedEnv.IP_HASH_SALT,
-    circuitRegistryContractId: process.env.CIRCUIT_REGISTRY_CONTRACT_ID,
-    rewardsContractId: process.env.REWARDS_CONTRACT_ID,
+    circuitRegistryContractId: validatedEnv.CIRCUIT_REGISTRY_CONTRACT_ID,
+    rewardsContractId: validatedEnv.REWARDS_CONTRACT_ID,
     treasuryContractId: validatedEnv.TREASURY_CONTRACT_ID,
+    tokenContractId: validatedEnv.TOKEN_CONTRACT_ID,
     usdcIssuer: validatedEnv.USDC_ISSUER || "GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
     eurcIssuer: validatedEnv.EURC_ISSUER || "GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
     horizonUrl: validatedEnv.HORIZON_URL || "https://horizon-testnet.stellar.org",
     anchorUsdcUrl: validatedEnv.ANCHOR_USDC_URL || "https://anchor.circle.com",
     anchorEurcUrl: validatedEnv.ANCHOR_EURC_URL || "https://anchor.eurc.circle.com",
+    // Endpoint pools (#745). The singular URL, when set, is always a member.
+    horizonUrls: urlPool("https://horizon-testnet.stellar.org", validatedEnv.HORIZON_URL, validatedEnv.HORIZON_URLS),
+    anchorUsdcUrls: urlPool("https://anchor.circle.com", validatedEnv.ANCHOR_USDC_URL, validatedEnv.ANCHOR_USDC_URLS),
+    anchorEurcUrls: urlPool("https://anchor.eurc.circle.com", validatedEnv.ANCHOR_EURC_URL, validatedEnv.ANCHOR_EURC_URLS),
+    endpointMaxFinalityLagLedgers: validatedEnv.ENDPOINT_MAX_FINALITY_LAG_LEDGERS,
+    endpointHealthIntervalMs: validatedEnv.ENDPOINT_HEALTH_INTERVAL_MS,
+    endpointRequestTimeoutMs: validatedEnv.ENDPOINT_REQUEST_TIMEOUT_MS,
+    endpointRetryMaxAttempts: validatedEnv.ENDPOINT_RETRY_MAX_ATTEMPTS,
+    endpointRetryBaseMs: validatedEnv.ENDPOINT_RETRY_BASE_MS,
+    endpointRetryMaxMs: validatedEnv.ENDPOINT_RETRY_MAX_MS,
+    endpointRetryBudgetRatio: validatedEnv.ENDPOINT_RETRY_BUDGET_RATIO,
+    endpointArbitrationQuorum: validatedEnv.ENDPOINT_ARBITRATION_QUORUM,
     soroswapApi: validatedEnv.SOROSWAP_API || "https://api.soroswap.finance/quote",
-    // VK Version
-    staticVkVersion: validatedEnv.VOTING_VK_VERSION,
+    // Soroswap fallback is disabled unless the exact router contract is pinned.
+    soroswapContractId: validatedEnv.SOROSWAP_CONTRACT_ID,
+    // VK Version: schema default is 0 = auto-detect; normalize to undefined so
+    // consumers keep treating "unset" and "0" identically (#1078).
+    staticVkVersion: validatedEnv.VOTING_VK_VERSION > 0 ? validatedEnv.VOTING_VK_VERSION : undefined,
     // CORS
     corsOrigins: (validatedEnv.CORS_ORIGIN || validatedEnv.CORS_ORIGINS)
         ? (validatedEnv.CORS_ORIGIN || validatedEnv.CORS_ORIGINS).split(",")
@@ -546,6 +719,8 @@ export const config = {
     logClientIp: validatedEnv.LOG_CLIENT_IP,
     logRequestBody: validatedEnv.LOG_REQUEST_BODY,
     stripRequestBodies: validatedEnv.STRIP_REQUEST_BODIES,
+    voteSessionRequired: validatedEnv.VOTE_SESSION_REQUIRED,
+    voteAuthChainId: validatedEnv.VOTE_AUTH_CHAIN_ID,
     logSampleRate: validatedEnv.LOG_SAMPLE_RATE,
     genericErrors: validatedEnv.RELAYER_GENERIC_ERRORS,
     healthExposeDetails: validatedEnv.HEALTH_EXPOSE_DETAILS,
@@ -570,6 +745,7 @@ export const config = {
     pinataGateway: validatedEnv.PINATA_GATEWAY,
     ipfsEnabled: !!validatedEnv.PINATA_JWT,
     ipfsSubdomain: validatedEnv.IPFS_SUBDOMAIN,
+    ipfsQuarantineDir: validatedEnv.IPFS_QUARANTINE_DIR,
     // IPFS Pin Redundancy
     ipfsBackupDir: validatedEnv.IPFS_BACKUP_DIR,
     web3StorageToken: validatedEnv.WEB3_STORAGE_TOKEN,
@@ -601,9 +777,13 @@ export const config = {
     // Membership SBT transfer-attempt monitoring (#357)
     sbtTransferWatchIntervalMs: validatedEnv.SBT_TRANSFER_WATCH_INTERVAL_MS,
     adminAlertWebhookUrl: validatedEnv.ADMIN_ALERT_WEBHOOK_URL,
+    abuseSiemWebhookUrl: validatedEnv.ABUSE_SIEM_WEBHOOK_URL,
     // Backup & Archival
     backupIntervalMs: validatedEnv.BACKUP_INTERVAL_MS,
     s3Bucket: validatedEnv.BACKUP_S3_BUCKET || validatedEnv.S3_BUCKET,
+    objectStorageUrl: validatedEnv.OBJECT_STORAGE_URL,
+    litestreamEnabled: validatedEnv.LITESTREAM_ENABLED === "true",
+    litestreamS3Bucket: validatedEnv.LITESTREAM_S3_BUCKET,
     // Encrypted relay DB snapshots (#359)
     backupEncryptionEnabled: validatedEnv.BACKUP_ENCRYPTION_ENABLED,
     backupEncryptionAutoInit: validatedEnv.BACKUP_ENCRYPTION_AUTO_INIT,
@@ -613,17 +793,27 @@ export const config = {
     backupRetentionCount: validatedEnv.BACKUP_RETENTION_COUNT,
     archivalAgeDays: validatedEnv.ARCHIVAL_AGE_DAYS,
     archivalIntervalMs: validatedEnv.ARCHIVAL_INTERVAL_MS,
+    archivalRetentionDays: validatedEnv.ARCHIVE_RETENTION_DAYS,
     // Audit log rotation and archival
     auditLogRetentionDays: validatedEnv.AUDIT_LOG_RETENTION_DAYS,
     auditLogRotationIntervalMs: validatedEnv.AUDIT_LOG_ROTATION_INTERVAL_MS,
     auditLogArchiveDir: validatedEnv.AUDIT_LOG_ARCHIVE_DIR,
+    auditAnchorSecretKey: validatedEnv.AUDIT_ANCHOR_SECRET_KEY,
+    auditAnchorIntervalMs: validatedEnv.AUDIT_ANCHOR_INTERVAL_MS,
     // Proof Security & Mitigations
     maxProofAgeSeconds: validatedEnv.MAX_PROOF_AGE_SECONDS,
     requireClientCert: validatedEnv.REQUIRE_CLIENT_CERT,
     walletRateLimitMax: validatedEnv.WALLET_RATE_LIMIT_MAX,
     walletRateLimitWindowMs: validatedEnv.WALLET_RATE_LIMIT_WINDOW_MS,
-    relayerPublicKey: validatedEnv.RELAYER_PUBLIC_KEY,
+    rateLimitTokenHmacSecret: validatedEnv.RATE_LIMIT_TOKEN_HMAC_SECRET,
+    rateLimitOverridesJson: validatedEnv.RATE_LIMIT_OVERRIDES_JSON,
+    rateLimitStore: validatedEnv.RATE_LIMIT_STORE,
+    factoryContractId: validatedEnv.FACTORY_CONTRACT_ID,
+    factoryTxPollTimeoutMs: validatedEnv.FACTORY_TX_POLL_TIMEOUT_MS,
+    factoryTxPollIntervalMs: validatedEnv.FACTORY_TX_POLL_INTERVAL_MS,
+    circuitRegistryAllowMock: validatedEnv.CIRCUIT_REGISTRY_ALLOW_MOCK,
     maxSponsoredFeeStroops: validatedEnv.MAX_SPONSORED_FEE_STROOPS,
+    sponsoredVoteFunction: validatedEnv.SPONSORED_VOTE_FUNCTION,
     // Circuit Breakers
     circuitBreakerRpcFailureThreshold: validatedEnv.CIRCUIT_BREAKER_RPC_FAILURE_THRESHOLD,
     circuitBreakerRpcResetMs: validatedEnv.CIRCUIT_BREAKER_RPC_RESET_MS,
@@ -645,6 +835,8 @@ export const config = {
     databaseUrl: validatedEnv.DATABASE_URL,
     dbDualWrite: validatedEnv.DB_DUAL_WRITE,
     dbDualWriteUrl: validatedEnv.DB_DUAL_WRITE_URL,
+    dbDualWriteStrict: validatedEnv.DB_DUAL_WRITE_STRICT,
+    dbWriteCutover: validatedEnv.DB_WRITE_CUTOVER,
     // Database / WAL Resilience
     dbBusyTimeoutMs: validatedEnv.DB_BUSY_TIMEOUT_MS,
     dbCheckpointIntervalMs: validatedEnv.DB_CHECKPOINT_INTERVAL_MS,
@@ -654,6 +846,22 @@ export const config = {
     dbRetryCount: validatedEnv.DB_RETRY_COUNT,
     dbRetryBaseDelayMs: validatedEnv.DB_RETRY_BASE_DELAY_MS,
     dbRetryMaxDelayMs: validatedEnv.DB_RETRY_MAX_DELAY_MS,
+    dbSlowQueryThresholdMs: validatedEnv.DB_SLOW_QUERY_THRESHOLD_MS,
+    dbExplainThresholdMs: validatedEnv.DB_EXPLAIN_THRESHOLD_MS,
+    // Circuit artifact / registry locations
+    circuitsBuildDir: validatedEnv.CIRCUITS_BUILD_DIR,
+    registryAllowlist: validatedEnv.REGISTRY_ALLOWLIST,
+    // DAO provisioning fixtures
+    daoProvisioningDir: validatedEnv.DAO_PROVISIONING_DIR,
+    // Proposal blackout calendar
+    blackoutBufferSeconds: validatedEnv.BLACKOUT_BUFFER_SECONDS,
+    blackoutOverrideToken: validatedEnv.BLACKOUT_OVERRIDE_TOKEN,
+    blackoutOverrideTtlSeconds: validatedEnv.BLACKOUT_OVERRIDE_TTL_SECONDS,
+    // Relay session signing / replay capture
+    relaySessionPrivateKey: validatedEnv.RELAY_SESSION_PRIVATE_KEY ||
+        validatedEnv.RELAYER_SESSION_PRIVATE_KEY,
+    relayReplayCapture: validatedEnv.RELAY_REPLAY_CAPTURE,
+    relayReplayDir: validatedEnv.RELAY_REPLAY_DIR,
     // Submit Queue
     submitQueueMaxDepth: validatedEnv.SUBMIT_QUEUE_MAX_DEPTH,
     submitQueueItemTimeoutMs: validatedEnv.SUBMIT_QUEUE_ITEM_TIMEOUT_MS,
@@ -670,6 +878,8 @@ export const config = {
     // Vote submission idempotency
     voteSubmissionPendingTtlMs: validatedEnv.VOTE_SUBMISSION_PENDING_TTL_MS,
     voteQueueMaxDepth: validatedEnv.VOTE_QUEUE_MAX_DEPTH,
+    // Fail closed on vote submission unless the proposal has a valid contract-bound DA root.
+    daRequired: process.env.DA_REQUIRED !== "false",
     // Test mode
     testMode: validatedEnv.RELAYER_TEST_MODE,
     // Transaction confirmation queue (#172)
@@ -693,6 +903,26 @@ export const config = {
     quotaAbuseAlertThreshold: validatedEnv.QUOTA_ABUSE_ALERT_THRESHOLD,
     quotaAbuseAlertWindowMs: validatedEnv.QUOTA_ABUSE_ALERT_WINDOW_MS,
     quotaOverageJson: validatedEnv.QUOTA_OVERAGE_JSON,
+    // Notification delivery (ZV-037 / #886)
+    notifications: {
+        emailRelayUrl: validatedEnv.NOTIFY_EMAIL_RELAY_URL ?? null,
+        emailRelayToken: validatedEnv.NOTIFY_EMAIL_RELAY_TOKEN ?? null,
+        emailFrom: validatedEnv.NOTIFY_EMAIL_FROM,
+        vapidPublicKey: validatedEnv.NOTIFY_VAPID_PUBLIC_KEY ?? null,
+        vapidPrivateKey: validatedEnv.NOTIFY_VAPID_PRIVATE_KEY ?? null,
+        vapidSubject: validatedEnv.NOTIFY_VAPID_SUBJECT,
+        publicUrl: validatedEnv.NOTIFY_PUBLIC_URL,
+        subscriptionTtlDays: validatedEnv.NOTIFY_SUBSCRIPTION_TTL_DAYS,
+        batchSize: validatedEnv.NOTIFY_BATCH_SIZE,
+        maxAttempts: validatedEnv.NOTIFY_MAX_ATTEMPTS,
+    },
+    // Malware scanning (ClamAV) for the IPFS upload pipeline
+    clamav: {
+        socket: validatedEnv.CLAMAV_SOCKET,
+        host: validatedEnv.CLAMAV_HOST,
+        port: validatedEnv.CLAMAV_PORT,
+        timeoutMs: validatedEnv.CLAMAV_TIMEOUT_MS,
+    },
 };
 export const corsOptions = {
     origin: (origin, callback) => {
@@ -810,17 +1040,25 @@ export function validateEnv() {
     if (config.treasuryContractId && !isValidContractId(config.treasuryContractId)) {
         errors.push(`TREASURY_CONTRACT_ID "${config.treasuryContractId}" is not a valid Stellar contract ID`);
     }
-    // Report missing optional env vars so operators notice gaps. Critical keys
-    // abort startup; non-critical ones only warn in test mode.
-    const requiredKeys = [
+    // Report missing env vars so operators notice gaps, derived from the
+    // validated config object instead of raw process.env reads (#1078).
+    // Critical keys abort startup; non-critical ones only warn in test mode.
+    const requiredFields = [
+        ["VOTING_CONTRACT_ID", config.votingContractId],
+        ["TREE_CONTRACT_ID", config.treeContractId],
+        ["COMMENTS_CONTRACT_ID", config.commentsContractId],
+        ["RELAYER_SECRET_KEY", config.relayerSecretKey],
+        ["RELAYER_AUTH_TOKEN", config.relayerAuthToken],
+    ];
+    const criticalKeys = [
         "VOTING_CONTRACT_ID",
         "TREE_CONTRACT_ID",
-        "COMMENTS_CONTRACT_ID",
         "RELAYER_SECRET_KEY",
         "RELAYER_AUTH_TOKEN",
     ];
-    const missing = requiredKeys.filter((k) => !process.env[k]);
-    const criticalKeys = ["VOTING_CONTRACT_ID", "TREE_CONTRACT_ID", "RELAYER_SECRET_KEY", "RELAYER_AUTH_TOKEN"];
+    const missing = requiredFields
+        .filter(([, value]) => !value)
+        .map(([key]) => key);
     const criticalMissing = missing.filter((k) => criticalKeys.includes(k));
     const nonCriticalMissing = missing.filter((k) => !criticalKeys.includes(k));
     if (criticalMissing.length > 0) {
@@ -893,5 +1131,78 @@ export function validateEnv() {
         }));
         process.exit(1);
     }
+}
+/** Thrown by `validateStartupConfig` (throwable counterpart of `validateEnv`). */
+export class StartupConfigError extends Error {
+    errors;
+    constructor(errors) {
+        super(`Startup configuration validation failed: ${errors.join("; ")}`);
+        this.errors = errors;
+        this.name = "StartupConfigError";
+    }
+}
+/**
+ * Fail-closed startup validation. Unlike `validateEnv()` (which hard-exits for
+ * backwards compatibility), this throws `StartupConfigError` so the startup
+ * phase helper can record a failed `config` phase.
+ *
+ * Production (or any non-test-mode process) requires the keys needed to sign
+ * and submit votes. `testMode` keeps the existing relaxations for optional
+ * contract IDs and short auth tokens.
+ */
+export function validateStartupConfig(input = {}) {
+    const env = input.env ?? {};
+    const read = (key, fallback) => Object.prototype.hasOwnProperty.call(env, key) ? env[key] : fallback;
+    const profile = resolveStartupProfile(input.profile ?? {
+        profile: config.startupProfile,
+        enableRelayer: config.enableRelayer,
+        enableIndexer: config.enableIndexer,
+        enableApi: config.enableApi,
+    });
+    const isProduction = input.isProduction ?? config.NODE_ENV === "production";
+    const testMode = input.testMode ?? config.testMode;
+    const errors = [];
+    const votingContractId = read("VOTING_CONTRACT_ID", config.votingContractId);
+    const treeContractId = read("TREE_CONTRACT_ID", config.treeContractId);
+    const relayerSecretKey = read("RELAYER_SECRET_KEY", config.relayerSecretKey);
+    const relayerAuthToken = read("RELAYER_AUTH_TOKEN", config.relayerAuthToken);
+    const authMasterKey = read("AUTH_MASTER_KEY", config.authMasterKey);
+    if (!testMode) {
+        if (!votingContractId)
+            errors.push("VOTING_CONTRACT_ID is required");
+        if (!treeContractId)
+            errors.push("TREE_CONTRACT_ID is required");
+        if (!relayerSecretKey)
+            errors.push("RELAYER_SECRET_KEY is required");
+        if (!relayerAuthToken)
+            errors.push("RELAYER_AUTH_TOKEN is required");
+        if (profile.enableApi && !authMasterKey)
+            errors.push("AUTH_MASTER_KEY is required for the API profile");
+    }
+    if (isProduction) {
+        const corsValue = read("CORS_ORIGIN", undefined) ??
+            read("CORS_ORIGINS", undefined) ??
+            config.corsOrigins.join(",");
+        const origins = corsValue
+            .split(",")
+            .map((origin) => origin.trim())
+            .filter(Boolean);
+        if (origins.length === 0 || origins.includes("*")) {
+            errors.push("CORS_ORIGIN must be set to explicit origins in production (no wildcards)");
+        }
+        if (relayerAuthToken &&
+            relayerAuthToken.length < 32 &&
+            !testMode) {
+            errors.push("RELAYER_AUTH_TOKEN must be at least 32 characters in production");
+        }
+    }
+    if (votingContractId && !isValidContractId(votingContractId)) {
+        errors.push("VOTING_CONTRACT_ID is not a valid Stellar contract ID");
+    }
+    if (treeContractId && !isValidContractId(treeContractId)) {
+        errors.push("TREE_CONTRACT_ID is not a valid Stellar contract ID");
+    }
+    if (errors.length > 0)
+        throw new StartupConfigError(errors);
 }
 //# sourceMappingURL=config.js.map

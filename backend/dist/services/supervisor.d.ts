@@ -45,6 +45,27 @@ export interface SupervisorStatus {
     uptime: number;
     isShuttingDown: boolean;
 }
+/** Health summary exposed via the lifecycle dashboard endpoint. */
+export interface LifecycleDashboard {
+    uptime: number;
+    isShuttingDown: boolean;
+    services: Array<{
+        name: ServiceName;
+        state: ServiceHealth["state"];
+        consecutiveFailures: number;
+        lastError: string | null;
+        startedAt: string | null;
+        lastSuccessfulRun: string | null;
+        dependencies: ServiceName[];
+    }>;
+    summary: {
+        total: number;
+        running: number;
+        failed: number;
+        restarting: number;
+        stopped: number;
+    };
+}
 export declare class ServiceSupervisor {
     private services;
     private health;
@@ -104,6 +125,13 @@ export declare class ServiceSupervisor {
      * Get the abort signal for a service
      */
     getAbortSignal(serviceName: ServiceName): AbortSignal | undefined;
+    /**
+     * Lifecycle dashboard for the /health/lifecycle endpoint (#924).
+     *
+     * Returns a compact, structured view of every registered worker: state,
+     * failure counts, dependency list, and aggregate summary counts.
+     */
+    getLifecycleDashboard(): LifecycleDashboard;
     /**
      * Clear all health and restart state (for testing)
      */

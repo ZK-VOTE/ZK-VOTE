@@ -26,6 +26,42 @@ include "merkle_tree.circom";
 // the same candidate bound that the election was configured with. Without this binding,
 // a prover could supply a proof valid under one numCandidates value while the contract
 // tallies using a different (potentially larger) count.
+//
+// #361 / ZV-029 RELAYER BINDING — ENFORCED OFF-CIRCUIT, DELIBERATELY
+//
+// A 7th public signal `relayerAddress` was added here at one point. It was
+// removed (along with the zero sentinel the contract passed for it), and the
+// reason matters:
+//
+//   * A public signal binds nothing unless the verifier checks it. The relayer
+//     cannot be checked in-circuit or on-chain from the proof: `Env::auths()`
+//     is `#[cfg(any(test, feature = "testutils"))]` in soroban-sdk and there
+//     is no production equivalent — a Soroban contract cannot observe who
+//     invoked it. The signal was decorative.
+//   * It was not merely decorative, it was destructive. With 7 public signals
+//     a Groth16 verification key has 8 IC points, but the contract's
+//     `VOTE_CIRCUIT_IC_LEN` and every call site still assumed 6/7. A key for
+//     THIS circuit could never be registered (`validate_vk` rejects any other
+//     IC length) and the checked-in 6-signal key could never verify — the
+//     entire anonymous vote path was non-functional, while every test passed
+//     because the tests build synthetic keys from the contract's own constant.
+//     scripts/drift-guard.mjs now fails the build on any such disagreement.
+//
+// The enforceable form of relayer binding needs no new public signal. The
+// caller supplies an `Address` to `vote_with_relayer` / `vote_bls381_with_relayer`
+// / `cast_votes_with_relayer`, and the contract calls `relayer.require_auth()`,
+// which cryptographically proves that account signed the transaction. A
+// guardian-managed allowlist adds rotation (`add_relayer` / `remove_relayer` /
+// `rotate_relayer`); with no allowlist configured the supplied relayer's own
+// auth is still required. Attribution is emitted as a `RelayerAttributionEvent`
+// carrying only (dao_id, proposal_id, nullifier, relayer) — no voter identity —
+// and because the nullifier is single-use per election, a proof intercepted
+// and replayed by a different relayer is rejected as `AlreadySubmitted`.
+// See RELAYER_BINDING_DESIGN.md for the design and front-running analysis.
+//
+// The remaining front-running risk (ordering within one relayer) is bounded by
+// the nullifier being single-use per election and the tally being additive;
+// see THREAT_MODEL.md "Sybil bounds" and the anonymous-submission section.
 template Vote(levels) {
     var DOMAIN_TAG = 19666041591797403834655481403982443037438503980743793537655983658411276515161;
 
@@ -36,7 +72,6 @@ template Vote(levels) {
     signal input proposalId;        // Which proposal this vote is for
     signal input voteChoice;        // Candidate index the voter selected
     signal input numCandidates;     // Total number of candidates (set by election config)
-    signal input relayerAddress;    // Relayer address binding proof to specific relayer (anti-front-running)
 
     // Private inputs
     signal input secret;            // Voter's secret (like password)
@@ -89,29 +124,26 @@ template Vote(levels) {
     // Constrain computed nullifier to match public nullifier
     nullifier === nullifierHasher.out;
 
+    // The contract rejects zero nullifiers. Enforce the same condition in
+    // the circuit so the modeled vote relation cannot admit a witness that
+    // is guaranteed to fail on-chain.
+    component nullifierIsZero = IsZero();
+    nullifierIsZero.in <== nullifier;
+    nullifierIsZero.out === 0;
+
     // 4. Verify candidate index is within bounds: voteChoice < numCandidates
-    // Uses 32-bit LessThan comparator from circomlib.
-    // This prevents a voter from proving a vote for a non-existent candidate.
+    // LessThan(32) alone does not establish that either input is a 32-bit
+    // integer in the BN254 field. Explicit decompositions prevent field-wrap
+    // witnesses (e.g. values outside the intended integer range).
+    component voteChoiceBits = Num2Bits(32);
+    voteChoiceBits.in <== voteChoice;
+    component numCandidatesBits = Num2Bits(32);
+    numCandidatesBits.in <== numCandidates;
+
+    // Uses the 32-bit LessThan comparator from circomlib. This prevents a
+    // voter from proving a vote for a non-existent candidate.
     component validChoice = LessThan(32);
     validChoice.in[0] <== voteChoice;
     validChoice.in[1] <== numCandidates;
     validChoice.out === 1;
-
-    // 5. Bind proof to relayer address (anti-front-running)
-    // NOTE: This constraint ensures relayerAddress is bound into the proof,
-    // but the contract MUST verify that msg.sender/env.invoker() matches
-    // the relayerAddress public input for this to provide front-running protection.
-    // Without contract-side validation, this binding is ineffective.
-    component relayerHasher = Poseidon(5);
-    relayerHasher.inputs[0] <== secret;
-    relayerHasher.inputs[1] <== daoId;
-    relayerHasher.inputs[2] <== proposalId;
-    relayerHasher.inputs[3] <== voteChoice;
-    relayerHasher.inputs[4] <== relayerAddress;
-    signal relayerBinding;
-    relayerBinding <== relayerHasher.out;
-    // The relayerBinding is computed and constrained (ensures relayerAddress
-    // participates in the proof) but not exposed as public output to maintain
-    // privacy. The contract should reject proofs where relayerAddress doesn't
-    // match the actual transaction sender.
 }

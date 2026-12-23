@@ -22,8 +22,9 @@ import {
   profileEventQueries,
 } from "./dbMonitor.js";
 import { migrateUp } from "./migrate.js";
+import { ensureDurableSchema } from "./durable-schema.js";
 import { assertBackendConfigured } from "./dbDialect.js";
-import { kysely } from "./kysely.js";
+import { kysely, setSqliteDatabaseProvider } from "./kysely.js";
 import { sql } from "kysely";
 import {
   initWalResilience,
@@ -31,6 +32,14 @@ import {
   incrementTransactionCounter,
 } from "./walResilience.js";
 import { config } from "../config.js";
+import {
+  configureRepository,
+  getRepository,
+  isRepositoryCutoverEnabled,
+  type WriteExecutor,
+} from "./repository.js";
+import { mirrorWrite } from "./dualWrite.js";
+import type { DbPort } from "./interfaces.js";
 
 /** Optional Prometheus sink — wired from boot so db.ts stays testable without prom-client. */
 export interface DbMetricsSink {
@@ -44,9 +53,65 @@ export interface DbMetricsSink {
 /** Object holder avoids TDZ if metrics wires during circular ESM init. */
 const metricsState: { sink: DbMetricsSink | null } = { sink: null };
 
+// ── Repository cutover seam ────────────────────────────────────────────────
+// SQL for the hot paths is built by Kysely in repository.ts. The executor below
+// only runs the compiled, parameterized statement on the primary handle; it
+// never interpolates values. When dual-write is off, mirroring is a no-op, so
+// disabling it cannot lose data on the authoritative store.
+let repositoryConfigured = false;
+function ensureRepositoryConfigured(): void {
+  if (repositoryConfigured) return;
+  const executor: WriteExecutor = {
+    run(sql, params) {
+      const result = getWriteDb().prepare(sql).run(...(params as unknown[]));
+      return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
+    },
+    transaction<T>(fn: () => T): T {
+      return getWriteDb().transaction(fn)();
+    },
+  };
+  configureRepository({
+    db: kysely,
+    executor,
+    mirror: (sql, params) => mirrorWrite(sql, [...params]),
+    strict: config.dbDualWriteStrict,
+    cutover: config.dbWriteCutover,
+  });
+  repositoryConfigured = true;
+}
+
+/** Returns the repository when the cutover flag routes writes through it. */
+function repositoryForWrites() {
+  ensureRepositoryConfigured();
+  if (!isRepositoryCutoverEnabled()) return null;
+  return getRepository();
+}
+
 export function setDbMetricsSink(sink: DbMetricsSink | null): void {
   metricsState.sink = sink;
 }
+
+// ── Kysely dependency inversion (#1072) ────────────────────────────────────
+// kysely.ts no longer imports this module (breaking the historical import
+// cycle); instead it consumes the write handle through the provider wired
+// right here, where the connection lifecycle is owned. The closure resolves
+// lazily on first query, after initDb()/getWriteDb() has opened the handle.
+setSqliteDatabaseProvider(() => getDb());
+
+// ── DbPort: the injected database surface (#1072) ─────────────────────────
+// Consumers migrate off the db.ts module singleton and onto this structural
+// port (services/interfaces.ts). The object simply forwards to the functions
+// declared in this module, so wiring the port changes no behaviour.
+export const dbPort: DbPort = {
+  getDb: () => getDb(),
+  getWriteDb: () => getWriteDb(),
+  getReadDb: () => getReadDb(),
+  initDb: (dbPath?: string) => initDb(dbPath),
+  isDbInitialized: () => isDbInitialized(),
+  closeDb: () => closeDb(),
+  getMetadata: (key: string) => getMetadata(key),
+  setMetadata: (key: string, value: unknown) => setMetadata(key, value),
+};
 
 function metricsSink(): DbMetricsSink | null {
   return metricsState.sink;
@@ -570,6 +635,19 @@ const ALLOWED_EVENT_TYPES = new Set([
   "proposal_archived",
   "vote_cast",
   "sbt_transfer_attempt",
+  "token_mint",
+  "token_burn",
+  "token_transfer",
+  "token_delegate",
+  "token_checkpoint",
+  "contract_upgraded",
+  "storage_migrated",
+  "contract_rollback",
+  "upgrade_prepared",
+  "upgrade_verified",
+  "migration_window",
+  "circuit_migration_started",
+  "circuit_upgraded",
 ]);
 
 /** Allowlisted column names for dynamic ORDER BY clauses */
@@ -800,35 +878,85 @@ function isConnectionError(err: unknown): boolean {
   );
 }
 
-function openWriteConnection(dbFile: string): DatabaseType {
-  const database = new Database(dbFile);
-  database.pragma("journal_mode = WAL");
+/**
+ * Options for constructing one event-database connection (#1072).
+ *
+ * `createEventDb` is the single construction path for better-sqlite3 handles:
+ * every pragma and open mode lives here instead of being duplicated at each
+ * call site. `metrics`/config knobs are injected so construction is testable
+ * without module-level singletons.
+ */
+export interface CreateEventDbOptions {
+  /** File the connection opens. */
+  dbFile: string;
+  /** Open read-only (API query path). */
+  readonly?: boolean;
+  /** Fail when the file does not exist (read path guard). */
+  fileMustExist?: boolean;
+  /** busy_timeout pragma in ms (write path). */
+  busyTimeoutMs?: number;
+  /** Reject writes on this connection (read path hardening). */
+  queryOnly?: boolean;
+  /** Enable SQLite STRICT tables when the build supports them. */
+  strict?: boolean;
+}
+
+/**
+ * Construct and harden one event-database connection. Both the write and the
+ * readonly handles are produced by this factory — nothing else in the module
+ * calls `new Database(...)` directly.
+ */
+export function createEventDb(options: CreateEventDbOptions): DatabaseType {
+  const database: DatabaseType = options.readonly
+    ? new Database(options.dbFile, {
+        readonly: true,
+        fileMustExist: options.fileMustExist ?? true,
+      })
+    : new Database(options.dbFile);
+
+  if (!options.readonly) {
+    database.pragma("journal_mode = WAL");
+  }
   database.pragma("foreign_keys = ON");
-  database.pragma("busy_timeout = 5000");
-  try {
-    database.pragma("strict = ON");
-    log("info", "sqlite_strict_mode_enabled");
-  } catch (err) {
-    log("warn", "sqlite_strict_mode_unavailable", {
-      error: (err as Error).message,
-    });
+  database.pragma(`busy_timeout = ${options.busyTimeoutMs ?? 5000}`);
+  if (options.queryOnly) {
+    try {
+      database.pragma("query_only = ON");
+    } catch {
+      // query_only may be unavailable on older SQLite builds
+    }
+  }
+  if (options.strict) {
+    try {
+      database.pragma("strict = ON");
+      log("info", "sqlite_strict_mode_enabled");
+    } catch (err) {
+      log("warn", "sqlite_strict_mode_unavailable", {
+        error: (err as Error).message,
+      });
+    }
   }
   return database;
 }
 
+/** Open the write connection via the single construction path. */
+function openWriteConnection(dbFile: string): DatabaseType {
+  return createEventDb({
+    dbFile,
+    busyTimeoutMs: config.dbBusyTimeoutMs,
+    strict: true,
+  });
+}
+
+/** Open the readonly connection via the single construction path. */
 function openReadConnection(dbFile: string): DatabaseType {
-  const database = new Database(dbFile, {
+  return createEventDb({
+    dbFile,
     readonly: true,
     fileMustExist: true,
+    busyTimeoutMs: config.dbBusyTimeoutMs,
+    queryOnly: true,
   });
-  database.pragma("foreign_keys = ON");
-  database.pragma("busy_timeout = 5000");
-  try {
-    database.pragma("query_only = ON");
-  } catch {
-    // query_only may be unavailable on older SQLite builds
-  }
-  return database;
 }
 
 /**
@@ -1129,13 +1257,19 @@ export function initDb(dbPath?: string): DatabaseType {
   }
 
   activeDbFile = dbFile;
-  let database = new Database(dbFile);
 
-  // SECURITY: Enable WAL mode and foreign key constraints
-  database.pragma("journal_mode = WAL");
-  database.pragma("foreign_keys = ON");
+  // Single construction path (#1072): the write handle is produced by
+  // createEventDb (WAL + foreign keys + busy timeout + STRICT), not by an
+  // inline `new Database(...)` here.
+  let database: DatabaseType;
+  try {
+    database = openWriteConnection(dbFile);
+  } catch (err) {
+    markWriteFailure(err);
+    throw err;
+  }
 
-  // WAL Resilience: configure and initialize
+  // WAL Resilience: configure and initialize on the freshly opened handle.
   configureWalResilience({
     busyTimeoutMs: config.dbBusyTimeoutMs,
     checkpointIntervalMs: config.dbCheckpointIntervalMs,
@@ -1147,14 +1281,6 @@ export function initDb(dbPath?: string): DatabaseType {
     retryMaxDelayMs: config.dbRetryMaxDelayMs,
   });
   initWalResilience(database, dbFile);
-
-  // SECURITY: Enable strict mode if available (better-sqlite3 v8+)
-  try {
-    database = openWriteConnection(dbFile);
-  } catch (err) {
-    markWriteFailure(err);
-    throw err;
-  }
 
   // Create system tables (daos, metadata, partition_registry)
   database.exec(`
@@ -1283,6 +1409,22 @@ export function initDb(dbPath?: string): DatabaseType {
     CREATE INDEX IF NOT EXISTS idx_vote_jobs_status ON vote_jobs(status);
     CREATE INDEX IF NOT EXISTS idx_vote_jobs_nullifier ON vote_jobs(nullifier_hash);
 
+    CREATE TABLE IF NOT EXISTS remediation_actions (
+      id TEXT PRIMARY KEY,
+      timestamp TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      actor_ip_hash TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      metadata_json TEXT,
+      tx_hash TEXT,
+      immutable INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE INDEX IF NOT EXISTS idx_remediation_actions_action ON remediation_actions(action);
+    CREATE INDEX IF NOT EXISTS idx_remediation_actions_target ON remediation_actions(target);
+
     -- Auth tokens table: stores hashed authentication tokens with expiration and metadata
     CREATE TABLE IF NOT EXISTS auth_tokens (
       id TEXT PRIMARY KEY,
@@ -1383,6 +1525,61 @@ export function initDb(dbPath?: string): DatabaseType {
     CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action);
     CREATE INDEX IF NOT EXISTS idx_audit_log_archived ON audit_log(archived_at);
 
+    -- Outcome of each scheduled audit-chain verification (#1098).
+    CREATE TABLE IF NOT EXISTS audit_verifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      checked_at TEXT NOT NULL,
+      valid INTEGER NOT NULL,
+      checked_count INTEGER NOT NULL,
+      broken_at_id INTEGER,
+      reason TEXT,
+      anchor_count INTEGER
+    );
+
+    -- Persistent Webhook Delivery Subsystem (ZV-036)
+    CREATE TABLE IF NOT EXISTS webhook_subscriptions (
+      id TEXT PRIMARY KEY,
+      url TEXT NOT NULL,
+      secret TEXT NOT NULL,
+      event_types TEXT NOT NULL DEFAULT '',
+      dao_ids TEXT NOT NULL DEFAULT '',
+      active INTEGER NOT NULL DEFAULT 1,
+      rate_limit_per_minute INTEGER NOT NULL DEFAULT 60,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_webhook_subscriptions_active ON webhook_subscriptions(active);
+
+    CREATE TABLE IF NOT EXISTS webhook_outbox (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id TEXT NOT NULL UNIQUE,
+      event_type TEXT NOT NULL,
+      dao_id TEXT,
+      payload TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'processing', 'delivered', 'dead_letter')),
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      processed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_webhook_outbox_queue ON webhook_outbox(status, next_attempt_at);
+    CREATE INDEX IF NOT EXISTS idx_webhook_outbox_event_id ON webhook_outbox(event_id);
+
+    CREATE TABLE IF NOT EXISTS webhook_deliveries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      outbox_id INTEGER NOT NULL,
+      subscription_id TEXT NOT NULL,
+      attempt INTEGER NOT NULL,
+      status_code INTEGER,
+      response_body TEXT,
+      error TEXT,
+      duration_ms INTEGER,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_outbox ON webhook_deliveries(outbox_id);
+    CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subscription ON webhook_deliveries(subscription_id, created_at);
+
     -- Core fields are immutable once written; only archived_at (set by the
     -- rotation job after export) may be updated.
     CREATE TRIGGER IF NOT EXISTS audit_log_immutable_core
@@ -1425,6 +1622,11 @@ export function initDb(dbPath?: string): DatabaseType {
       UNIQUE(dao_id, ledger, tx_hash, type)
     );
   `);
+
+  // Durable state for the factory saga, shared rate limiter, VDF ordering and
+  // circuit-registry caches. Installed here so every store can rely on the
+  // tables existing before the first request (and before migrations run).
+  ensureDurableSchema(database);
 
   const versionRow = database
     .prepare("SELECT value FROM metadata WHERE key = 'schema_version'")
@@ -2441,6 +2643,12 @@ export function recordTransactionLog(
   txHash: string,
   status: string = "PENDING",
 ): void {
+  const repo = repositoryForWrites();
+  if (repo) {
+    repo.recordTransactionLog(nullifierHash, txHash, status, Date.now());
+    incrementTransactionCounter();
+    return;
+  }
   const database = getWriteDb();
   database
     .prepare(
@@ -2463,6 +2671,11 @@ export function updateTransactionLogStatus(
   status: string,
   txHash?: string,
 ): void {
+  const repo = repositoryForWrites();
+  if (repo) {
+    repo.updateTransactionLogStatus(nullifierHash, status, txHash, Date.now());
+    return;
+  }
   const database = getWriteDb();
   if (txHash) {
     database
@@ -2536,6 +2749,12 @@ export function getVoteSubmission(
  * Insert a new pending vote submission. Returns false if nullifier already exists (idempotency race).
  */
 export function insertVoteSubmission(nullifierHash: string): boolean {
+  const repo = repositoryForWrites();
+  if (repo) {
+    const inserted = repo.insertVoteSubmission(nullifierHash, Date.now());
+    if (inserted) incrementTransactionCounter();
+    return inserted;
+  }
   const database = getWriteDb();
   const now = Date.now();
   const result = database
@@ -2555,6 +2774,11 @@ export function updateVoteSubmission(
   status: "confirmed" | "failed",
   txHash?: string,
 ): void {
+  const repo = repositoryForWrites();
+  if (repo) {
+    repo.updateVoteSubmission(nullifierHash, status, txHash, Date.now());
+    return;
+  }
   const database = getWriteDb();
   const now = Date.now();
   if (txHash) {
@@ -2813,6 +3037,32 @@ export function getAllAuditLogsOrdered(): AuditLogRow[] {
   return database
     .prepare("SELECT * FROM audit_log ORDER BY id ASC")
     .all() as AuditLogRow[];
+}
+
+/** Record one verification run. `anchorCount` is null if anchors were not read. */
+export function insertAuditVerification(
+  result: {
+    valid: boolean;
+    checkedCount: number;
+    brokenAtId?: number;
+    reason?: string;
+  },
+  anchorCount: number | null,
+): void {
+  getWriteDb()
+    .prepare(
+      `INSERT INTO audit_verifications
+        (checked_at, valid, checked_count, broken_at_id, reason, anchor_count)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      new Date().toISOString(),
+      result.valid ? 1 : 0,
+      result.checkedCount,
+      result.brokenAtId ?? null,
+      result.reason ?? null,
+      anchorCount,
+    );
 }
 
 /**
@@ -3912,13 +4162,20 @@ export function getProofCommitment(
  */
 export function getProofCommitmentByCanonicalHash(
   canonicalHash: string,
+  scope?: { daoId: number; proposalId: number; nullifierHash?: string },
 ): ProofCommitmentRecord | null {
-  const database = initDb();
-  const row = database
-    .prepare(
-      "SELECT * FROM proof_commitments WHERE canonical_proof_hash = ? LIMIT 1",
-    )
-    .get(canonicalHash) as Record<string, unknown> | undefined;
+  const database = getReadDb();
+  const row = scope
+    ? database
+        .prepare(
+          "SELECT * FROM proof_commitments WHERE canonical_proof_hash = ? AND dao_id = ? AND proposal_id = ? LIMIT 1",
+        )
+        .get(canonicalHash, scope.daoId, scope.proposalId) as Record<string, unknown> | undefined
+    : (database
+        .prepare(
+          "SELECT * FROM proof_commitments WHERE canonical_proof_hash = ? LIMIT 1",
+        )
+        .get(canonicalHash) as Record<string, unknown> | undefined);
 
   if (!row) return null;
 
@@ -4032,6 +4289,12 @@ export function storeVoteReceipt(
   daoId: number,
   status: "confirmed" | "pending" | "failed" = "confirmed",
 ): void {
+  const repo = repositoryForWrites();
+  if (repo) {
+    repo.storeVoteReceipt(nullifier, txHash, proposalId, daoId, status, Date.now());
+    incrementTransactionCounter();
+    return;
+  }
   const database = getWriteDb();
   try {
     database
@@ -4083,4 +4346,28 @@ export function getVoteReceiptsByDao(
     )
     .all(daoId, limit, offset);
   return rows ? (rows as Record<string, unknown>[]) : [];
+}
+
+export function insertRemediationAction(row: { id:string; timestamp:string; action:string; target:string; reason:string; actor:string; actorIpHash:string; idempotencyKey:string; metadataJson?:string|null; txHash?:string|null; }): void {
+  const db = getDb();
+  db.prepare(`INSERT INTO remediation_actions (id,timestamp,action,target,reason,actor,actor_ip_hash,idempotency_key,metadata_json,tx_hash,immutable) VALUES (?,?,?,?,?,?,?,?,?,?,1)`).run(
+    row.id,row.timestamp,row.action,row.target,row.reason,row.actor,row.actorIpHash,row.idempotencyKey,row.metadataJson ?? null,row.txHash ?? null);
+}
+export function getRemediationActionByIdempotencyKey(key:string): {id:string}|null {
+  const db = getDb();
+  return (db.prepare(`SELECT id FROM remediation_actions WHERE idempotency_key = ?`).get(key) as {id:string}|undefined) ?? null;
+}
+export function listRemediationActions(filters:{action?:string;target?:string;limit?:number;offset?:number}): {rows:any[];total:number} {
+  const db = getDb();
+  const where:string[]=[]; const params:any[]=[];
+  if (filters.action){ where.push('action = ?'); params.push(filters.action); }
+  if (filters.target){ where.push('target = ?'); params.push(filters.target); }
+  const whereSql = where.length?`WHERE ${where.join(' AND ')}`:'';
+  const total = (db.prepare(`SELECT COUNT(*) as c FROM remediation_actions ${whereSql}`).get(...params) as any).c as number;
+  const rows = db.prepare(`SELECT * FROM remediation_actions ${whereSql} ORDER BY timestamp DESC LIMIT ? OFFSET ?`).all(...params, filters.limit ?? 100, filters.offset ?? 0) as any[];
+  return {rows,total};
+}
+export function listPendingVoteJobs(limit=100): any[] {
+  const db = getDb();
+  return db.prepare(`SELECT * FROM vote_jobs WHERE status IN ('QUEUED','FAILED','PROCESSING') AND attempts < max_attempts ORDER BY created_at ASC LIMIT ?`).all(limit) as any[];
 }

@@ -1,6 +1,7 @@
 pragma circom 2.0.0;
 
 include "node_modules/circomlib/circuits/poseidon.circom";
+include "sha3_256.circom";
 
 // Merkle tree inclusion proof using Poseidon hash
 // Compatible with Stellar P25 on-chain Poseidon (BN254)
@@ -83,11 +84,8 @@ template MerkleTreeInclusionProof(levels) {
 // mirrors the Poseidon tree: leafHash = SHA3-256(LEAF_DOMAIN, leaf), and
 // internal nodes hash left || right with SHA3-256.
 //
-// PRODUCTION NOTE: The Sha3Hasher component below is a structural placeholder.
-// Replace it with an optimized SHA3-256 circom implementation (e.g., Keccak-f
-// [1600] with multi-bit signal packing) before deployment. The interface is
-// stable and all callers (frontend, migration script, KAT) already use real
-// SHA3-256 off-chain.
+// Sha3Hasher is now the real Keccak-f[1600] implementation from sha3_256.circom
+// (issue #864). The interface is stable; all callers are unchanged.
 template Sha3MerkleTreeInclusionProof(levels) {
     var LEAF_DOMAIN = 1;
 
@@ -122,25 +120,6 @@ template Sha3MerkleTreeInclusionProof(levels) {
     }
 
     root <== currentHash[levels];
-}
-
-// SHA3-256 hasher placeholder
-//
-// Production replacement: swap this template for a real SHA3-256 circom circuit.
-// Requirements:
-//   - input: 2 x BN254 field elements (left, right)
-//   - output: 1 x BN254 field element = SHA3-256(serialize(left) || serialize(right)) mod Fr
-//   - must match the frontend's crypto.subtle.digest("SHA3-256", ...) and
-//     the on-chain env.crypto().sha256() outputs when reduced to the field.
-template Sha3Hasher() {
-    signal input in[2];
-    signal output out;
-
-    // PLACEHOLDER: identity mapping. NOT CRYPTOGRAPHICALLY SECURE.
-    // This template exists so that dual-tree callers compile and the
-    // architecture is in place. Wire in a real SHA3-256 implementation
-    // before any production deployment.
-    out <== in[0] + in[1];
 }
 
 // Selector: swaps inputs based on selection bit

@@ -8,9 +8,27 @@ import { Router } from "express";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { config } from "../config.js";
 import { log } from "../services/logger.js";
-import { server, relayerKeypair, callWithTimeout, simulateWithBackoff, waitForTransaction, withSequenceLock, u256ToScVal, proofToScVal, } from "../services/stellar.js";
 import { authGuard, bodyLimit, claimLimiter, queryLimiter, validateBody, } from "../middleware/index.js";
 import { claimSchema } from "../validation/schemas.js";
+/** Injected Stellar/Soroban surface; set once by `initClaimRoutes` at boot. */
+let stellar = null;
+/** Resolve the injected Stellar context, failing loudly before wiring. */
+function stellarCtx() {
+    if (!stellar) {
+        throw new Error("Claim routes are not initialized; call initClaimRoutes(services.stellar) during boot (#358) before mounting the claim router");
+    }
+    return stellar;
+}
+/**
+ * Wire the injected Stellar surface and return the claim router. Called once
+ * from the boot path (routes phase) before the router is mounted; keeps the
+ * route module free of global stellar.js imports while preserving every
+ * endpoint's behaviour.
+ */
+export function initClaimRoutes(context) {
+    stellar = context;
+    return router;
+}
 const router = Router();
 /**
  * POST /api/v1/claim — Submit anonymous Vote-to-Earn claim
@@ -31,10 +49,10 @@ router.post("/api/v1/claim", bodyLimit("100kb"), authGuard, claimLimiter, valida
         let scRoot;
         let scProof;
         try {
-            scVoteNullifier = u256ToScVal(voteNullifier);
-            scClaimNullifier = u256ToScVal(claimNullifier);
-            scRoot = u256ToScVal(root);
-            scProof = proofToScVal(proof);
+            scVoteNullifier = stellarCtx().u256ToScVal(voteNullifier);
+            scClaimNullifier = stellarCtx().u256ToScVal(claimNullifier);
+            scRoot = stellarCtx().u256ToScVal(root);
+            scProof = stellarCtx().proofToScVal(proof);
         }
         catch (err) {
             return res.status(400).json({ error: err.message });
@@ -52,8 +70,8 @@ router.post("/api/v1/claim", bodyLimit("100kb"), authGuard, claimLimiter, valida
             scProof,
         ];
         const operation = contract.call("claim", ...args);
-        const { sendResult, result } = await withSequenceLock(async () => {
-            const account = await server.getAccount(relayerKeypair.publicKey());
+        const { sendResult, result } = await stellarCtx().withSequenceLock(async () => {
+            const account = await stellarCtx().server.getAccount(stellarCtx().relayerKeypair.publicKey());
             const tx = new StellarSdk.TransactionBuilder(account, {
                 fee: "100000",
                 networkPassphrase: config.networkPassphrase,
@@ -62,7 +80,7 @@ router.post("/api/v1/claim", bodyLimit("100kb"), authGuard, claimLimiter, valida
                 .setTimeout(30)
                 .build();
             log("info", "simulate_claim", { daoId, proposalId });
-            const simResult = await callWithTimeout(() => simulateWithBackoff(() => server.simulateTransaction(tx)), "simulate_claim");
+            const simResult = await stellarCtx().callWithTimeout(() => stellarCtx().simulateWithBackoff(() => stellarCtx().server.simulateTransaction(tx)), "simulate_claim");
             if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
                 log("warn", "claim_simulation_failed", {
                     daoId,
@@ -101,9 +119,9 @@ router.post("/api/v1/claim", bodyLimit("100kb"), authGuard, claimLimiter, valida
             const preparedTx = StellarSdk.rpc
                 .assembleTransaction(tx, simResult)
                 .build();
-            preparedTx.sign(relayerKeypair);
+            preparedTx.sign(stellarCtx().relayerKeypair);
             log("info", "submit_claim", { daoId, proposalId });
-            const sr = await callWithTimeout(() => server.sendTransaction(preparedTx), "send_claim");
+            const sr = await stellarCtx().callWithTimeout(() => stellarCtx().server.sendTransaction(preparedTx), "send_claim");
             if (sr.status === "ERROR") {
                 log("error", "claim_submit_failed", {
                     daoId,
@@ -113,7 +131,7 @@ router.post("/api/v1/claim", bodyLimit("100kb"), authGuard, claimLimiter, valida
                 throw new Error("SUBMIT_FAILED");
             }
             log("info", "claim_submitted", { txHash: sr.hash, daoId, proposalId });
-            const r = await callWithTimeout(() => waitForTransaction(sr.hash), "wait_for_claim");
+            const r = await stellarCtx().callWithTimeout(() => stellarCtx().waitForTransaction(sr.hash), "wait_for_claim");
             return { sendResult: sr, result: r };
         });
         if (result.status === "SUCCESS") {
@@ -203,10 +221,10 @@ router.post("/claim", bodyLimit("100kb"), authGuard, claimLimiter, validateBody(
         let scRoot;
         let scProof;
         try {
-            scVoteNullifier = u256ToScVal(voteNullifier);
-            scClaimNullifier = u256ToScVal(claimNullifier);
-            scRoot = u256ToScVal(root);
-            scProof = proofToScVal(proof);
+            scVoteNullifier = stellarCtx().u256ToScVal(voteNullifier);
+            scClaimNullifier = stellarCtx().u256ToScVal(claimNullifier);
+            scRoot = stellarCtx().u256ToScVal(root);
+            scProof = stellarCtx().proofToScVal(proof);
         }
         catch (err) {
             return res.status(400).json({ error: err.message });
@@ -224,8 +242,8 @@ router.post("/claim", bodyLimit("100kb"), authGuard, claimLimiter, validateBody(
             scProof,
         ];
         const operation = contract.call("claim", ...args);
-        const { sendResult, result } = await withSequenceLock(async () => {
-            const account = await server.getAccount(relayerKeypair.publicKey());
+        const { sendResult, result } = await stellarCtx().withSequenceLock(async () => {
+            const account = await stellarCtx().server.getAccount(stellarCtx().relayerKeypair.publicKey());
             const tx = new StellarSdk.TransactionBuilder(account, {
                 fee: "100000",
                 networkPassphrase: config.networkPassphrase,
@@ -233,7 +251,7 @@ router.post("/claim", bodyLimit("100kb"), authGuard, claimLimiter, validateBody(
                 .addOperation(operation)
                 .setTimeout(30)
                 .build();
-            const simResult = await callWithTimeout(() => simulateWithBackoff(() => server.simulateTransaction(tx)), "simulate_claim");
+            const simResult = await stellarCtx().callWithTimeout(() => stellarCtx().simulateWithBackoff(() => stellarCtx().server.simulateTransaction(tx)), "simulate_claim");
             if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
                 let errorMessage = "Transaction simulation failed";
                 if (simResult.error) {
@@ -264,11 +282,11 @@ router.post("/claim", bodyLimit("100kb"), authGuard, claimLimiter, validateBody(
             const preparedTx = StellarSdk.rpc
                 .assembleTransaction(tx, simResult)
                 .build();
-            preparedTx.sign(relayerKeypair);
-            const sr = await callWithTimeout(() => server.sendTransaction(preparedTx), "send_claim");
+            preparedTx.sign(stellarCtx().relayerKeypair);
+            const sr = await stellarCtx().callWithTimeout(() => stellarCtx().server.sendTransaction(preparedTx), "send_claim");
             if (sr.status === "ERROR")
                 throw new Error("SUBMIT_FAILED");
-            const r = await callWithTimeout(() => waitForTransaction(sr.hash), "wait_for_claim");
+            const r = await stellarCtx().callWithTimeout(() => stellarCtx().waitForTransaction(sr.hash), "wait_for_claim");
             return { sendResult: sr, result: r };
         });
         if (result.status === "SUCCESS") {
@@ -306,7 +324,108 @@ router.post("/claim", bodyLimit("100kb"), authGuard, claimLimiter, validateBody(
     }
 }));
 /**
- * GET /api/v1/claim/status/:daoId/:proposalId/:claimNullifier — check if claimed
+ * GET /api/v1/claim/status/:daoId/:proposalId/:claimNullifier/:voteNullifier — check claim and vote status
+ *
+ * Returns authoritative status for both claim and vote nullifiers.
+ * Resolves ZV-124: No longer hard-codes isVoted; queries on-chain voting contract.
+ */
+router.get("/api/v1/claim/status/:daoId/:proposalId/:claimNullifier/:voteNullifier", queryLimiter, (async (req, res) => {
+    const { daoId, proposalId, claimNullifier, voteNullifier } = req.params;
+    try {
+        if (!config.rewardsContractId) {
+            return res
+                .status(503)
+                .json({ error: "Rewards contract not configured" });
+        }
+        if (!config.votingContractId) {
+            return res
+                .status(503)
+                .json({ error: "Voting contract not configured" });
+        }
+        const rewardsContract = new StellarSdk.Contract(config.rewardsContractId);
+        const votingContract = new StellarSdk.Contract(config.votingContractId);
+        const scClaimNullifier = stellarCtx().u256ToScVal(claimNullifier);
+        const scVoteNullifier = stellarCtx().u256ToScVal(voteNullifier);
+        // Check is_claimed via rewards contract
+        const claimArgs = [
+            StellarSdk.nativeToScVal(parseInt(daoId), { type: "u64" }),
+            StellarSdk.nativeToScVal(parseInt(proposalId), { type: "u64" }),
+            scClaimNullifier,
+        ];
+        const claimOperation = rewardsContract.call("is_claimed", ...claimArgs);
+        // Check is_nullifier_used via voting contract
+        const voteArgs = [
+            StellarSdk.nativeToScVal(parseInt(daoId), { type: "u64" }),
+            StellarSdk.nativeToScVal(parseInt(proposalId), { type: "u64" }),
+            scVoteNullifier,
+        ];
+        const voteOperation = votingContract.call("is_nullifier_used", ...voteArgs);
+        const account = await stellarCtx().server.getAccount(stellarCtx().relayerKeypair.publicKey());
+        // Simulate claim status
+        const claimTx = new StellarSdk.TransactionBuilder(account, {
+            fee: "100000",
+            networkPassphrase: config.networkPassphrase,
+        })
+            .addOperation(claimOperation)
+            .setTimeout(30)
+            .build();
+        const claimSimResult = await stellarCtx().server.simulateTransaction(claimTx);
+        if (!StellarSdk.rpc.Api.isSimulationSuccess(claimSimResult)) {
+            log("warn", "claim_status_simulation_failed", {
+                daoId,
+                proposalId,
+                error: claimSimResult.error,
+            });
+            return res.status(500).json({ error: "Failed to check claim status" });
+        }
+        // Simulate vote status
+        const voteTx = new StellarSdk.TransactionBuilder(account, {
+            fee: "100000",
+            networkPassphrase: config.networkPassphrase,
+        })
+            .addOperation(voteOperation)
+            .setTimeout(30)
+            .build();
+        const voteSimResult = await stellarCtx().server.simulateTransaction(voteTx);
+        if (!StellarSdk.rpc.Api.isSimulationSuccess(voteSimResult)) {
+            log("warn", "vote_status_simulation_failed", {
+                daoId,
+                proposalId,
+                error: voteSimResult.error,
+            });
+            return res.status(500).json({ error: "Failed to check vote status" });
+        }
+        const claimResultScVal = claimSimResult.result?.retval;
+        const voteResultScVal = voteSimResult.result?.retval;
+        const isClaimed = claimResultScVal
+            ? StellarSdk.scValToNative(claimResultScVal)
+            : false;
+        const isVoted = voteResultScVal
+            ? StellarSdk.scValToNative(voteResultScVal)
+            : false;
+        res.json({
+            daoId: parseInt(daoId),
+            proposalId: parseInt(proposalId),
+            claimNullifier,
+            voteNullifier,
+            isClaimed: Boolean(isClaimed),
+            isVoted: Boolean(isVoted),
+        });
+    }
+    catch (err) {
+        log("error", "claim_status_error", {
+            daoId,
+            proposalId,
+            error: err.message,
+        });
+        res.status(500).json({ error: "Failed to fetch claim status" });
+    }
+}));
+/**
+ * GET /api/v1/claim/status/:daoId/:proposalId/:claimNullifier — check if claimed (legacy)
+ *
+ * Backwards-compatible endpoint for clients that don't provide voteNullifier.
+ * Returns isClaimed only; isVoted is not checked.
  */
 router.get("/api/v1/claim/status/:daoId/:proposalId/:claimNullifier", queryLimiter, (async (req, res) => {
     const { daoId, proposalId, claimNullifier } = req.params;
@@ -317,14 +436,14 @@ router.get("/api/v1/claim/status/:daoId/:proposalId/:claimNullifier", queryLimit
                 .json({ error: "Rewards contract not configured" });
         }
         const contract = new StellarSdk.Contract(config.rewardsContractId);
-        const scClaimNullifier = u256ToScVal(claimNullifier);
+        const scClaimNullifier = stellarCtx().u256ToScVal(claimNullifier);
         const args = [
             StellarSdk.nativeToScVal(parseInt(daoId), { type: "u64" }),
             StellarSdk.nativeToScVal(parseInt(proposalId), { type: "u64" }),
             scClaimNullifier,
         ];
         const operation = contract.call("is_claimed", ...args);
-        const account = await server.getAccount(relayerKeypair.publicKey());
+        const account = await stellarCtx().server.getAccount(stellarCtx().relayerKeypair.publicKey());
         const tx = new StellarSdk.TransactionBuilder(account, {
             fee: "100000",
             networkPassphrase: config.networkPassphrase,
@@ -332,7 +451,7 @@ router.get("/api/v1/claim/status/:daoId/:proposalId/:claimNullifier", queryLimit
             .addOperation(operation)
             .setTimeout(30)
             .build();
-        const simResult = await server.simulateTransaction(tx);
+        const simResult = await stellarCtx().server.simulateTransaction(tx);
         if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
             return res.status(500).json({ error: "Failed to check claim status" });
         }
@@ -368,7 +487,7 @@ router.get("/api/v1/claim/treasury/:daoId", queryLimiter, (async (req, res) => {
         const contract = new StellarSdk.Contract(config.rewardsContractId);
         const args = [StellarSdk.nativeToScVal(parseInt(daoId), { type: "u64" })];
         const operation = contract.call("get_treasury", ...args);
-        const account = await server.getAccount(relayerKeypair.publicKey());
+        const account = await stellarCtx().server.getAccount(stellarCtx().relayerKeypair.publicKey());
         const tx = new StellarSdk.TransactionBuilder(account, {
             fee: "100000",
             networkPassphrase: config.networkPassphrase,
@@ -376,7 +495,7 @@ router.get("/api/v1/claim/treasury/:daoId", queryLimiter, (async (req, res) => {
             .addOperation(operation)
             .setTimeout(30)
             .build();
-        const simResult = await server.simulateTransaction(tx);
+        const simResult = await stellarCtx().server.simulateTransaction(tx);
         if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
             return res.status(500).json({ error: "Failed to fetch treasury" });
         }

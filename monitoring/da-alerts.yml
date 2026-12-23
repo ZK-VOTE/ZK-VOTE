@@ -1,0 +1,30 @@
+groups:
+  - name: zkvote-data-availability
+    rules:
+      - alert: ZKVoteDaSamplingFailures
+        expr: rate(zkvote_da_sampling_total{result="unavailable"}[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: critical
+          service: zkvote
+        annotations:
+          summary: DA share sampling is failing
+          description: More than 0.1 unavailable DA sampling attempts per second for 5 minutes. Check the DA store and proposal commitments.
+      - alert: ZKVoteDaSamplingLatencyHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(zkvote_da_sampling_duration_seconds_bucket[10m]))) > 2
+        for: 10m
+        labels:
+          severity: warning
+          service: zkvote
+        annotations:
+          summary: DA sampling p95 exceeds two seconds
+          description: The p95 proposal DA verification latency has exceeded two seconds for 10 minutes.
+      - alert: ZKVoteDaStoreEmpty
+        expr: zkvote_da_stored_blobs == 0
+        for: 30m
+        labels:
+          severity: info
+          service: zkvote
+        annotations:
+          summary: No DA blobs are visible to the backend
+          description: Verify that proposal metadata uploads are being committed and the configured tenant is correct.

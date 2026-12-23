@@ -2,59 +2,66 @@ groups:
   - name: zkvote-relayer
     rules:
       - alert: ZKVoteRelayerHighErrorRate
-        expr: sum(rate(zkvote_http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(zkvote_http_requests_total[5m])), 1) > 0.05
-        for: 10m
+        expr: |
+          sum(rate(zkvote_http_requests_total{job="zkvote-relayer",status=~"5.."}[5m]))
+            / sum(rate(zkvote_http_requests_total{job="zkvote-relayer"}[5m])) > 0.05
+            and sum(rate(zkvote_http_requests_total{job="zkvote-relayer"}[5m])) > 0.1
+        for: 2m
         labels:
           severity: warning
           service: zkvote-relayer
         annotations:
-          summary: ZKVote relayer error rate is elevated
-          description: More than 5% of relayer requests have returned 5xx for 10 minutes.
+          summary: "High error rate on ZK-VOTE relayer ({{ $value | humanizePercentage }})"
+          description: "More than 5% of relayer requests are returning 5xx errors over the last 5 minutes."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
+
       - alert: ZKVoteRelayerHighLatency
-        expr: histogram_quantile(0.95, sum by (le) (rate(zkvote_http_request_duration_seconds_bucket[5m]))) > 2
-        for: 10m
+        expr: |
+          histogram_quantile(0.95,
+            rate(zkvote_http_request_duration_seconds_bucket{job="zkvote-relayer"}[5m])
+          ) > 2
+        for: 5m
         labels:
           severity: warning
           service: zkvote-relayer
         annotations:
-          summary: ZKVote relayer latency is high
-          description: HTTP request p95 latency has exceeded 2 seconds for 10 minutes.
+          summary: "High p95 latency on ZK-VOTE relayer ({{ $value | humanizeDuration }})"
+          description: "95th percentile request latency exceeds 2 s over the last 5 minutes."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/rotation-under-congestion.md"
+
+      - alert: ZKVoteRelayerThresholdQuorumUnavailable
+        expr: increase(zkvote_relayer_threshold_signing_total{outcome="quorum_unavailable"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: zkvote-relayer
+        annotations:
+          summary: "Relayer threshold signing quorum unavailable"
+          description: "Fewer than two valid Vault/HSM signatures were available. Payments and swaps are fail-closed; restore two independent custody participants and inspect custody audit logs."
+
       - alert: ZKVoteRelayerIndexerStalled
-        expr: zkvote_service_running{service="indexer"} == 1 and time() - zkvote_service_last_run_timestamp_seconds{service="indexer"} > 600
-        for: 5m
+        expr: |
+          zkvote_indexer_lag_ledgers > 100
+        for: 3m
         labels:
           severity: critical
           service: zkvote-relayer
         annotations:
-          summary: ZKVote indexer appears stalled
-          description: The indexer has not completed a successful run for more than 10 minutes.
+          summary: "ZK-VOTE relayer indexer is more than 100 ledgers behind"
+          description: "Indexer ledger lag has remained above 100 ledgers for 3 minutes. Check Soroban RPC health and poll-miss metrics."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
+
       - alert: ZKVoteRelayerDatabaseUnavailable
-        expr: zkvote_db_write_healthy == 0
-        for: 5m
-        labels:
-          severity: critical
-          service: zkvote-relayer
-        annotations:
-          summary: ZKVote database write connection is unhealthy
-          description: The relayer write database connection has been unhealthy for 5 minutes.
-      - alert: ZKVoteRelayerHighUnauthenticatedRejections
-        expr: sum(rate(zkvote_unauthenticated_rejection_total[5m])) > 10
-        for: 5m
-        labels:
-          severity: warning
-          service: zkvote-relayer
-        annotations:
-          summary: High rate of unauthenticated requests rejected
-          description: More than 10 unauthenticated requests per second have been rejected for 5 minutes.
-      - alert: ZKVoteRelayerCrossTenantViolation
-        expr: sum(rate(zkvote_cross_tenant_denial_total[5m])) > 0
+        expr: |
+          zkvote_db_write_healthy == 0
         for: 1m
         labels:
           severity: critical
           service: zkvote-relayer
         annotations:
-          summary: Cross-tenant access denial detected
-          description: Cross-tenant isolation violation attempted on relayer resources.
+          summary: "ZK-VOTE relayer cannot reach its database"
+          description: "Database health check has been failing for more than 1 minute."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
       - alert: ZKVoteRelayerReconciliationMismatch
         expr: sum(rate(zkvote_reconciliation_mismatch_total[5m])) > 0
         for: 2m
@@ -128,3 +135,161 @@ groups:
           summary: Metric label cardinality elevated
           description: More than 500 distinct http_requests_total metric series detected, indicating potential route label cardinality leak.
 
+      - alert: ZKVoteRelayerHighUnauthenticatedRejections
+        expr: |
+          rate(zkvote_unauthenticated_rejection_total[5m]) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: "Elevated unauthenticated request rejections on ZK-VOTE relayer"
+          description: "More than 0.5 auth rejections per second over 5 minutes. May indicate a brute-force attempt."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
+
+      - alert: ZKVoteRelayerCrossTenantViolation
+        expr: |
+          increase(zkvote_cross_tenant_denial_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: zkvote-relayer
+        annotations:
+          summary: "Cross-tenant data access violation detected on ZK-VOTE relayer"
+          description: "A request accessed data belonging to another tenant. Immediate investigation required."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
+
+      - alert: ZKVoteVoteRejectionSpike
+        expr: increase(zkvote_proof_submissions_total{status="rejected"}[5m]) > 25
+        for: 2m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: "Vote proof/election rejection volume is elevated"
+          description: "More than 25 vote submissions were rejected by the contract simulation in 5 minutes. Rejection reasons are intentionally collapsed; inspect redacted request correlation and Horizon simulation outcomes."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
+
+      - alert: ZKVoteNullifierConflictSpike
+        expr: increase(zkvote_vote_nullifier_conflicts_total[5m]) > 10
+        for: 2m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: "Duplicate vote nullifier conflicts are elevated"
+          description: "More than 10 locally confirmed election-scoped nullifier conflicts occurred in 5 minutes. This counter does not expose nullifier values."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
+
+      - alert: ZKVoteHorizonUnhealthy
+        expr: max by (job) (zkvote_endpoint_healthy{dependency="horizon"}) == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: zkvote-relayer
+        annotations:
+          summary: "All or a selected Horizon endpoint is unhealthy"
+          description: "A Horizon endpoint has remained unavailable for 2 minutes. Check endpoint failover, ledger lag, and transaction confirmation status; do not mark timed-out submissions successful."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
+
+      - alert: ZKVoteHorizonRpcErrors
+        expr: sum(rate(zkvote_endpoint_requests_total{dependency="horizon",outcome!="success"}[5m])) > 0.1
+        for: 3m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: "Horizon RPC errors are elevated"
+          description: "Horizon endpoint calls are failing at a sustained rate. Check failover, timeout, and transaction confirmation state before retrying writes."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/rotation-under-congestion.md"
+
+      - alert: ZKVoteHorizonLatencyHigh
+        expr: zkvote_endpoint_latency_ewma_seconds{dependency="horizon"} > 5
+        for: 5m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: "Horizon latency exceeds the configured five-second boundary"
+          description: "Horizon endpoint latency EWMA is above 5 seconds for 5 minutes. Investigate RPC health and queueing; do not increase request timeouts as a workaround."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/rotation-under-congestion.md"
+
+      - alert: ZKVoteJobSchedulerFailures
+        expr: increase(zkvote_job_scheduler_runs_total{outcome="failure"}[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: "Background job scheduler tick failed"
+          description: "At least one scheduler tick failed in the last 10 minutes. Inspect job_scheduler_tick_error logs and confirm maintenance/reconciliation resumed."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
+
+      - alert: ZKVoteRateLimitRejectionSaturation
+        expr: sum by (limiter) (rate(zkvote_rate_limit_rejections_total[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: "Sustained rate-limit rejection saturation for {{ $labels.limiter }}"
+          description: "A configured limiter has rejected more than 0.5 requests/second for 5 minutes. Confirm expected traffic or investigate abuse; do not raise limits without review."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
+
+      - alert: ZKVoteRelayerReconciliationMismatch
+        expr: |
+          increase(zkvote_reconciliation_mismatch_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+          service: zkvote-relayer
+        annotations:
+          summary: "ZK-VOTE relayer tally reconciliation mismatch"
+          description: "On-chain vote tally does not match the relayer's local count. Data integrity issue."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
+
+      - alert: ZKVoteRelayerDaoTallyMismatch
+        expr: |
+          increase(zkvote_reconciliation_mismatch_total{component="dao_tally"}[5m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+          service: zkvote-relayer
+        annotations:
+          summary: "ZK-VOTE DAO tally mismatch between local and on-chain state"
+          description: "Local DAO tally diverges from on-chain tally. Governance integrity at risk."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
+
+      - alert: ZKVoteRelayerDaoReconciliationStale
+        expr: |
+          time() - zkvote_dao_reconciliation_last_ok_timestamp_seconds > 3600
+        for: 10m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: "ZK-VOTE DAO reconciliation has not run in over 1 hour"
+          description: "The last successful DAO reconciliation is more than 1 hour old. Stale governance state possible."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/rotation-under-congestion.md"
+
+      - alert: ZKVoteAuditChainBroken
+        expr: zkvote_audit_chain_valid == 0
+        labels:
+          severity: critical
+          service: zkvote-relayer
+        annotations:
+          summary: "ZK-VOTE audit log failed verification"
+          description: "The audit hash chain is broken or no longer matches its external anchor. Treat as tampering until proven otherwise."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/AUDIT_LOG_ANCHORING.md"
+
+      - alert: ZKVoteAuditAnchorStale
+        expr: |
+          time() - zkvote_audit_anchor_last_success_timestamp_seconds > 3 * 3600
+        for: 10m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: "ZK-VOTE audit log has not been confirmed against its anchor"
+          description: "No successful anchor cycle for over 3 hours (or anchoring is not configured)."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/AUDIT_LOG_ANCHORING.md"

@@ -21,7 +21,8 @@ import { fileURLToPath } from "url";
 import { getDb, initDb, closeDb } from "./db.js";
 import { log } from "./logger.js";
 import { config } from "../config.js";
-import { probeBackupFile, encryptBackupFile, decryptBackupFile, BackupCryptoError, } from "./backupCrypto.js";
+import { probeBackupFile, encryptBackupFile, decryptBackupFile, assertBackupUsesCurrentKey, BackupCryptoError, } from "./backupCrypto.js";
+import { backupAgeSeconds, backupRestoreDrillTotal } from "./metrics.js";
 import { ensureBackupEncryptionKey, getCandidateBackupKeys, getBackupEncryptionState, } from "./backupKeyManager.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,6 +30,8 @@ const BACKUP_DIR = path.join(__dirname, "..", "..", "data", "backups");
 const LITESTREAM_CONFIG_PATH = path.join(__dirname, "..", "..", "litestream.yml");
 // In-memory state for backup metrics and status
 let lastBackupAt = null;
+// Exposed for JobScheduler's backup-age tick without an import cycle (#600).
+globalThis.__lastBackupAt = () => lastBackupAt;
 let lastBackupStatus = "none";
 let lastBackupError = null;
 let lastBackupEncrypted = false;
@@ -130,6 +133,10 @@ export async function createBackup(options = {}) {
             }
             keyId = key.keyId;
             await encryptBackupFile(plainSnapshotPath, backupFilePath, key.key);
+            // Forward secrecy (#600): the fresh snapshot must be bound to the
+            // CURRENT key id. If rotation happened but the writer still used the old
+            // key, fail loudly instead of shipping a future-decryptable backup.
+            assertBackupUsesCurrentKey(backupFilePath, key.keyId);
             // The plaintext snapshot must never be left behind.
             fs.unlinkSync(plainSnapshotPath);
         }
@@ -168,6 +175,14 @@ export async function createBackup(options = {}) {
         lastBackupError = null;
         lastBackupEncrypted = encrypted;
         backupCount++;
+        try {
+            // Fresh backup: age resets to ~0 so the staleness alert can fire when
+            // litestream/S3 replication stalls (#600).
+            backupAgeSeconds.set(0);
+        }
+        catch {
+            /* metrics unavailable in unit tests */
+        }
         log("info", "db_backup_complete", {
             fileName: finalName,
             sizeBytes: stats.size,
@@ -490,12 +505,24 @@ export async function verifyRestore(backupFilePath) {
             integrity: "ok",
             tableCount,
         });
+        try {
+            backupRestoreDrillTotal.inc({ status: "ok" });
+        }
+        catch {
+            /* metrics unavailable in unit tests */
+        }
         return {
             success: true,
             message: `Restore drill passed: integrity ok, ${tableCount} tables, ${encrypted ? "decrypted" : "plaintext"}`,
         };
     }
     catch (err) {
+        try {
+            backupRestoreDrillTotal.inc({ status: "error" });
+        }
+        catch {
+            /* metrics unavailable in unit tests */
+        }
         return {
             success: false,
             message: "Restore drill failed",

@@ -1,6 +1,15 @@
 -- ============================================
 -- Migration 007: Multi-tenant resource isolation & audit trail backfill
 -- ============================================
+--
+-- tenant_id here scopes each API client's own private resources (audit
+-- entries, payment jobs, webhook subscriptions, abuse-detection records —
+-- see backend/src/services/abuseDetection.ts and services/webhook.ts),
+-- derived from req.authClientId at request time. The 'default' value is
+-- only the backfill for rows that existed before this migration; it is not
+-- evidence tenancy is disabled. Public, on-chain data (DAOs, proposals,
+-- votes) is intentionally not tenant-scoped at all — see the note in
+-- backend/src/routes/daos.ts.
 
 -- 1. Add tenant_id to audit_log and backfill NULL audit entries
 ALTER TABLE audit_log ADD COLUMN tenant_id TEXT DEFAULT 'default';

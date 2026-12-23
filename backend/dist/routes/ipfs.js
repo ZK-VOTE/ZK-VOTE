@@ -8,13 +8,15 @@ import { createHash } from "node:crypto";
 import { Router } from "express";
 import multer from "multer";
 import sharp from "sharp";
+import { fileTypeFromBuffer } from "file-type";
 import { config, LIMITS, ALLOWED_IMAGE_MIMES } from "../config.js";
 import { log } from "../services/logger.js";
 import * as ipfsService from "../services/ipfs.js";
 import { authGuard, auditLog, queryLimiter, ipfsUploadLimiter, ipfsReadLimiter, validateParams, noteDegraded, sendPartial, bodyLimit, } from "../middleware/index.js";
 import { cidParamsSchema } from "../validation/schemas.js";
 import { markDegraded, markHealthy, setLkg, getLkg, ipfsLkgKey, enqueueDegradedWrite, drainIpfsPinQueue, } from "../services/service-health.js";
-import { detectMimeType, validationLock } from "../utils/magic-bytes.js";
+import { detectMimeType, hasSafeImageDimensions, validationLock, } from "../utils/magic-bytes.js";
+import { assertMalwareFree } from "../services/malwareScanner.js";
 const router = Router();
 // ============================================
 // IPFS SECURITY MIDDLEWARE
@@ -36,6 +38,7 @@ router.use(["/ipfs/:cid", "/ipfs/image/:cid"], (req, res, next) => {
 // MULTER CONFIGURATION (FILE UPLOADS)
 // ============================================
 const MAX_IMAGE_DIMENSION = 4096;
+const MAX_IMAGE_PIXELS = MAX_IMAGE_DIMENSION * MAX_IMAGE_DIMENSION;
 const ALLOWED_IMAGE_MIME_SET = new Set(ALLOWED_IMAGE_MIMES);
 const FORBIDDEN_IMAGE_MIMES = new Set([
     "image/svg+xml",
@@ -113,10 +116,15 @@ async function processImageUpload(file) {
     if (!declaredMime || !isAllowedImageMime(declaredMime)) {
         throw invalidUpload(`Unsupported file type: ${file.mimetype || "unknown"}. Allowed: JPEG, PNG, GIF, WebP, AVIF, HEIC.`, "INVALID_FILE_TYPE");
     }
-    const detectedMime = detectMimeType(file.buffer);
-    if (!detectedMime || !isAllowedImageMime(detectedMime)) {
-        throw invalidUpload(`File content is not a supported image (detected: ${detectedMime || "unknown"}).`, "INVALID_FILE_TYPE");
+    const magicMime = detectMimeType(file.buffer);
+    const libraryType = await fileTypeFromBuffer(file.buffer);
+    if (!magicMime || !libraryType || !isAllowedImageMime(libraryType.mime)) {
+        throw invalidUpload(`File content is not a supported image (detected: ${libraryType?.mime || magicMime || "unknown"}).`, "INVALID_FILE_TYPE");
     }
+    if (magicMime !== libraryType.mime) {
+        throw invalidUpload(`Image detectors disagreed (${magicMime} vs ${libraryType.mime}).`, "MIME_MISMATCH");
+    }
+    const detectedMime = libraryType.mime;
     if (detectedMime !== declaredMime) {
         throw invalidUpload(`File content (${detectedMime}) does not match declared MIME type (${declaredMime}).`, "MIME_MISMATCH");
     }
@@ -124,9 +132,16 @@ async function processImageUpload(file) {
     if (threats.length > 0) {
         throw invalidUpload(`Upload rejected as potentially malicious (${threats.join(", ")}).`, "MALICIOUS_CONTENT");
     }
+    const scan = await assertMalwareFree(file.buffer);
+    if (!hasSafeImageDimensions(file.buffer, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS)) {
+        throw invalidUpload(`Image dimensions exceed maximum allowed ${MAX_IMAGE_DIMENSION}x${MAX_IMAGE_DIMENSION}.`, "IMAGE_DIMENSIONS_EXCEEDED");
+    }
     let metadata;
     try {
-        metadata = await sharp(file.buffer, { failOn: "error" }).metadata();
+        metadata = await sharp(file.buffer, {
+            failOn: "error",
+            limitInputPixels: MAX_IMAGE_PIXELS,
+        }).metadata();
     }
     catch {
         throw invalidUpload("Unable to read image metadata.", "INVALID_IMAGE");
@@ -139,7 +154,10 @@ async function processImageUpload(file) {
     }
     let sanitizedBuffer;
     try {
-        sanitizedBuffer = await sharp(file.buffer, { failOn: "error" })
+        sanitizedBuffer = await sharp(file.buffer, {
+            failOn: "error",
+            limitInputPixels: MAX_IMAGE_PIXELS,
+        })
             .rotate()
             .withMetadata(false)
             .toBuffer();
@@ -160,6 +178,7 @@ async function processImageUpload(file) {
         width: metadata.width,
         height: metadata.height,
         hash: createHash("sha256").update(file.buffer).digest("hex"),
+        scan,
     };
 }
 const upload = multer({
@@ -308,7 +327,9 @@ authGuard, auditLog("ipfs_upload_image"), ipfsUploadLimiter, (req, res, next) =>
             req.user?.id ??
             req.auth?.sub ??
             "authenticated";
-        const initialHash = createHash("sha256").update(req.file.buffer).digest("hex");
+        const initialHash = createHash("sha256")
+            .update(req.file.buffer)
+            .digest("hex");
         const { processed, result } = await validationLock.acquire(initialHash, async () => {
             const p = await processImageUpload(req.file);
             log("info", "ipfs_upload_image", {
@@ -336,6 +357,7 @@ authGuard, auditLog("ipfs_upload_image"), ipfsUploadLimiter, (req, res, next) =>
             originalSize: req.file.size,
             filename: req.file.originalname,
             mimeType: processed.mimeType,
+            scan: { scanner: processed.scan.scanner, status: processed.scan.status },
         });
     }
     catch (err) {
@@ -344,6 +366,9 @@ authGuard, auditLog("ipfs_upload_image"), ipfsUploadLimiter, (req, res, next) =>
             code: err.code,
             type: "image",
         });
+        if (err.code === "SCANNER_UNAVAILABLE") {
+            return res.status(503).json({ error: "IPFS malware scanner unavailable; upload was not pinned" });
+        }
         if (err.code &&
             [
                 "INVALID_FILE_TYPE",
@@ -387,6 +412,9 @@ router.post("/ipfs/metadata", bodyLimit("50kb"), authGuard, auditLog("ipfs_uploa
         return res.status(503).json({ error: "IPFS service not configured" });
     }
     try {
+        // Scan the raw payload before sanitization or pinning so malicious bytes
+        // cannot enter the CID registry through the metadata upload path.
+        const scan = await assertMalwareFree(Buffer.from(JSON.stringify(metadata)));
         // Sanitize metadata to prevent XSS attacks
         const sanitizedMetadata = ipfsService.sanitizeMetadata(metadata);
         log("info", "ipfs_upload_metadata", { size: metadataSize });
@@ -396,10 +424,17 @@ router.post("/ipfs/metadata", bodyLimit("50kb"), authGuard, auditLog("ipfs_uploa
         res.json({
             cid: result.cid,
             size: result.size,
+            scan: { scanner: scan.scanner, status: scan.status },
         });
     }
     catch (err) {
         const message = err.message;
+        if (err.code === "SCANNER_UNAVAILABLE") {
+            return res.status(503).json({ error: "IPFS malware scanner unavailable; upload was not pinned" });
+        }
+        if (err.code === "MALICIOUS_CONTENT") {
+            return res.status(400).json({ error: "Upload rejected and quarantined by malware scanner" });
+        }
         log("error", "ipfs_upload_failed", {
             error: message,
             type: "metadata",

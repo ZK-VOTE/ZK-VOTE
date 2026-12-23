@@ -16,6 +16,9 @@ use membership_sbt::MembershipSbtClient;
 use membership_tree::MembershipTreeClient;
 use voting::{Proof, VerificationKey, VoteMode, VotingClient};
 
+// `set_vk` needs an MPC attestation source; without one it panics before
+// the test asserts anything. See zkvote_integration_tests::test_support.
+use zkvote_integration_tests::test_support::attach_transcript_registry;
 // Local mirror of the voting contract's DataKey for storage surgery in tests
 #[contracttype]
 #[derive(Clone)]
@@ -133,17 +136,28 @@ const REAL_COMMITMENT_HEX: &str =
 const REAL_NULLIFIER_HEX: &str = "0cbc551a937e12107e513efd646a4f32eec3f0d2c130532e3516bdd9d4683a50";
 
 fn setup_contracts(env: &Env) -> (Address, Address, Address, Address, Address) {
-    let registry_id = env.register(dao_registry::DaoRegistry, ());
+    let registry_id = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let sbt_id = env.register(membership_sbt::MembershipSbt, (registry_id.clone(),));
     let tree_id = env.register(
         membership_tree::MembershipTree,
         (sbt_id.clone(), registry_id.clone()),
     );
+    env.mock_all_auths();
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&2, &tree_id);
     let guardian = Address::generate(env);
     let voting_id = env.register(
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
+    // `set_vk` is fail-closed without a transcript registry (#662).
+    zkvote_integration_tests::testkit::install_permissive_transcript_registry(env, &voting_id);
+
+    // Attestation source for `set_vk` (see test_support module docs).
+    attach_transcript_registry(env.clone(), &voting_id);
 
     let admin = Address::generate(env);
 

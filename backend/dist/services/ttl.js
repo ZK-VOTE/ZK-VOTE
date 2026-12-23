@@ -1,6 +1,7 @@
 // @ts-nocheck
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { config, isValidContractId } from "../config.js";
+import { parseFeeStringToStroops, STROOPS_PER_XLM } from "../utils/stellarAmount.js";
 let ttlDeps = null;
 /** Explicitly wire the TTL service's dependencies (composition root only). */
 export function initTtlService(d) {
@@ -65,8 +66,10 @@ async function submitCall(contractId, method, args = []) {
             await deps().waitForTransaction(sendResult.hash, 15);
             let feeXlm;
             try {
-                const feeStr = prepared.fee;
-                feeXlm = Number(feeStr) / 10_000_000;
+                const feeStroops = parseFeeStringToStroops(String(prepared.fee));
+                // Display-only: safe to narrow to Number here because fee values fit
+                // comfortably within Number.MAX_SAFE_INTEGER (max tx fee ~1 XLM).
+                feeXlm = Number(feeStroops) / Number(STROOPS_PER_XLM);
             }
             catch {
                 /* fee parsing is best-effort */

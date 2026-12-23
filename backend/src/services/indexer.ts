@@ -7,6 +7,10 @@
  */
 
 import * as StellarSdk from "@stellar/stellar-sdk";
+import {
+  notificationFromIndexedEvent,
+  publishNotificationEventSafely,
+} from "./notifications/index.js";
 import path from "path";
 import { fileURLToPath } from "url";
 import * as db from "./db.js";
@@ -64,7 +68,59 @@ const EVENT_TYPES: Record<string, string> = {
   ProposalClosedEvent: "proposal_closed",
   ProposalArchivedEvent: "proposal_archived",
   VoteEvent: "vote_cast",
+  // SEP-41 token events (ZV-065)
+  MintEvent: "token_mint",
+  BurnEvent: "token_burn",
+  TransferEvent: "token_transfer",
+  DelegateChanged: "token_delegate",
+  Checkpoint: "token_checkpoint",
+  // Protocol upgrade / migration (prepare -> verify -> commit / rollback).
+  // Indexers use these to pause vote ingestion during a migration window and
+  // to surface the manifest hash that pins the release train.
+  ContractUpgraded: "contract_upgraded",
+  StorageMigratedEvent: "storage_migrated",
+  ContractRollbackEvent: "contract_rollback",
+  UpgradePreparedEvent: "upgrade_prepared",
+  UpgradeVerifiedEvent: "upgrade_verified",
+  MigrationWindowEvent: "migration_window",
+  DaoMigrationEvent: "circuit_migration_started",
+  CircuitUpgradedEvent: "circuit_upgraded",
 };
+
+/**
+ * Election start/end notifications (#886). Runs only for newly stored events,
+ * so a re-indexed ledger does not notify twice, and never throws into the indexer.
+ */
+function notifySubscribers(event: EventInput): void {
+  const notification = notificationFromIndexedEvent(event);
+  if (notification) publishNotificationEventSafely(notification);
+}
+
+/** `#[contractevent]` publishes topic[0] as the snake_case struct name. */
+const toTopicName = (name: string): string =>
+  name
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase();
+
+/**
+ * Stored type by topic name. Both spellings are accepted so events ingest
+ * whichever way they were published.
+ */
+const TYPE_BY_TOPIC = new Map(
+  Object.entries(EVENT_TYPES).flatMap(([name, type]) => [
+    [name, type],
+    [toTopicName(name), type],
+  ]),
+);
+
+/** u64 and U256 decode to BigInt, which cannot be stored as JSON. */
+const toJsonSafe = (value: unknown): unknown =>
+  JSON.parse(
+    JSON.stringify(value, (_key, v) =>
+      typeof v === "bigint" ? v.toString() : v,
+    ),
+  );
 
 /** Parsed event from the chain */
 interface ParsedEvent {
@@ -144,9 +200,28 @@ const log = (level: LogLevel, event: string, meta: LogMeta = {}): void => {
 // ============================================
 
 /**
+ * Soroban emits `#[contractevent]` names in snake_case (`vote_event`) while
+ * EVENT_TYPES is keyed by the Rust struct name, so match ignoring case and "_".
+ */
+const normaliseEventName = (name: string): string => name.replace(/_/g, "").toLowerCase();
+const EVENT_TYPES_BY_NAME = new Map(
+  Object.entries(EVENT_TYPES).map(([name, type]) => [normaliseEventName(name), type]),
+);
+
+/** U256/u64 values decode to BigInt, which JSON cannot serialise: use decimal strings. */
+function toJsonSafe(value: unknown): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (Array.isArray(value)) return value.map(toJsonSafe);
+  if (value !== null && typeof value === "object" && !(value instanceof Uint8Array)) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, toJsonSafe(v)]));
+  }
+  return value;
+}
+
+/**
  * Parse contract event data from Soroban RPC
  */
-function parseEventData(event: {
+export function parseEventData(event: {
   topic?: StellarSdk.xdr.ScVal[];
   value?: StellarSdk.xdr.ScVal;
   ledger?: number;
@@ -163,11 +238,14 @@ function parseEventData(event: {
 
     if (topics.length > 0) {
       const eventName = StellarSdk.scValToNative(topics[0]) as string;
-      eventType = EVENT_TYPES[eventName] ?? eventName;
+      eventType = EVENT_TYPES_BY_NAME.get(normaliseEventName(eventName)) ?? eventName;
 
       if (topics.length > 1) {
         try {
-          daoId = Number(StellarSdk.scValToNative(topics[1]));
+          // Some events are keyed by an address, not a DAO (e.g. token
+          // transfers). NaN would fail the whole batch at insert time.
+          const topicDaoId = Number(StellarSdk.scValToNative(topics[1]));
+          if (Number.isFinite(topicDaoId)) daoId = topicDaoId;
         } catch {
           // Not a DAO ID
         }
@@ -191,7 +269,7 @@ function parseEventData(event: {
 
     if (data) {
       try {
-        parsed = StellarSdk.scValToNative(data) as Record<string, unknown>;
+        parsed = toJsonSafe(StellarSdk.scValToNative(data)) as Record<string, unknown>;
       } catch {
         // Keep raw
       }
@@ -200,7 +278,11 @@ function parseEventData(event: {
     return {
       type: eventType,
       daoId,
-      data: proposalId === null ? parsed : { proposalId, ...parsed },
+      data: {
+        ...(proposalId === null ? {} : { proposalId }),
+        schema_version: 1,
+        ...parsed,
+      },
       ledger: event.ledger ?? 0,
       txHash: event.txHash ?? null,
       timestamp: new Date().toISOString(),
@@ -235,7 +317,7 @@ const EVENTS_PAGE_LIMIT = 100;
  * events permanently. Follow the response cursor until a short page, and
  * drop anything past `endLedger` (cursor pages aren't bounded by it).
  */
-async function fetchContractEvents(
+export async function fetchContractEvents(
   server: StellarSdk.rpc.Server,
   contractId: string,
   startLedger: number,
@@ -262,8 +344,14 @@ async function fetchContractEvents(
       all.push(event);
     }
     const last = pageEvents[pageEvents.length - 1];
-    const next = (page as { cursor?: string }).cursor ?? last?.pagingToken ?? last?.id;
-    if (pastEnd || pageEvents.length < EVENTS_PAGE_LIMIT || !next || next === cursor) {
+    const next =
+      (page as { cursor?: string }).cursor ?? last?.pagingToken ?? last?.id;
+    if (
+      pastEnd ||
+      pageEvents.length < EVENTS_PAGE_LIMIT ||
+      !next ||
+      next === cursor
+    ) {
       return { events: all };
     }
     cursor = next;
@@ -364,6 +452,7 @@ async function pollEvents(
                   };
                   if (db.addEvent(eventInput)) {
                     count++;
+                    notifySubscribers(eventInput);
                     recordInteraction("db", "db.addEvent", {
                       daoId: eventInput.daoId,
                       type: eventInput.type,
@@ -761,7 +850,9 @@ export function getIndexedDaos(): number[] {
 /**
  * Ingest an event through the backpressure queue
  */
-export async function pushStreamEvent(eventInput: EventInput): Promise<boolean> {
+export async function pushStreamEvent(
+  eventInput: EventInput,
+): Promise<boolean> {
   eventQueue.push(eventInput);
   indexerQueueDepth.set(eventQueue.length);
 
@@ -793,6 +884,7 @@ export async function drainEventQueue(): Promise<number> {
       for (const item of batch) {
         if (db.addEvent(item)) {
           processed++;
+          notifySubscribers(item);
           indexerEventsProcessed.inc({ event_type: "stream_indexed" }, 1);
         }
       }

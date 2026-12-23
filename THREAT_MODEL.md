@@ -9,6 +9,8 @@ Scope: current multi-tenant Soroban contracts (registry, membership-sbt, members
 - **Relay (malicious)**: may drop/delay/reorder/alter submissions; holds its own key to sign transactions.
 - **Contract admin (per DAO)**: can set VK, manage membership (via SBT/tree), and create proposals; not trusted with anonymity or vote integrity beyond defined controls.
 - **Chain validators**: assumed honest in execution; P25 host functions enforce cryptography.
+- **Financial abuse actor (NEW - SPIKE-147)**: attempts wash payments, structuring, mule convergence, or rapid cycling through `/pay`, `/pay/batch`, `/ramp` endpoints to launder funds, farm rewards, or evade thresholds. Operates at metadata level (payment timing, amounts, destinations) without accessing vote linkage.
+- **KYC data leakage actor (NEW - SPIKE-146)**: attempts to deanonymize voters by correlating anchor KYC data (from `/ramp` flows) with voting activity. Targets over-collected identity data, verbose anchor responses, or cross-subsystem joins (ramp identity ↔ ballot commitments).
 
 ## What Relays Learn / Can Do
 
@@ -101,13 +103,38 @@ pub fn assert_in_field(env: &Env, value: &U256) {
 }
 ```
 
-**Vote Circuit Public Signals (5 total):**
+**Vote Circuit Public Signals (6 total, in verifier order):**
 
-1. `nullifier` - Must be non-zero AND < r
-2. `root` - Merkle tree root, must be < r
+1. `root` - Merkle tree root, must be < r
+2. `nullifier` - Must be non-zero AND < r
 3. `dao_id` - DAO identifier (u64, always < r)
 4. `proposal_id` - Proposal identifier (u64, always < r)
-5. `vote_choice` - Boolean encoded as 0 or 1 (always < r)
+5. `vote_choice` - Candidate index; constrained to 32 bits and `< num_candidates`
+6. `num_candidates` - Candidate count; constrained to 32 bits and bound to the election configuration
+
+The canonical public-input order is `[root, nullifier, daoId, proposalId,
+voteChoice, numCandidates]`. `voteChoice` is not generally boolean for a
+multi-candidate proposal. The circuit also constrains the 32-bit integer ranges
+of `voteChoice` and `numCandidates`; the contract independently validates the
+proof signals and election values.
+
+## Verification boundaries for circuit soundness
+
+The verification layers have distinct responsibilities:
+
+| Layer | Responsibility | Not established by this layer |
+|---|---|---|
+| TLA+ | System transitions, state invariants, protocol/liveness model | Circom arithmetic constraint soundness |
+| Coq | Explicit properties of the modeled vote relation | Equivalence to compiled R1CS, Poseidon, or Groth16 |
+| Circom/R1CS | Compiled circuit constraints and signal layout | Intended policy correctness from compilation alone |
+| Groth16 | Proof verification against a specific VK and public inputs | That the circuit relation matches policy |
+| Soroban | On-chain proof, state, and authorization enforcement | Correct deployment/VK provenance without artifact verification |
+| Integration tests | Exercised end-to-end topology and failure behavior | Unbounded mathematical correctness |
+| Monitoring | Operational detection | Prevention or formal proof |
+
+See `formal-model/VOTE-CIRCUIT-COVERAGE.md` for exact Coq coverage, source
+mapping, and limitations. Existing TLA+ results must not be described as proof
+of the vote circuit's constraints.
 
 **Backend Validation:**
 
@@ -394,95 +421,108 @@ See [`docs/post-quantum-evaluation.md`](docs/post-quantum-evaluation.md) and [`d
 
 ### Explicitly deferred (not addressed by #167)
 
-- **Relayer front-running / proof-to-relayer binding**: this threat model
-  already documents relayer front-running as an accepted, low-severity risk
-  ("tally unaffected because votes are additive") rather than something the
-  system currently prevents. Binding a proof to a specific relayer would
-  mean adding `relayer_address` as a new circuit public signal, which
-  cascades into the Groth16 verifier's on-chain check and a new trusted
-  setup — a change that touches the same failure surface as a new
-  cryptographic parameter set and needs its own dedicated, carefully
-  reviewed pass rather than being bundled into this one.
+- **Relayer front-running / proof-to-relayer binding**: resolved by the
+  dedicated relayer-binding work described under "Relayer Binding (#361 /
+  ZV-029)" below. The binding is enforced off-circuit (caller-supplied
+  relayer + `require_auth()` + single-use nullifier), *not* by adding a
+  `relayer_address` circuit signal — that earlier approach was abandoned
+  because a public signal binds nothing a contract can verify and it broke
+  the Groth16 IC length. No new trusted setup was needed.
 - **Circuit constraint-count optimization** (tracked separately, #123): a
   multi-week circuit-engineering task independent of the security fixes
   above.
 
-## Relayer Address Binding (Issue #361)
+## Relayer Binding (Issue #361 / ZV-029)
 
-**Threat (from #167 deferred list)**: A malicious relayer could intercept
-a ZK proof and resubmit it through a different channel (different relayer or
-delayed resubmission) for strategic advantage. While the tally remains
-unaffected (votes are additive), voters may have preferences about:
+**Threat**: A relayer sees a ZK vote proof before submitting it. It can delay
+it, drop it, or try to push the same proof through a second channel under a
+different relayer identity. The tally is additive, so reordering does not
+change the result, but voters care about *which operator* carried their ballot
+and about not being deanonymized by attribution.
 
-- Which relayer processes their vote (trust/latency)
-- Voting order (time-sensitive elections)
-- Proof reuse prevention (cross-relayer replay)
+### Why the old 7th-signal design was abandoned
 
-**Mitigation (implemented in #361)**: Add `relayer_address` as the 7th public
-signal in the vote circuit (`vote.circom`) and 10th in the re-voting circuit
-(`vote_v2.circom`). The contract:
+Closed #361 originally added `relayerAddress` as a 7th public signal to
+`circuits/vote.circom`, with the contract passing a zero sentinel for it. That
+was wrong for two reasons:
 
-1. **Extracts relayer address** from the transaction signer (`env.invoker()`)
-2. **Converts to field element** via SHA-256 hash: `relayer_signal = SHA256(address_xdr)`
-3. **Validates field membership** (must be < BN254 scalar field modulus r, non-zero)
-4. **Includes in public signals** passed to Groth16 verifier
-5. **Proof verification fails** if `relayer_address` in circuit ≠ `actual_relayer_submitting`
+1. **A public signal binds nothing the verifier cannot check.** A Soroban
+   contract cannot observe which account invoked it, and `Env::auths()` is
+   test-only, so the signal was decorative.
+2. **It broke the verification key.** 7 public signals require 8 IC points,
+   while the contract's `VOTE_CIRCUIT_IC_LEN` and every call site used 6/7, so
+   no VK could be registered and the anonymous path was non-functional.
+   `scripts/drift-guard.mjs` now fails the build on any such disagreement.
 
-**Security properties**:
+The signal and its zero sentinel are gone. Public signals stay at 6:
+`[root, nullifier, daoId, proposalId, voteChoice, numCandidates]`.
 
-- **Proof binding**: A proof generated with `relayer_address=A` cannot be
-  resubmitted through relayer B; the pairing check will fail
-- **No nullifier pollution**: Nullifier remains deterministic per (voter, election),
-  unaffected by relayer change
-- **Election-scoped**: Each proof is bound to a specific relayer for a specific
-  election; not a global signature
-- **Frontend responsibility**: Frontend must pass correct relayer address when
-  generating proofs; incorrect address causes vote rejection
+### Enforced design
 
-**What this prevents**:
+The relayer is a **caller-supplied `Address`** on the relayer-aware
+entrypoints (`vote_with_relayer`, `vote_bls381_with_relayer`,
+`cast_votes_with_relayer`). `require_authorized_relayer`:
 
-- ✅ Cross-relayer proof reuse
-- ✅ Selective front-running via relayer switching
-- ✅ Proof harvesting and replay by malicious observer
+1. rejects the contract's own address as a sentinel;
+2. calls **`relayer.require_auth()`** — the relayer must have signed this
+   submission;
+3. when a guardian-managed allowlist is configured, requires membership
+   (`InvalidRelayerAddress` otherwise). With no allowlist the relayer's own
+   auth is still required, so unconfigured deployments work.
 
-**What this does NOT prevent**:
+### Submission-context attribution (no deanonymization)
 
-- ❌ Front-running within a single relayer (still possible)
-- ❌ Censorship (relayer can still drop votes)
-- ❌ Ordering attacks if coordinated with proposer
-- ❌ Nullifier censorship (relayer knows nullifier from proof)
+`RelayerAttributionEvent` carries `(dao_id, proposal_id, nullifier, relayer,
+path)`. It contains **no voter address, secret, salt, blinding factor or
+commitment**. The nullifier is already public in `VoteEvent`; attribution
+therefore does not link a voter identity to a relayer.
 
-**Privacy impact**: Relayer address is now a public signal (visible on-chain in
-proof verification). Voters with different relayers will have different proofs.
-No new privacy leakage: relayer addresses are already known from transaction
-signing.
+### Why a different relayer cannot submit an intercepted proof
 
-**Backward compatibility**: This is a breaking change:
+The nullifier is consumed in the checks-effects-interactions phase, before
+proof verification. It is scoped to `(dao_id, proposal_id)`. Once relayer A's
+submission succeeds, relayer B replaying the same `(proof, nullifier)` fails
+with `AlreadySubmitted`. The attribution event records which relayer spent it
+first. This is the enforceable form of the binding the 7th signal claimed to
+provide.
 
-- Old 6-signal proofs (without relayer_address) will fail verification with
-  new 7-signal verification keys
-- Clients must upgrade to new circuit version to generate compatible proofs
-- Old proofs are explicitly rejected by the new contract
+### Batch parity
 
-**Code changes**:
+`cast_votes_with_relayer` uses the same `require_authorized_relayer` and
+`emit_relayer_attribution` helpers as the single-vote path, emitting one
+attribution event per ballot. There is no BLS batch entrypoint; the BLS single
+path uses the same helpers.
 
-- `circuits/vote.circom`: `signal input relayerAddress` added to template,
-  included in public signals list
-- `circuits/vote_v2.circom`: Same changes for re-voting circuit (10 signals total)
-- `contracts/voting/src/lib.rs`:
-  - Constants: `NUM_PUBLIC_SIGNALS = 7`, `VOTE_CIRCUIT_IC_LEN = 8`
-  - Error codes: `InvalidRelayerAddress = 69`, `RelayerMismatch = 70`
-  - Helper: `address_to_u256()` converts address to field element
-  - Both `vote()` and `vote_bls381()` validate and include relayer signal
-- `frontend/src/lib/zkproof.ts`: Pass relayer address when generating proofs
-- `backend/src/services/stellar.ts`: Extract relayer from keypair, pass to frontend
+### Rotation
 
-**Deployment impact**:
+Guardian-only `add_relayer` / `remove_relayer` / `rotate_relayer` manage the
+allowlist (`RelayerRotationEvent`). Removing the last member deactivates the
+set. `set_require_relayer_on_legacy(true)` opts into refusing the legacy
+relayer-less entrypoints; by default they remain callable for backward
+compatibility.
 
-- New verification keys must be generated (IC vector length: 7 → 8)
-- Groth16 trusted setup must be rerun (new circuit, new parameters)
-- KAT (Known Answer Test) must validate circuit and on-chain match
-- All clients must upgrade to new frontend/backend before voting
+### What this prevents / does not prevent
+
+- ✅ A different relayer resubmitting an intercepted proof (`AlreadySubmitted`)
+- ✅ Unauthorized relayers submitting when an allowlist is configured
+- ✅ Auditable relayer attribution without voter deanonymization
+- ❌ Censorship by a relayer that already holds the proof
+- ❌ Ordering changes within a single authorized relayer (tally is additive)
+
+### Privacy impact
+
+The relayer address is visible on-chain (it signs the transaction and appears
+in the attribution event); relayer addresses were already public from tx
+signing. The voter remains known only by the election-scoped nullifier, so
+attribution does not deanonymize them.
+
+### Backward compatibility
+
+No circuit change, no new verification key, no trusted setup. Existing
+`vote` / `vote_bls381` / `cast_votes` signatures are unchanged; their callers
+keep compiling. Clients that want attribution use the `*_with_relayer`
+entrypoints. See `RELAYER_BINDING_DESIGN.md` and
+`RELAYER_BINDING_IMPLEMENTATION_STATUS.md`.
 
 ## Voter Deanonymization at Registration (Issue #122)
 
@@ -631,3 +671,73 @@ In an unmitigated "single-laptop setup", a single ceremony runner evaluates Phas
    - State-machine verification in `formal-model/TranscriptRegistry.tla` formally proves:
      - `UnattestedVKNeverActive`: An unattested verification key can never be set as active in voting.
      - `MinContributorsEnforced`: No transcript with $< 3$ contributors can ever be verified.
+
+---
+
+## Cross-DAO Observer & Secret Reuse Threat Model
+
+### Adversary Profile: Global Cross-DAO Observer
+The global observer is an adversary (such as an analytics firm, indexer, or compromised DAO admin) monitoring public state across multiple DAOs on Stellar:
+- Reads all on-chain `MembershipTree` commitments: `Poseidon(DOMAIN_TAG, secret, salt, blindingFactor)`.
+- Reads all submitted `Voting` nullifiers: `Poseidon(secret, daoId, proposalId)`.
+- Observes voting timestamps and tree insertion sequence.
+
+### Attack Vector: Identity Linkage via Shared Preimage
+When voters reuse raw `(secret, salt)` pairs across multiple DAOs:
+1. **Commitment Unification**: Identical leaf hashes appear in multiple DAO trees. An observer immediately intersects the trees and concludes that the exact same person is a member of DAOs A, B, and C.
+2. **Targeted Nullifier Testing**: If a malicious DAO admin acquires or forces exposure of the voter's raw secret in DAO A, the admin can compute `Poseidon(secret, daoId_B, proposalId_B)` to deanonymize the voter's ballot choices in DAO B.
+3. **Behavioral Timing Correlation**: Correlating leaf registration and vote submission times across trees with shared credentials deanonymizes complete governance portfolios.
+
+### Mitigations & Cryptographic Guarantees
+1. **Strict Per-DAO KDF Standard**:
+   `secret_dao = BigInt(SHA-256("zkvote:secret:" || daoId || masterSecret))`
+   `salt_dao = BigInt(SHA-256("zkvote:salt:" || daoId || masterSecret))`
+   `blinding_dao = BigInt(SHA-256("zkvote:blinding:" || daoId || masterSecret))`
+2. **Blast Radius Isolation**:
+   Because `secret_dao` is computationally decoupled between distinct `daoId`s under the random oracle model (SHA-256), compromise of any single DAO admin reveals zero information regarding the voter's nullifiers or commitments in any other DAO.
+3. **Client-Side Enforcement & Migration**:
+   Frontend `derivePerDaoCredentials` derives credentials per DAO automatically, while standalone un-bound generation is marked deprecated. Rotation protocols allow members to register fresh per-DAO commitments without linkability carryover.
+
+## Relayer Treasury-Key Compromise: 2-of-3 Signer Mitigation
+
+### Threat
+
+The legacy local relayer model places a complete Stellar account secret in one
+runtime secret (`RELAYER_SECRET_KEY`). An attacker who obtains it can authorize
+payments or swaps until the account's signer weights are changed or its funds
+are moved. API rate limits and request authentication do not constrain a thief
+signing directly with that key.
+
+### Threshold-mode controls
+
+- In `RELAYER_SIGNER_TYPE=threshold`, the backend gathers signatures from three
+  distinct Vault Transit/HSM participants and accepts only two valid signatures
+  over the exact Stellar transaction hash.
+- The Stellar account must have master weight 0, each participant at weight 1,
+  and low/medium/high thresholds set to 2. This account configuration is part
+  of the security boundary; backend quorum code alone cannot prevent a legacy
+  master key from signing if its on-chain weight remains nonzero.
+- Each Vault token is mounted from a separate permission-restricted file and
+  policy-scoped to one signing key. Remote errors, malformed signatures,
+  invalid signatures, wrong source accounts, and unavailable quorum fail
+  closed. `zkvote_relayer_threshold_signing_total` and
+  `ZKVoteRelayerThresholdQuorumUnavailable` expose quorum failures without
+  unbounded metric labels.
+- One participant key compromise yields at most one account signer weight and
+  is insufficient to authorize a transaction. Compromise of two participant
+  credentials, Vault/HSM administration spanning two custodians, or a change to
+  account signer weights remains sufficient to drain funds.
+
+### Scope and residual limitation
+
+The implementation coordinates Stellar-native 2-of-3 multisignatures; it does
+**not** implement Shamir secret sharing or a FROST DKG. Custodians hold separate
+complete Ed25519 keys, not mathematical shares of one key. This is a supported
+Stellar authorization threshold and avoids reconstructing a single hot secret,
+but DKG ceremony automation and independent on-chain configuration verification
+remain operational requirements. Production rollout must confirm the signer
+weights on the intended network and remove the old master secret from runtime
+and secret storage. No production access-log or Horizon transaction-hash audit
+is implied by the code-level tests; incident response must compare retained
+access logs and Horizon records for the affected account and time window.
+

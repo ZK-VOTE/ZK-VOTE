@@ -520,56 +520,41 @@ router.post("/comment/edit", bodyLimit("100kb"), authGuard, commentLimiter, (asy
             StellarSdk.nativeToScVal(daoId, { type: "u64" }),
             StellarSdk.nativeToScVal(proposalId, { type: "u64" }),
             StellarSdk.nativeToScVal(commentId, { type: "u64" }),
-            StellarSdk.xdr.ScVal.scvAddress(authorAddress.toScAddress()),
             StellarSdk.nativeToScVal(newContentCid, { type: "string" }),
+            StellarSdk.xdr.ScVal.scvAddress(authorAddress.toScAddress()),
         ];
         const operation = contract.call("edit_comment", ...args);
-        const { sendResult, result } = await withSequenceLock(async () => {
-            const account = await server.getAccount(relayerKeypair.publicKey());
-            const tx = new StellarSdk.TransactionBuilder(account, {
-                fee: "100000",
-                networkPassphrase: config.networkPassphrase,
-            })
-                .addOperation(operation)
-                .setTimeout(30)
-                .build();
-            const simResult = await callWithTimeout(() => simulateWithBackoff(() => server.simulateTransaction(tx)), "simulate_edit_comment");
-            if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
-                throw new Error("SIMULATION_FAILED:Failed to edit comment");
-            }
-            const preparedTx = StellarSdk.rpc
-                .assembleTransaction(tx, simResult)
-                .build();
-            preparedTx.sign(relayerKeypair);
-            const sr = await callWithTimeout(() => server.sendTransaction(preparedTx), "send_edit_comment");
-            if (sr.status === "ERROR") {
-                throw new Error("SUBMIT_FAILED");
-            }
-            const r = await callWithTimeout(() => waitForTransaction(sr.hash), "wait_for_edit_comment");
-            return { sendResult: sr, result: r };
+        const account = await server.getAccount(relayerKeypair.publicKey());
+        const tx = new StellarSdk.TransactionBuilder(account, {
+            fee: "100000",
+            networkPassphrase: config.networkPassphrase,
+        })
+            .addOperation(operation)
+            .setTimeout(30)
+            .build();
+        const simResult = await callWithTimeout(() => simulateWithBackoff(() => server.simulateTransaction(tx)), "simulate_edit_comment");
+        if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
+            const errDetail = JSON.stringify(simResult.error ?? simResult).slice(0, 500);
+            return res.status(400).json({ error: "Failed to edit comment", details: errDetail });
+        }
+        const preparedTx = StellarSdk.rpc.assembleTransaction(tx, simResult).build();
+        return res.status(200).json({
+            success: true,
+            prepared: true,
+            xdr: preparedTx.toXDR(),
+            daoId,
+            proposalId,
+            commentId,
+            author,
         });
-        if (result.status === "SUCCESS") {
-            log("info", "comment_edit_success", { daoId, proposalId, commentId });
-            res.json({ success: true, txHash: sendResult.hash });
-        }
-        else {
-            res.status(500).json({ error: "Transaction failed" });
-        }
     }
     catch (err) {
         const errMsg = err.message || "";
         log("error", "comment_edit_exception", { message: errMsg });
-        if (errMsg.startsWith("SIMULATION_FAILED:")) {
-            res
-                .status(400)
-                .json({ error: errMsg.slice("SIMULATION_FAILED:".length) });
+        if (errMsg.includes("Timeout:")) {
+            return res.status(504).json({ error: "Request timeout - please try again" });
         }
-        else if (errMsg === "SUBMIT_FAILED") {
-            res.status(500).json({ error: "Transaction submission failed" });
-        }
-        else {
-            res.status(500).json({ error: "Internal server error" });
-        }
+        return res.status(500).json({ error: "Internal server error" });
     }
 }));
 // ============================================
@@ -600,52 +585,37 @@ router.post("/comment/delete", bodyLimit("100kb"), authGuard, commentLimiter, (a
             StellarSdk.xdr.ScVal.scvAddress(authorAddress.toScAddress()),
         ];
         const operation = contract.call("delete_comment", ...args);
-        const { sendResult, result } = await withSequenceLock(async () => {
-            const account = await server.getAccount(relayerKeypair.publicKey());
-            const tx = new StellarSdk.TransactionBuilder(account, {
-                fee: "100000",
-                networkPassphrase: config.networkPassphrase,
-            })
-                .addOperation(operation)
-                .setTimeout(30)
-                .build();
-            const simResult = await callWithTimeout(() => simulateWithBackoff(() => server.simulateTransaction(tx)), "simulate_delete_comment");
-            if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
-                throw new Error("SIMULATION_FAILED:Failed to delete comment");
-            }
-            const preparedTx = StellarSdk.rpc
-                .assembleTransaction(tx, simResult)
-                .build();
-            preparedTx.sign(relayerKeypair);
-            const sr = await callWithTimeout(() => server.sendTransaction(preparedTx), "send_delete_comment");
-            if (sr.status === "ERROR") {
-                throw new Error("SUBMIT_FAILED");
-            }
-            const r = await callWithTimeout(() => waitForTransaction(sr.hash), "wait_for_delete_comment");
-            return { sendResult: sr, result: r };
+        const account = await server.getAccount(relayerKeypair.publicKey());
+        const tx = new StellarSdk.TransactionBuilder(account, {
+            fee: "100000",
+            networkPassphrase: config.networkPassphrase,
+        })
+            .addOperation(operation)
+            .setTimeout(30)
+            .build();
+        const simResult = await callWithTimeout(() => simulateWithBackoff(() => server.simulateTransaction(tx)), "simulate_delete_comment");
+        if (!StellarSdk.rpc.Api.isSimulationSuccess(simResult)) {
+            const errDetail = JSON.stringify(simResult.error ?? simResult).slice(0, 500);
+            return res.status(400).json({ error: "Failed to delete comment", details: errDetail });
+        }
+        const preparedTx = StellarSdk.rpc.assembleTransaction(tx, simResult).build();
+        return res.status(200).json({
+            success: true,
+            prepared: true,
+            xdr: preparedTx.toXDR(),
+            daoId,
+            proposalId,
+            commentId,
+            author,
         });
-        if (result.status === "SUCCESS") {
-            log("info", "comment_delete_success", { daoId, proposalId, commentId });
-            res.json({ success: true, txHash: sendResult.hash });
-        }
-        else {
-            res.status(500).json({ error: "Transaction failed" });
-        }
     }
     catch (err) {
         const errMsg = err.message || "";
         log("error", "comment_delete_exception", { message: errMsg });
-        if (errMsg.startsWith("SIMULATION_FAILED:")) {
-            res
-                .status(400)
-                .json({ error: errMsg.slice("SIMULATION_FAILED:".length) });
+        if (errMsg.includes("Timeout:")) {
+            return res.status(504).json({ error: "Request timeout - please try again" });
         }
-        else if (errMsg === "SUBMIT_FAILED") {
-            res.status(500).json({ error: "Transaction submission failed" });
-        }
-        else {
-            res.status(500).json({ error: "Internal server error" });
-        }
+        return res.status(500).json({ error: "Internal server error" });
     }
 }));
 // ============================================

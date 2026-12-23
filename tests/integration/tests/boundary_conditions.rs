@@ -14,12 +14,17 @@ use transcript_registry::TranscriptRegistryClient;
 use voting::{VerificationKey, VoteMode, VotingClient};
 
 fn setup_contracts(env: &Env) -> (Address, Address, Address, Address, Address, Address) {
-    let registry_id = env.register(dao_registry::DaoRegistry, ());
+    let registry_id = env.register(
+        dao_registry::DaoRegistry,
+        (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+    );
     let sbt_id = env.register(membership_sbt::MembershipSbt, (registry_id.clone(),));
     let tree_id = env.register(
         membership_tree::MembershipTree,
         (sbt_id.clone(), registry_id.clone()),
     );
+    env.mock_all_auths();
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&2, &tree_id);
     let guardian = Address::generate(env);
     let voting_id = env.register(
         voting::Voting,
@@ -28,6 +33,7 @@ fn setup_contracts(env: &Env) -> (Address, Address, Address, Address, Address, A
     let transcript_registry_id =
         env.register(transcript_registry::TranscriptRegistry, (registry_id.clone(),));
     VotingClient::new(env, &voting_id).set_transcript_registry(&transcript_registry_id);
+    dao_registry::DaoRegistryClient::new(&env, &registry_id).set_storage_writer(&1, &voting_id);
 
     let admin = Address::generate(env);
 

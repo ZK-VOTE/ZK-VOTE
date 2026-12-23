@@ -1,11 +1,24 @@
+x-hardened: &hardened
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
 services:
   frontend:
+    <<: *hardened
     build:
-      context: ./frontend
+      context: .
+      dockerfile: frontend/Dockerfile
       args:
         VITE_RELAYER_URL: https://server.zkvote.net
     ports:
       - "127.0.0.1:8081:8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 100
     restart: unless-stopped
     depends_on:
       backend:
@@ -13,30 +26,52 @@ services:
     networks: [observability]
 
   backend:
+    <<: *hardened
     build:
       context: ./backend
     ports:
       - "127.0.0.1:3002:8080"
     env_file:
       - ./backend/.env.production
+    environment:
+      DA_REQUIRED: "true"
+      ZK_VOTE_DB_PATH: /app/data/zkvote.db
     volumes:
       - backend-data:/app/data
+    tmpfs:
+      - /tmp
+    mem_limit: 1g
+    cpus: 2
+    pids_limit: 512
+    healthcheck:
+      # Liveness only: /health answers 503 during a dependency outage, which must not mark the container dead.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(() => process.exit(0), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
     restart: unless-stopped
     networks: [observability]
 
   prometheus:
+    <<: *hardened
     image: prom/prometheus:v3.5.0
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 256
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./monitoring/prometheus/zkvote-alerts.yml:/etc/prometheus/zkvote-alerts.yml:ro
+      - ./monitoring/prometheus/priority-queue-alerts.yml:/etc/prometheus/priority-queue-alerts.yml:ro
     secrets:
       - relayer_metrics_token
     depends_on: [backend]
     networks: [observability]
 
   grafana:
+    <<: *hardened
     image: grafana/grafana:12.1.1
     ports:
       - "127.0.0.1:3000:3000"
@@ -50,6 +85,52 @@ services:
       - grafana-data:/var/lib/grafana
     depends_on: [prometheus]
     networks: [observability]
+
+  prover:
+    <<: *hardened
+    build:
+      context: ./backend
+    profiles: ["cpu"]
+    environment:
+      - PROVER_MODE=worker
+      - PROVER_CONCURRENCY=4
+      - PROVER_QUEUE_LIMIT=100
+      - PROVER_TIMEOUT_MS=60000
+    mem_limit: 4g
+    cpus: 4
+    pids_limit: 512
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks: [observability]
+    restart: unless-stopped
+
+  prover-gpu:
+    <<: *hardened
+    build:
+      context: ./backend
+    profiles: ["gpu"]
+    environment:
+      - PROVER_MODE=worker
+      - PROVER_ACCELERATION=cuda
+      - PROVER_CONCURRENCY=8
+      - PROVER_QUEUE_LIMIT=200
+      - PROVER_TIMEOUT_MS=30000
+    mem_limit: 8g
+    cpus: 4
+    pids_limit: 512
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks: [observability]
+    restart: unless-stopped
 
 networks:
   observability:

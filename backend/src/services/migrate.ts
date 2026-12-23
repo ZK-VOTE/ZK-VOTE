@@ -155,7 +155,22 @@ export function loadMigrations(migrationsDir?: string): MigrationFile[] {
     });
   }
 
-  migrations.sort((a, b) => a.id.localeCompare(b.id));
+  migrations.sort((a, b) => a.id.localeCompare(b.id) || a.name.localeCompare(b.name));
+
+  // Fail closed on duplicate numeric IDs — ambiguous ordering on a fresh DB is
+  // worse than refusing to start (issue #1077).
+  const seen = new Map<string, string>();
+  for (const m of migrations) {
+    const prev = seen.get(m.id);
+    if (prev) {
+      throw new Error(
+        `Duplicate migration ID ${m.id}: "${prev}" and "${m.name}". ` +
+          "Migration IDs must be unique and ordered.",
+      );
+    }
+    seen.set(m.id, m.name);
+  }
+
   return migrations;
 }
 

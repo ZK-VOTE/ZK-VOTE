@@ -1,19 +1,35 @@
 import { Kysely } from "kysely";
-import { getDb } from "./db.js";
 import { createDialect, resolveDbBackend } from "./dbDialect.js";
+let sqliteProvider = null;
 /**
- * Kysely entry point for the relay.
- *
- * The dialect is chosen by `DB_BACKEND` (issue #305) instead of being hardwired
- * to SQLite. On the default `sqlite` backend this is byte-for-byte the previous
- * behaviour: Kysely reuses the existing better-sqlite3 connection returned by
- * `getDb()` rather than opening its own. On `postgres` it builds a lazily
- * connected `pg` pool, so nothing tries to reach the database at import time.
+ * Wire the SQLite handle used by the shared Kysely instance. Called once from
+ * the database boot path; the Kysely construction itself stays lazy so this
+ * module remains import-cycle-free and side-effect free.
  */
-export const kysely = new Kysely({
-    dialect: createDialect({
-        backend: resolveDbBackend(),
-        sqliteDatabase: () => getDb(),
-    }),
+export function setSqliteDatabaseProvider(provider) {
+    sqliteProvider = provider;
+}
+function currentSqliteDatabase() {
+    if (!sqliteProvider) {
+        throw new Error("Kysely sqlite provider is not wired; call setSqliteDatabaseProvider() during database boot (services/db.ts / composition-root) before issuing queries");
+    }
+    return sqliteProvider();
+}
+/**
+ * Construct a Kysely handle over the event database. This is the only Kysely
+ * construction path; the module-level `kysely` singleton below is built from
+ * it with the boot-wired provider.
+ */
+export function createEventKysely(options) {
+    return new Kysely({
+        dialect: createDialect({
+            backend: resolveDbBackend(),
+            sqliteDatabase: options.sqliteDatabase,
+        }),
+    });
+}
+/** The shared, lazily-connected Kysely handle for the event database. */
+export const kysely = createEventKysely({
+    sqliteDatabase: currentSqliteDatabase,
 });
 //# sourceMappingURL=kysely.js.map

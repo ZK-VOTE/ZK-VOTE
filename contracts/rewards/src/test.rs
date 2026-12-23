@@ -63,6 +63,23 @@ mod mock_tree {
                 .get(&DataKey::MinRoot(dao_id))
                 .unwrap_or(0)
         }
+        /// Single-hop form, matching the real tree: 0 = eligible,
+        /// 1 = not in history, 2 = predates the election, 3 = predates a member
+        /// removal.
+        pub fn root_eligibility(env: Env, dao_id: u64, root: U256, earliest: u32) -> u32 {
+            if !Self::root_ok(env.clone(), dao_id, root.clone()) {
+                return 1;
+            }
+            let idx = Self::root_idx(env.clone(), dao_id, root);
+            if idx < earliest {
+                return 2;
+            }
+            if idx < Self::min_root(env, dao_id) {
+                return 3;
+            }
+            0
+        }
+
         pub fn set_root_idx(env: Env, dao_id: u64, root: U256, idx: u32) {
             env.storage()
                 .persistent()
@@ -118,6 +135,7 @@ mod mock_voting {
     #[contracttype]
     pub enum DataKey {
         Nullifier(u64, u64, U256),
+        HaltedTiers,
         VoteMode(u64, u64),
         EligibleRoot(u64, u64),
         EarliestIdx(u64, u64),
@@ -126,6 +144,19 @@ mod mock_voting {
     pub struct MockVoting;
     #[contractimpl]
     impl MockVoting {
+        pub fn set_halted_tiers(env: Env, tiers: u32) {
+            env.storage()
+                .persistent()
+                .set(&DataKey::HaltedTiers, &tiers);
+        }
+        pub fn is_tier_halted(env: Env, tier: u32) -> bool {
+            let halted: u32 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::HaltedTiers)
+                .unwrap_or(0);
+            halted & tier != 0
+        }
         pub fn set_nullifier(env: Env, dao_id: u64, proposal_id: u64, nullifier: U256, used: bool) {
             env.storage()
                 .persistent()
@@ -550,4 +581,22 @@ fn test_trailing_mode_claim() {
     assert!(t
         .rewards_client()
         .is_claimed(&dao_id, &proposal_id, &claim_nullifier));
+}
+
+#[test]
+fn test_claim_rejected_while_treasury_tier_halted() {
+    let t = TestEnv::setup();
+    let one = U256::from_u32(&t.env, 1);
+    t.env.as_contract(&t.voting, || {
+        mock_voting::MockVoting::set_halted_tiers(t.env.clone(), 0x4);
+    });
+    let result = t
+        .rewards_client()
+        .try_claim(&1, &1, &one, &one, &one, &create_test_proof(&t.env));
+    assert_eq!(
+        result,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            RewardsError::TreasuryHalted as u32
+        )))
+    );
 }

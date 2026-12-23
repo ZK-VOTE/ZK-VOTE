@@ -37,17 +37,12 @@ function main() {
   console.log(`   (${content.split("\n").length} lines)\n`);
 
   // Also log schema summary
-  const shape = configSchema.shape;
-  const keys = Object.keys(shape);
-  console.log(`📋 Schema defines ${keys.length} configuration variables:`);
-  console.log(`   Required: ${keys.filter((k) => {
-    const field = shape[k];
-    return !field.isOptional();
-  }).length}`);
-  console.log(`   Optional: ${keys.filter((k) => {
-    const field = shape[k];
-    return field.isOptional();
-  }).length}`);
+  const keys = Object.keys(configSchema.shape);
+  console.log(`Schema defines ${keys.length} configuration variables.`);
+  console.log(
+    "Required variables are the ones emitted uncommented above; every other",
+    "key is optional with a schema-level safe default.",
+  );
 }
 
 main();

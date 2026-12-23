@@ -36,5 +36,6 @@ export declare function subscribeVoteJobStatus(listener: (event: {
  * Replace only the external Stellar submission boundary in test mode.
  */
 export declare function setVoteExecutorForTests(executor: VoteExecutor | null): void;
+export declare function recoverQueuedVoteJobs(): number;
 export default router;
 //# sourceMappingURL=voting.d.ts.map

@@ -56,6 +56,33 @@ export declare class NovaAggregatorService {
         verified: boolean;
     }>;
     aggregateVotes(daoId: number, proposalId: number, root: string, witnesses: VoteWitnessPayload[]): Promise<RecursiveProofPayload>;
+    /**
+     * Homomorphically aggregate encrypted ballots (vote-choice privacy path).
+     *
+     * The Nova IVC fold proves *validity* of the batch; this method produces the
+     * ciphertext aggregate that the 2-of-3 ceremony later decrypts. Each input
+     * is a hex Baby Jubjub point (64 bytes) for c1/cYes/cNo.
+     */
+    aggregateEncryptedBallots(params: {
+        daoId: number;
+        proposalId: number;
+        epoch: number;
+        ballots: Array<{
+            c1: string;
+            cYes: string;
+            cNo: string;
+        }>;
+    }): Promise<{
+        daoId: number;
+        proposalId: number;
+        epoch: number;
+        ballotCount: number;
+        aggregate: {
+            c1: string;
+            cYes: string;
+            cNo: string;
+        };
+    }>;
     backupProofToS3(proofKey: string, payload: any): Promise<void>;
     generateTallyProof(doId: number, proposalId: number, root: string, witnesses: VoteWitnessPayload[]): Promise<TallyProofPayload>;
 }

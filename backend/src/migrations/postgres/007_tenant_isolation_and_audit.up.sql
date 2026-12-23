@@ -1,6 +1,11 @@
 -- ============================================
 -- Migration 007: Multi-tenant resource isolation & audit trail backfill (Postgres)
 -- ============================================
+--
+-- See 007_tenant_isolation_and_audit.up.sql (sqlite) for the full note:
+-- tenant_id scopes each API client's own private resources, derived from
+-- req.authClientId; 'default' is just the backfill value for pre-existing
+-- rows. Public on-chain data (DAOs, proposals, votes) is not tenant-scoped.
 
 -- The runtime SQLite bootstrap creates these tables outside the migration
 -- chain. PostgreSQL must create their equivalents before adding tenant keys.

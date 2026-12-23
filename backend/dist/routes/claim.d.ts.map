@@ -1,1 +1,1 @@
-{"version":3,"file":"claim.d.ts","sourceRoot":"","sources":["../../src/routes/claim.ts"],"names":[],"mappings":"AAAA;;;;;GAKG;AA2BH,QAAA,MAAM,MAAM,4CAAW,CAAC;AAwcxB,eAAe,MAAM,CAAC"}
+{"version":3,"file":"claim.d.ts","sourceRoot":"","sources":["../../src/routes/claim.ts"],"names":[],"mappings":"AAAA;;;;;GAKG;AAEH,OAAO,EAAE,MAAM,EAA+B,MAAM,SAAS,CAAC;AAS9D,OAAO,KAAK,EAAE,cAAc,EAAE,MAAM,2BAA2B,CAAC;AAwBhE;;;;;GAKG;AACH,wBAAgB,eAAe,CAAC,OAAO,EAAE,cAAc,GAAG,MAAM,CAG/D;AAED,QAAA,MAAM,MAAM,4CAAW,CAAC;AA0kBxB,eAAe,MAAM,CAAC"}

@@ -30,12 +30,12 @@ describe("Hardened Stores & Security", () => {
     expect(getAuthToken()).toBeNull();
   });
 
-  it("encrypts and decrypts stored state", () => {
+  it("encrypts and decrypts stored state", async () => {
     const original = { address: "GABC123...", daoMemberships: ["dao1"] };
-    const encrypted = encryptData(original, "test_key");
+    const encrypted = await encryptData(original, "test_key");
     expect(encrypted).not.toContain("GABC123...");
 
-    const decrypted = decryptData<typeof original>(encrypted, "test_key");
+    const decrypted = await decryptData<typeof original>(encrypted, "test_key");
     expect(decrypted).toEqual(original);
   });
 

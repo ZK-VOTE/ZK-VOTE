@@ -11,13 +11,145 @@ import cluster from "node:cluster";
 import { config } from "../config.js";
 import { log } from "../services/logger.js";
 import { ClusterRateLimitStore } from "../services/cluster.js";
-import { membershipRegistrationLimited, rate_limit_store_size, } from "../services/metrics.js";
+import { kysely } from "../services/kysely.js";
+import { SharedRateLimitStore, failClosedOnStoreError, startSharedRateLimitSweeper, } from "../services/sharedRateLimitStore.js";
+import { isCriticalRequest } from "../priority/priorityConfig.js";
+import { membershipRegistrationLimited, rate_limit_store_size, rateLimitRejectionsTotal, } from "../services/metrics.js";
 const isTestMode = process.env.RELAYER_TEST_MODE === "true";
+const METRIC_LIMITER_LABELS = new Set([
+    "vote",
+    "query",
+    "ipfsUpload",
+    "ipfsRead",
+    "payment",
+    "claim",
+    "commitment-registration",
+    "other",
+]);
+// Maximum tracked keys per limiter before LRU eviction (#598). Bounded so a
+// per-IP flood cannot grow the default MemoryStore without limit and OOM the
+// relayer; the oldest idle buckets are evicted first.
+export const RATE_LIMIT_MAX_KEYS = Number(process.env.RATE_LIMIT_MAX_KEYS ?? 10000) || 10000;
+const boundedStores = new Map();
+/**
+ * Bounded in-process rate-limit store with LRU eviction (#598).
+ *
+ * express-rate-limit's default MemoryStore never evicts keys, so a flood of
+ * distinct IPs (or hashed wallet buckets) grows memory without bound. This
+ * store mirrors the MemoryStore semantics (sliding window hit counts) but
+ * caps the key count and reports its size to `zkvote_rate_limit_store_size`.
+ */
+export class BoundedMemoryStore {
+    limiterName;
+    options;
+    hits = new Map();
+    maxKeys;
+    constructor(limiterName, maxKeys = RATE_LIMIT_MAX_KEYS) {
+        this.limiterName = limiterName;
+        this.maxKeys = maxKeys;
+    }
+    init(options) {
+        this.options = options;
+    }
+    touch(key) {
+        // Refresh LRU order: re-insert so the oldest entry is always first.
+        const entry = this.hits.get(key);
+        if (entry) {
+            this.hits.delete(key);
+            this.hits.set(key, entry);
+        }
+    }
+    evictIfNeeded() {
+        let evicted = 0;
+        while (this.hits.size > this.maxKeys) {
+            const oldest = this.hits.keys().next();
+            if (oldest.done)
+                break;
+            this.hits.delete(oldest.value);
+            evicted++;
+        }
+        return evicted;
+    }
+    syncGauge() {
+        try {
+            let total = 0;
+            for (const s of boundedStores.values())
+                total += s.size;
+            rate_limit_store_size.set(total);
+        }
+        catch {
+            // metrics registry may be unavailable in unit tests
+        }
+    }
+    get size() {
+        return this.hits.size;
+    }
+    async increment(key) {
+        const windowMs = this.options?.windowMs ?? 60_000;
+        const now = Date.now();
+        const existing = this.hits.get(key);
+        if (existing && existing.resetTime.getTime() > now) {
+            existing.totalHits++;
+            this.touch(key);
+            this.syncGauge();
+            return { totalHits: existing.totalHits, resetTime: existing.resetTime };
+        }
+        if (existing)
+            this.hits.delete(key);
+        const resetTime = new Date(now + windowMs);
+        this.hits.set(key, { totalHits: 1, resetTime });
+        const evicted = this.evictIfNeeded();
+        if (evicted > 0) {
+            log("warn", "rate_limit_store_evicted", {
+                limiter: this.limiterName,
+                evicted,
+                size: this.hits.size,
+                maxKeys: this.maxKeys,
+            });
+        }
+        this.syncGauge();
+        return { totalHits: 1, resetTime };
+    }
+    async decrement(key) {
+        const entry = this.hits.get(key);
+        if (entry && entry.totalHits > 0)
+            entry.totalHits--;
+    }
+    async resetKey(key) {
+        this.hits.delete(key);
+        this.syncGauge();
+    }
+}
+/** Total tracked keys across all bounded in-process limiters. */
+export function getBoundedRateLimitStoreSize() {
+    let total = 0;
+    for (const s of boundedStores.values())
+        total += s.size;
+    return total;
+}
+// Exposed for JobScheduler's `rate_limit:maintenance` tick without creating
+// a middleware <-> scheduler import cycle.
+globalThis.__rateLimitStoreSize =
+    getBoundedRateLimitStoreSize;
 function getStore(name) {
     if (config.clusterEnabled && cluster.isWorker) {
         return new ClusterRateLimitStore(name);
     }
-    return undefined;
+    let store = boundedStores.get(name);
+    if (!store) {
+        store = new BoundedMemoryStore(name);
+        boundedStores.set(name, store);
+    }
+    return store;
+}
+// Security-sensitive limiters count in the shared database when RATE_LIMIT_STORE=database,
+// so every instance enforces one budget (#1096). Best-effort limiters keep getStore().
+function getSecureStore(name, max) {
+    if (config.rateLimitStore === "database") {
+        startSharedRateLimitSweeper(kysely);
+        return new SharedRateLimitStore(kysely, name, max);
+    }
+    return getStore(name);
 }
 // N11 hardening: RELAYER_TEST_MODE neuters auth + rate limits AND stubs the
 // relayer keypair (stellar.ts). Refusing to start in this configuration in
@@ -99,8 +231,7 @@ function recordBlocked(name) {
     const entry = (rateLimitMetrics[name] ??= { total: 0, blocked: 0 });
     entry.blocked++;
 }
-function recordObservedRateLimitKey(name, req) {
-    const now = Date.now();
+export function updateRateLimitStoreMetric(now = Date.now()) {
     if (now - lastRateLimitKeySweep >= 10_000) {
         for (const [key, expiresAt] of observedRateLimitKeys) {
             if (expiresAt <= now)
@@ -108,6 +239,12 @@ function recordObservedRateLimitKey(name, req) {
         }
         lastRateLimitKeySweep = now;
     }
+    rate_limit_store_size.set(observedRateLimitKeys.size);
+    return observedRateLimitKeys.size;
+}
+function recordObservedRateLimitKey(name, req) {
+    const now = Date.now();
+    updateRateLimitStoreMetric(now);
     const wallet = req.body?.walletAddress || req.headers["x-wallet-address"];
     const principal = wallet
         ? `wallet:${String(wallet)}`
@@ -116,7 +253,7 @@ function recordObservedRateLimitKey(name, req) {
     if (observedRateLimitKeys.has(key) || observedRateLimitKeys.size < MAX_OBSERVED_RATE_LIMIT_KEYS) {
         observedRateLimitKeys.set(key, now + RATE_LIMIT_OBSERVATION_TTL_MS);
     }
-    rate_limit_store_size.set(observedRateLimitKeys.size);
+    updateRateLimitStoreMetric(now);
 }
 /**
  * Get per-limiter request/block counts (in-process, resets on restart).
@@ -156,6 +293,9 @@ function makeHandler(name, message) {
             ? Math.max(0, Math.ceil((resetTime.getTime() - Date.now()) / 1000))
             : 60;
         recordBlocked(name);
+        rateLimitRejectionsTotal.inc({
+            limiter: METRIC_LIMITER_LABELS.has(name) ? name : "other",
+        });
         log("warn", "rate_limit_exceeded", { limiter: name, path: req.path });
         res.status(429).json({
             error: message,
@@ -209,7 +349,7 @@ const walletKeyGenerator = (req) => {
  */
 export const walletRateLimiter = isTestMode
     ? noopMiddleware
-    : withMetrics("wallet", rateLimit({
+    : withMetrics("wallet", failClosedOnStoreError(rateLimit({
         windowMs: 60 * 1000,
         max: 5,
         message: {
@@ -218,21 +358,22 @@ export const walletRateLimiter = isTestMode
         standardHeaders: true,
         legacyHeaders: true,
         keyGenerator: walletKeyGenerator,
-    }));
+        store: getSecureStore("wallet", 5),
+    })));
 /**
  * Rate limiter for vote submissions
  * 10 votes per minute per wallet
  */
 export const voteLimiter = isTestMode
     ? noopMiddleware
-    : withMetrics("vote", rateLimit({
+    : withMetrics("vote", failClosedOnStoreError(rateLimit({
         windowMs: 60 * 1000, // 1 minute
         max: 10,
         ...headerOptions,
-        store: getStore("vote"),
+        store: getSecureStore("vote", 10),
         keyGenerator: walletKeyGenerator,
         handler: makeHandler("vote", "Too many vote requests, please try again later"),
-    }));
+    })));
 /**
  * Rate limiter for general queries
  * 60 requests per minute per IP
@@ -304,6 +445,9 @@ export const graduatedSlowDown = isTestMode
         store: getStore("slowDown"),
         keyGenerator,
         validate: { delayMs: false },
+        // A comment/query burst must not consume a vote's global slowdown
+        // budget. Vote endpoints retain their stricter wallet + vote limiters.
+        skip: (req) => isCriticalRequest(req.method, req.path),
     });
 /**
  * Rate limiter for vote-to-earn claim submissions
@@ -311,14 +455,15 @@ export const graduatedSlowDown = isTestMode
  */
 export const claimLimiter = isTestMode
     ? noopMiddleware
-    : rateLimit({
+    : failClosedOnStoreError(rateLimit({
         windowMs: 60 * 1000, // 1 minute
         max: 10,
         message: { error: "Too many claim requests, please try again later" },
         standardHeaders: true,
         legacyHeaders: false,
         keyGenerator: walletKeyGenerator,
-    });
+        store: getSecureStore("claim", 10),
+    }));
 /**
  * Rate limiter for blind signature issuance (end-to-end RSA blind-signature
  * credentials). Limit is intentionally strict to prevent signature farming:
@@ -328,16 +473,17 @@ export const claimLimiter = isTestMode
  */
 export const blindSignLimiter = isTestMode
     ? noopMiddleware
-    : rateLimit({
+    : failClosedOnStoreError(rateLimit({
         windowMs: 60 * 1000, // 1 minute
         max: 5,
         message: {
             error: "Too many blind signature requests, please try again later",
         },
+        store: getSecureStore("blindSign", 5),
         standardHeaders: true,
         legacyHeaders: false,
         keyGenerator: walletKeyGenerator,
-    });
+    }));
 // ============================================
 // PER-MEMBER RATE LIMITING (#371)
 // ============================================
@@ -361,17 +507,17 @@ const memberKeyGenerator = (req) => {
  */
 export function createPerMemberLimiter(opts) {
     const structuredHandler = makeHandler(opts.name, opts.message);
-    return withMetrics(opts.name, rateLimit({
+    return withMetrics(opts.name, failClosedOnStoreError(rateLimit({
         windowMs: opts.windowMs,
         max: opts.max,
         ...headerOptions,
-        store: getStore(opts.name),
+        store: getSecureStore(opts.name, opts.max),
         keyGenerator: memberKeyGenerator,
         handler: (req, res) => {
             opts.onBlocked?.(req, res);
             structuredHandler(req, res);
         },
-    }));
+    })));
 }
 /**
  * Rate limiter for commitment registration submissions, keyed per member.
@@ -395,14 +541,14 @@ export const commitmentRegistrationLimiter = isTestMode
  */
 export const verifyTallyProofLimiter = isTestMode
     ? noopMiddleware
-    : withMetrics("verifyTallyProof", rateLimit({
+    : withMetrics("verifyTallyProof", failClosedOnStoreError(rateLimit({
         windowMs: 60 * 1000, // 1 minute
         max: 30,
         ...headerOptions,
-        store: getStore("verifyTallyProof"),
+        store: getSecureStore("verifyTallyProof", 30),
         keyGenerator,
         handler: makeHandler("verifyTallyProof", "Too many tally proof verification requests, please try again later"),
-    }));
+    })));
 // ============================================
 // COST-BASED RATE LIMITING (#525)
 // ============================================

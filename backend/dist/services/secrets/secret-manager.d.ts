@@ -14,7 +14,9 @@ import type { SecretBackend, SecretManagerOptions } from "./types.js";
  * Initialize the secrets manager with configuration options.
  * Must be called before any secret is retrieved.
  */
-export declare function initSecretManager(options: SecretManagerOptions): void;
+export declare function initSecretManager(options: SecretManagerOptions & {
+    environment?: string;
+}): void;
 /**
  * Get the current backend in use
  */
@@ -46,4 +48,10 @@ export declare function setSecret(key: string, value: string, options?: {
  * Check the rotation status of all tracked secrets
  */
 export declare function checkRotationHealth(): Promise<import("./types.js").SecretHealth>;
+/**
+ * Returns false when any tracked secret is overdue for rotation.
+ * Wire into the `/healthz/ready` response so load-balancers can drain the
+ * replica before its secrets expire (#919 acceptance criterion 3).
+ */
+export declare function isReadinessHealthy(): Promise<boolean>;
 //# sourceMappingURL=secret-manager.d.ts.map

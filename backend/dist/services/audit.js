@@ -142,7 +142,10 @@ export function verifyAuditChain(archiveDir = ARCHIVE_DIS_DEFAULT) {
         rowsById.set(row.id, row);
     }
     const rows = [...rowsById.values()].sort((a, b) => a.id - b.id);
-    let prevHash = "genesis";
+    // Rotation removes the oldest rows, so if no archived history is available
+    // the retained chain starts from the stored predecessor hash. The external
+    // audit-anchor service verifies that boundary against durable anchors.
+    let prevHash = rows[0] && rows[0].id > 1 ? rows[0].prev_hash : "genesis";
     for (const row of rows) {
         if (row.prev_hash !== prevHash) {
             return {

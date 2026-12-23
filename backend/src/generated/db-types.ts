@@ -93,6 +93,19 @@ export interface PartitionRegistry {
   dao_id: Generated<number | null>;
 }
 
+/**
+ * Added by hand for migration 017 (onboarding_funnel_counts) — this file
+ * predates that migration and `db:generate-types` requires a live sqlite
+ * db with every earlier migration applied, which migrations 014-016
+ * currently block in this checkout; keep this entry's shape in sync with
+ * that migration's SQL until the file can be regenerated.
+ */
+export interface OnboardingFunnelCounts {
+  count: Generated<number>;
+  step: string;
+  updated_at: Generated<string>;
+}
+
 export interface PaymentJobs {
   // `number` removed: payment amounts are stored as SQLite INTEGER and can
   // exceed Number.MAX_SAFE_INTEGER (2^53-1) in stroops, causing silent
@@ -135,6 +148,48 @@ export interface TtlTracking {
   urgency: Generated<string | null>;
 }
 
+export interface Sep24Sessions {
+  session_id: string;
+  asset: "USDC" | "EURC";
+  account: string;
+  original_origin: string;
+  popup_nonce: string;
+  popup_nonce_consumed: Generated<boolean | number>;
+  created_at: Generated<Date | string>;
+  last_activity_at: Generated<Date | string>;
+  expires_at: Date | string;
+  created_by_ip: string | null;
+}
+
+export interface Sep24SessionTokens {
+  id: Generated<number | null>;
+  session_id: string;
+  token_hash: string;
+  issued_at: Generated<Date | string>;
+  rotated_from_token_id: number | null;
+  is_current: Generated<boolean | number>;
+  revoked_at: Date | string | null;
+}
+
+export interface Sep24Completions {
+  id: Generated<number | null>;
+  session_id: string;
+  transaction_id: string;
+  asset: "USDC" | "EURC";
+  account: string;
+  completed_at: Generated<Date | string>;
+}
+
+export interface Sep24SecurityEvents {
+  id: Generated<number | null>;
+  session_id: string | null;
+  event_type: string;
+  details: string | null;
+  ip_address: string | null;
+  user_agent: string | null;
+  occurred_at: Generated<Date | string>;
+}
+
 export interface DB {
   _migrations: _Migrations;
   audit_log: AuditLog;
@@ -144,9 +199,14 @@ export interface DB {
   events: Events;
   hidden_comments: HiddenComments;
   metadata: Metadata;
+  onboarding_funnel_counts: OnboardingFunnelCounts;
   partition_registry: PartitionRegistry;
   payment_jobs: PaymentJobs;
   transaction_log: TransactionLog;
   ttl_cost_log: TtlCostLog;
   ttl_tracking: TtlTracking;
+  sep24_sessions: Sep24Sessions;
+  sep24_session_tokens: Sep24SessionTokens;
+  sep24_completions: Sep24Completions;
+  sep24_security_events: Sep24SecurityEvents;
 }

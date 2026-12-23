@@ -17,6 +17,12 @@ export function detectMimeType(buffer) {
         return "image/gif";
     // WebP
     if (hex4 === "52494646" && buffer.length >= 12) {
+        // RIFF stores its payload size as little-endian. Reject truncated and
+        // trailing-polyglot buffers before sharp sees attacker-controlled sizes.
+        const riffPayloadSize = buffer.readUInt32LE(4);
+        if (riffPayloadSize < 4 || riffPayloadSize + 8 !== buffer.length) {
+            return null;
+        }
         const webpStr = buffer.toString("utf8", 8, 12);
         if (webpStr === "WEBP")
             return "image/webp";
@@ -91,12 +97,21 @@ export function getImageDimensions(buffer) {
                     continue;
                 }
                 const marker = buffer[offset + 1];
-                if (marker >= 0x0 && marker <= 0xcf && marker !== 0x04 && marker !== 0x08 && marker !== 0xcc) {
+                if (marker >= 0x0 &&
+                    marker <= 0xcf &&
+                    marker !== 0x04 &&
+                    marker !== 0x08 &&
+                    marker !== 0xcc) {
                     const height = buffer.readUInt16BE(offset + 5);
                     const width = buffer.readUInt16BE(offset + 7);
                     return { width, height };
                 }
+                if (offset + 4 > buffer.length)
+                    return null;
                 const segmentLength = buffer.readUInt16BE(offset + 2);
+                if (segmentLength < 2 || offset + 2 + segmentLength > buffer.length) {
+                    return null;
+                }
                 offset += 2 + segmentLength;
             }
             return null;
@@ -130,6 +145,14 @@ export function getImageDimensions(buffer) {
         default:
             return null;
     }
+}
+export function hasSafeImageDimensions(buffer, maxDimension, maxPixels = maxDimension * maxDimension) {
+    const dimensions = getImageDimensions(buffer);
+    if (!dimensions)
+        return true;
+    return (dimensions.width <= maxDimension &&
+        dimensions.height <= maxDimension &&
+        dimensions.width * dimensions.height <= maxPixels);
 }
 /**
  * Detect whether the buffer appears to contain multiple image format signatures.

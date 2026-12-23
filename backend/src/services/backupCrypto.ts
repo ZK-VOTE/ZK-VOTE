@@ -443,7 +443,7 @@ export async function decryptBackupFile(
     ]);
   } catch {
     backupRestoreFailed.inc({ reason: "dek_unwrap_failed" });
-    backupTamperDetected.inc({ keyId: header.keyId });
+    backupTamperDetected.inc();
     throw new BackupCryptoError(
       "WRONG_KEY",
       "Failed to unwrap the backup data key (wrong key or corrupted header)",
@@ -456,7 +456,7 @@ export async function decryptBackupFile(
   const fileSize = fs.statSync(inputPath).size;
   if (payloadOffset + header.payload.size + TAG_LENGTH !== fileSize) {
     backupRestoreFailed.inc({ reason: "size_mismatch" });
-    backupTamperDetected.inc({ keyId: header.keyId });
+    backupTamperDetected.inc();
     throw new BackupCryptoError(
       "CORRUPT_PAYLOAD",
       `Backup size mismatch (expected ${payloadOffset + header.payload.size + TAG_LENGTH}, got ${fileSize})`,
@@ -499,7 +499,7 @@ export async function decryptBackupFile(
       // Record successful decryption
       const duration = (Date.now() - startTime) / 1000;
       backupDecryptionDuration.observe(duration);
-      backupRestoreSuccess.inc({ keyId: header.keyId });
+      backupRestoreSuccess.inc();
       log("info", "backup_decrypted", { keyId: header.keyId, duration });
     } catch {
       try {
@@ -508,7 +508,7 @@ export async function decryptBackupFile(
         /* best-effort cleanup */
       }
       backupRestoreFailed.inc({ reason: "auth_failed" });
-      backupTamperDetected.inc({ keyId: header.keyId });
+      backupTamperDetected.inc();
       throw new BackupCryptoError(
         "WRONG_KEY",
         "Authentication failed while decrypting backup (wrong key or corrupt payload)",
@@ -528,4 +528,65 @@ export function logBackupCryptoEvent(
   meta: { keyId?: string; fileName?: string; error?: string } = {},
 ): void {
   log(level, event, meta);
+}
+
+// ============================================
+// FORWARD SECRECY ENFORCEMENT (#600)
+// ============================================
+
+/**
+ * Assert a freshly-written backup is bound to the CURRENT key id.
+ *
+ * Rotation archives the old KEK into the key ring so historical snapshots stay
+ * decryptable, but litestream/WAL snapshots taken AFTER rotation must carry the
+ * new keyId. If the header still carries the old keyId, the rotation never took
+ * effect on the writer and a compromised old key can still decrypt the future
+ * — fail loudly instead of shipping the backup.
+ */
+export function assertBackupUsesCurrentKey(
+  backupPath: string,
+  currentKeyId: string,
+): string {
+  const info = probeBackupFile(backupPath);
+  if (!info.encrypted || !info.keyId) {
+    throw new BackupCryptoError(
+      "NOT_ENCRYPTED",
+      "Refusing to ship an unencrypted backup when encryption is enabled",
+    );
+  }
+  if (info.keyId !== currentKeyId) {
+    throw new BackupCryptoError(
+      "WRONG_KEY",
+      `Backup key ${info.keyId} does not match current key ${currentKeyId}: ` +
+        "rotation did not take effect on the writer (forward secrecy violated)",
+    );
+  }
+  return info.keyId;
+}
+
+/**
+ * Empirical forward-secrecy check: a retired (old) key MUST NOT decrypt a
+ * backup taken under the current key. Resolves true when secrecy holds
+ * (decrypt with oldKey fails with WRONG_KEY), false otherwise. Used by the
+ * `backup:key-rotate` drill and the restore-test harness: old key before
+ * decrypts past snapshots, after rotation it must fail on new snapshots.
+ */
+export async function assertForwardSecrecy(
+  newBackupPath: string,
+  oldKey: string,
+  currentKeyId: string,
+): Promise<boolean> {
+  assertBackupUsesCurrentKey(newBackupPath, currentKeyId);
+  try {
+    await decryptBackupFile(newBackupPath, `${newBackupPath}.fs-probe`, oldKey);
+    try {
+      fs.unlinkSync(`${newBackupPath}.fs-probe`);
+    } catch {
+      /* best-effort */
+    }
+    // Old key decrypted the future: forward secrecy is broken.
+    return false;
+  } catch (err) {
+    return err instanceof BackupCryptoError && err.code === "WRONG_KEY";
+  }
 }

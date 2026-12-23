@@ -378,6 +378,24 @@
       }
     },
     {
+      "title": "Relayer Threshold Signing Outcomes",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 64 },
+      "targets": [
+        {
+          "expr": "sum(rate(zkvote_relayer_threshold_signing_total[5m])) by (outcome)",
+          "legendFormat": "{{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10 }
+        }
+      }
+    },
+    {
       "title": "Event Loop Lag",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 56 },

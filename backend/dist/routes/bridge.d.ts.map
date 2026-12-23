@@ -1,1 +1,1 @@
-{"version":3,"file":"bridge.d.ts","sourceRoot":"","sources":["../../src/routes/bridge.ts"],"names":[],"mappings":"AAAA;;;;;;;;GAQG;AA4BH,QAAA,MAAM,MAAM,4CAAW,CAAC;AA4RxB,eAAe,MAAM,CAAC"}
+{"version":3,"file":"bridge.d.ts","sourceRoot":"","sources":["../../src/routes/bridge.ts"],"names":[],"mappings":"AAAA;;;;;;;;;;;GAWG;AAgDH,QAAA,MAAM,MAAM,4CAAW,CAAC;AAwiBxB,eAAe,MAAM,CAAC"}

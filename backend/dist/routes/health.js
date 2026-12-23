@@ -31,14 +31,17 @@ import { getMembershipVerificationMetrics } from "../services/sync.js";
 import { log } from "../services/logger.js";
 import { getDbDiagnostics, getDbStatus, getDb, getCachedDaoCount, } from "../services/db.js";
 import { getBackupStatus } from "../services/backup.js";
+import { isMalwareScannerReady } from "../services/malwareScanner.js";
 import { getLogMetrics } from "../middleware/logging.js";
 import { getWalHealth } from "../services/walResilience.js";
 import { relayerKeyManager } from "../services/relayerKeyManager.js";
-import { rpcPoolManager, sequenceManager } from "../services/stellar.js";
+import { rpcPoolManager, sequenceManager, getSequenceContentionMetrics } from "../services/stellar.js";
 import { getAllCircuitBreakerMetrics } from "../services/circuit-breaker.js";
+import { getEndpointPoolStatuses } from "../services/endpoint-pool.js";
 import { getMemorySnapshot } from "../services/memory-monitor.js";
 import { getOverallHealth, markDegraded, markHealthy, markUnavailable, } from "../services/service-health.js";
 import { getSupervisor } from "../services/supervisor.js";
+import { healthEndpointStatus } from "../services/metrics.js";
 import v8 from "node:v8";
 import fs from "node:fs";
 import os from "node:os";
@@ -168,6 +171,8 @@ router.get("/health", async (req, res) => {
             ...rpc,
             pool: rpcPoolManager.getMetrics(),
         },
+        // Horizon + anchor pools (#745): per-endpoint eligibility, lag, breaker.
+        endpointPools: getEndpointPoolStatuses(),
         circuitBreakers: getAllCircuitBreakerMetrics(),
         services,
         memory: {
@@ -188,6 +193,7 @@ router.get("/health", async (req, res) => {
             base.treeContract = config.treeContractId;
             base.vkVersion = config.staticVkVersion;
             base.rateLimits = getRateLimitMetrics();
+            base.sequenceContention = getSequenceContentionMetrics();
             base.membershipVerification = getMembershipVerificationMetrics();
         }
     }
@@ -201,7 +207,14 @@ router.get("/health", async (req, res) => {
         base.db = { error: err.message };
         markDegraded("sqlite", err.message);
     }
-    res.json(base);
+    // Issue #556 — health 503 degraded: return the correct HTTP status so
+    // load-balancers and k8s probes can act on the degraded state instead of
+    // silently keeping traffic flowing to an unhealthy instance.
+    const httpStatus = services.status === "ok" ? 200 : 503;
+    // Record the HTTP status as a Prometheus gauge so Grafana can alert when
+    // the value deviates from 200 (config drift / service degradation).
+    healthEndpointStatus.set(httpStatus);
+    res.status(httpStatus).json(base);
 });
 /**
  * GET /readyz
@@ -224,13 +237,15 @@ router.get("/readyz", async (req, res) => {
         }
         const isRpcOk = rpcStatus.ok;
         const isDbOk = dbHealth.available !== false;
-        const overallStatus = isRpcOk && isDbOk ? "ready" : "not_ready";
-        const httpStatus = isRpcOk && isDbOk ? 200 : 503;
+        const malwareScannerOk = await isMalwareScannerReady();
+        const overallStatus = isRpcOk && isDbOk && malwareScannerOk ? "ready" : "not_ready";
+        const httpStatus = isRpcOk && isDbOk && malwareScannerOk ? 200 : 503;
         const base = {
             status: overallStatus,
             dependencies: {
                 rpc: isRpcOk ? "ok" : "unavailable",
                 db: isDbOk ? "ok" : "unavailable",
+                malwareScanner: malwareScannerOk ? "ok" : "unavailable",
             },
         };
         if (config.healthExposeDetails) {
@@ -271,12 +286,14 @@ router.get("/ready", async (req, res) => {
         }
         const isRpcOk = rpcStatus.ok;
         const isDbOk = dbHealth.available !== false;
-        const overallStatus = isRpcOk && isDbOk ? "ready" : "degraded";
-        const httpStatus = isRpcOk && isDbOk ? 200 : 503;
+        const malwareScannerOk = await isMalwareScannerReady();
+        const overallStatus = isRpcOk && isDbOk && malwareScannerOk ? "ready" : "degraded";
+        const httpStatus = isRpcOk && isDbOk && malwareScannerOk ? 200 : 503;
         const base = {
             status: overallStatus,
             rpc: rpcStatus,
             db: dbHealth,
+            malwareScanner: malwareScannerOk ? "ok" : "unavailable",
         };
         if (config.healthExposeDetails) {
             const token = extractAuthToken(req);
@@ -316,6 +333,27 @@ router.get("/services", async (req, res) => {
     catch (err) {
         log("error", "supervisor_status_failed", { error: err.message });
         res.status(500).json({ error: "Failed to get supervisor status" });
+    }
+});
+/**
+ * GET /lifecycle
+ * Lifecycle dashboard: compact per-worker state with summary counts (#924).
+ * Admin-gated like /services.
+ */
+router.get("/lifecycle", async (req, res) => {
+    if (config.healthExposeDetails) {
+        const token = extractAuthToken(req);
+        if (!safeTokenMatch(token, config.relayerAuthToken)) {
+            return res.status(401).json({ error: "Unauthorized" });
+        }
+    }
+    try {
+        const supervisor = getSupervisor();
+        res.json(supervisor.getLifecycleDashboard());
+    }
+    catch (err) {
+        log("error", "lifecycle_dashboard_failed", { error: err.message });
+        res.status(500).json({ error: "Failed to get lifecycle dashboard" });
     }
 });
 /**
@@ -629,6 +667,22 @@ router.get("/sequence/health", async (req, res) => {
             .status(500)
             .json({ error: "Failed to check sequence health" });
     }
+});
+router.post("/api/performance/vitals", (req, res) => {
+    if (req.headers.dnt === "1" || req.headers["sec-gpc"] === "1") {
+        return res.status(204).end();
+    }
+    const { name, value, rating, viewport } = req.body ?? {};
+    if (typeof name !== "string" || typeof value !== "number" || !Number.isFinite(value)) {
+        return res.status(400).json({ error: "Invalid web-vital payload" });
+    }
+    log("info", "web_vital_recorded", {
+        name,
+        value,
+        rating: typeof rating === "string" ? rating : "unknown",
+        viewport: typeof viewport === "string" ? viewport : "unknown",
+    });
+    return res.status(202).json({ accepted: true });
 });
 export default router;
 //# sourceMappingURL=health.js.map

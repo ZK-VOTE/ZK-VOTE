@@ -26,6 +26,9 @@ use membership_sbt::MembershipSbtClient;
 use membership_tree::MembershipTreeClient;
 use voting::{Proof, VerificationKey, VotingClient};
 
+// `set_vk` needs an MPC attestation source; without one it panics before
+// the test asserts anything. See zkvote_integration_tests::test_support.
+use zkvote_integration_tests::test_support::attach_transcript_registry;
 struct Sys {
     env: Env,
     registry: Address,
@@ -38,14 +41,22 @@ impl Sys {
     fn new() -> Self {
         let env = Env::default();
         env.mock_all_auths();
-        let registry = env.register(dao_registry::DaoRegistry, ());
+        let registry = env.register(
+            dao_registry::DaoRegistry,
+            (<Address as soroban_sdk::testutils::Address>::generate(&env),),
+        );
         let sbt = env.register(membership_sbt::MembershipSbt, (registry.clone(),));
         let tree = env.register(
             membership_tree::MembershipTree,
             (sbt.clone(), registry.clone()),
         );
+        dao_registry::DaoRegistryClient::new(&env, &registry).set_storage_writer(&2, &tree);
         let guardian = Address::generate(&env);
         let voting = env.register(voting::Voting, (tree.clone(), registry.clone(), guardian));
+        dao_registry::DaoRegistryClient::new(&env, &registry).set_storage_writer(&1, &voting);
+
+        // Attestation source for `set_vk` (see test_support module docs).
+        attach_transcript_registry(env.clone(), &voting);
         Sys {
             env,
             registry,

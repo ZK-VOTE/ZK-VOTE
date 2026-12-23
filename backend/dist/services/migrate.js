@@ -101,7 +101,18 @@ export function loadMigrations(migrationsDir) {
             checksum: computeChecksum(up),
         });
     }
-    migrations.sort((a, b) => a.id.localeCompare(b.id));
+    migrations.sort((a, b) => a.id.localeCompare(b.id) || a.name.localeCompare(b.name));
+    // Fail closed on duplicate numeric IDs — ambiguous ordering on a fresh DB is
+    // worse than refusing to start (issue #1077).
+    const seen = new Map();
+    for (const m of migrations) {
+        const prev = seen.get(m.id);
+        if (prev) {
+            throw new Error(`Duplicate migration ID ${m.id}: "${prev}" and "${m.name}". ` +
+                "Migration IDs must be unique and ordered.");
+        }
+        seen.set(m.id, m.name);
+    }
     return migrations;
 }
 // ============================================
@@ -217,15 +228,15 @@ function columnExists(database, table, column) {
     return rows.some((row) => row.name === column);
 }
 function shouldSkipNoopAddColumn(database, sql) {
-    const match = sql.match(/ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+ADD\s+COLUMN\s+([A-Za-z_][A-Za-z0-9_]*)/i);
-    if (!match) {
-        return { skip: false };
-    }
-    const [, table, column] = match;
-    if (columnExists(database, table, column)) {
-        return { skip: true, table, column };
-    }
-    return { skip: false };
+    const skippedColumns = [];
+    const addColumn = /ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+ADD\s+COLUMN\s+([A-Za-z_][A-Za-z0-9_]*)\b[^;]*;?/gi;
+    const remainingSql = sql.replace(addColumn, (statement, table, column) => {
+        if (!columnExists(database, table, column))
+            return statement;
+        skippedColumns.push({ table, column });
+        return "";
+    });
+    return { sql: remainingSql, skippedColumns };
 }
 // ============================================
 // MIGRATION EXECUTION
@@ -239,14 +250,14 @@ function applyMigration(database, migration, direction) {
     try {
         database.transaction(() => {
             const noopAddColumn = shouldSkipNoopAddColumn(database, sql);
-            if (!noopAddColumn.skip && sql.trim()) {
-                database.exec(sql);
+            if (noopAddColumn.sql.trim()) {
+                database.exec(noopAddColumn.sql);
             }
-            if (noopAddColumn.skip) {
+            for (const { table, column } of noopAddColumn.skippedColumns) {
                 log("info", "migration_skipped_existing_column", {
                     migration: migration.name,
-                    table: noopAddColumn.table,
-                    column: noopAddColumn.column,
+                    table,
+                    column,
                 });
             }
             // Record the migration in _migrations table
