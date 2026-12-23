@@ -132,6 +132,7 @@ export const envSchema = z.object({
 
   RELAYER_AUTH_TOKEN: z.string().optional(),
   RELAYER_SECRET_KEY: z.string().optional(),
+  RELAYER_THRESHOLD_PARTICIPANTS: z.string().optional(),
   RELAYER_SECONDARY_SECRET_KEY: z.string().optional(),
   RELAYER_SECONDARY_PUBLIC_KEY: z.string().optional(),
   RELAYER_MIN_BALANCE_XLM: z.coerce.number().positive().default(5),
@@ -157,7 +158,7 @@ export const envSchema = z.object({
   RELAYER_BREAK_GLASS_SECRET: z.string().min(32).optional(),
   FRIENDBOT_URL: z.string().url().optional(),
   RELAYER_SIGNER_TYPE: z
-    .enum(["local", "aws_kms", "gcp_kms", "pkcs11"])
+    .enum(["local", "aws_kms", "gcp_kms", "pkcs11", "threshold"])
     .default("local"),
   // Declared exactly once (#1078): optional override of the derived key.
   RELAYER_PUBLIC_KEY: z.string().default(""),
@@ -823,6 +824,7 @@ const ENV_DOC_CATEGORIES: EnvDocCategory[] = [
     vars: [
       { key: "RELAYER_AUTH_TOKEN", description: "Shared secret for write endpoints (min 32 chars)", default: "REPLACE_ME_WITH_SECURE_TOKEN_MIN_32_CHARS", required: true },
       { key: "RELAYER_SECRET_KEY", description: "Stellar relayer secret key (from Vault/Fly secrets)", default: "(from secrets backend)", required: false },
+      { key: "RELAYER_THRESHOLD_PARTICIPANTS", description: "JSON array of three Vault Transit participant descriptors (required for threshold mode)", default: "(configured by secret-file references)", required: false },
       { key: "RELAYER_PUBLIC_KEY", description: "Optional override of the derived relayer public key", default: "(derived from RELAYER_SECRET_KEY)", required: false },
       { key: "AUTH_MASTER_KEY", description: "Master key for token-management endpoints (min 32 chars)", default: "REPLACE_ME_WITH_SECURE_MASTER_KEY_MIN_32_CHARS", required: false },
     ],

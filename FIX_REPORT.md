@@ -172,6 +172,73 @@ reconstructing missing code and is a separate effort.*
 
 ---
 
+# Relayer Treasury Signer Hardening — P0 Follow-up
+
+**Scope:** prevent a single relayer signing credential from authorizing XLM,
+USDC, or EURC payment/swap transactions after threshold mode is deployed.
+**Code date:** 2026-12-22. **Incident status:** no production compromise or chain
+transaction is asserted by this change.
+
+## Exposure and blast radius
+
+In legacy local mode, disclosure of `RELAYER_SECRET_KEY` gives an attacker the
+relayer account's full Stellar signing authority. It can authorize any payment
+or swap the account can execute, subject to on-chain balances, trustlines,
+contract/anchor rules, and transaction sequence. API rate limits do not protect
+against direct use of an exposed secret. The relevant application paths call
+the shared relayer signing manager; the new coordinator preserves that path and
+fails closed unless two distinct configured participant signatures verify.
+
+Threshold mode requires a Stellar account configuration change: master weight
+0, three independent participant signers at weight 1, and low/medium/high
+thresholds 2. One participant credential then contributes only one weight.
+Two participant credentials, a Vault administrator with access to two signing
+keys, or an unauthorized signer-weight change remains a critical compromise.
+The legacy master key is not safe to retain after the on-chain transition.
+
+## Audit evidence and limitations
+
+No production `access.log`, Litestream/S3 snapshot, account public key, or
+Horizon transaction-hash export was available in this workspace. Therefore no
+claim is made that production logs or payments were inspected, and no Horizon
+hash is fabricated. For an actual suspected exposure, preserve the deployment
+and S3 audit records first; identify the affected account and UTC incident
+window; search retained access/request logs for payment, batch, swap, secret
+redaction, and admin actions; then export every Horizon transaction for that
+account and reconcile hashes, operation types, destination, asset/issuer,
+amount, ledger, and timestamp against approved requests and the internal
+ledger. Record the source, query, and hash of each export in the incident
+ticket. A missing log or retention gap must be treated as an audit limitation,
+not evidence of no activity.
+
+## Change and validation
+
+- Added a Stellar-native 2-of-3 coordinator. It verifies each remote Ed25519
+  signature against a distinct configured participant key and the exact
+  transaction hash, appends exactly two signatures, and rejects wrong-source,
+  malformed, invalid, or sub-quorum results.
+- Added a Vault Transit adapter with HTTPS enforcement except loopback,
+  restricted token-file permissions, bounded request timeout, and no response
+  body/token logging.
+- Added explicit `threshold` manager mode and participant configuration. Missing
+  participants refuse startup rather than falling through to the local secret.
+- Added quorum metrics and a critical Prometheus alert. No new persistence is
+  introduced for shares or private keys; the existing tenant/hash/amount audit
+  schema is unchanged.
+- Added focused tests for valid quorum, one-participant insufficiency, invalid
+  signatures, source-account fencing, manager integration, and 100 concurrent
+  transactions. These tests are local SDK tests, not a production or live
+  Docker/Horizon drill.
+
+**Cryptographic scope:** this is Stellar-native multisignature, not Shamir
+secret sharing or FROST DKG. Each custodian holds a distinct complete Ed25519
+key. The one-custodian-insufficient property is enforced by Stellar signer
+weights after the account is reconfigured. DKG, ceremony automation, independent
+on-chain configuration verification, and a real multi-Vault deployment test
+are not claimed complete and are required before enabling on mainnet.
+
+---
+
 # Incident Postmortem & Fix Report: Distributed Groth16 MPC Toxic Waste Transcript Verification & Single zkey Forge
 
 **Incident:** Composition failure where single-laptop Phase 2 setup retained tau toxic waste, allowing arbitrary Groth16 proof forgery in the 262k member set without multi-contributor verification.  

@@ -145,7 +145,10 @@ export function createRelayerKeypair(
         "GTESTRELAYERADDRESS000000000000000000000000000000000000",
     };
   }
-  if (config.relayerSignerType === "aws_kms" && config.kmsKeyId && config.relayerPublicKey) {
+  if (
+    (config.relayerSignerType === "aws_kms" && config.kmsKeyId && config.relayerPublicKey) ||
+    (config.relayerSignerType === "threshold" && config.relayerPublicKey)
+  ) {
     return {
       publicKey: () => config.relayerPublicKey!,
     };
@@ -217,12 +220,17 @@ export const relayerKeypair = {
       const hash = (tx as any).hash();
       const sig = (kp as any).signDecorated(hash);
       (tx as any).signatures.push(sig);
+    } else {
+      throw new Error("Active relayer key does not expose synchronous signing; use signTransaction()");
     }
   },
   signDecorated: (hash: Buffer) => {
     const kp = relayerKeyManager.getActiveKeypair() as StellarSdk.Keypair;
     if ("signDecorated" in kp && typeof (kp as any).signDecorated === "function") {
       return (kp as any).signDecorated(hash);
+    }
+    if (!("sign" in kp) || typeof (kp as any).sign !== "function") {
+      throw new Error("Active relayer key does not expose synchronous hash signing");
     }
     const sig = (kp as any).sign(hash);
     const hint = (kp as StellarSdk.Keypair).rawPublicKey().subarray(4 - 4);
@@ -261,7 +269,7 @@ export const activeSigner: StellarSigner = {
   signHash: (hash: Buffer) => {
     const s = relayerKeyManager.getActiveSigner();
     if (s.signHash) return s.signHash(hash);
-    return Buffer.alloc(64);
+    throw new Error("Active relayer signer does not support standalone hash signing");
   },
 };
 

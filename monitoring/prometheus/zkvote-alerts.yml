@@ -29,6 +29,16 @@ groups:
           description: "95th percentile request latency exceeds 2 s over the last 5 minutes."
           runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/rotation-under-congestion.md"
 
+      - alert: ZKVoteRelayerThresholdQuorumUnavailable
+        expr: increase(zkvote_relayer_threshold_signing_total{outcome="quorum_unavailable"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: zkvote-relayer
+        annotations:
+          summary: "Relayer threshold signing quorum unavailable"
+          description: "Fewer than two valid Vault/HSM signatures were available. Payments and swaps are fail-closed; restore two independent custody participants and inspect custody audit logs."
+
       - alert: ZKVoteRelayerIndexerStalled
         expr: |
           zkvote_indexer_lag_ledgers > 100

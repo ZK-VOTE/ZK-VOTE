@@ -13,12 +13,11 @@ import dotenv from "dotenv";
 import os from "node:os";
 import fs from "fs";
 import path from "path";
+import { z } from "zod";
 
 import {
-  envSchema,
   resolveStartupProfile,
   STARTUP_PROFILES,
-  type EnvConfig,
   type StartupProfile,
   type StartupProfileInput,
 } from "./config-schema.js";
@@ -106,7 +105,7 @@ function urlPool(
   return urls.length > 0 ? Array.from(new Set(urls)) : [fallback];
 }
 
-const envSchema = z.object({
+const legacyEnvSchema = z.object({
   STARTUP_PROFILE: z.enum(STARTUP_PROFILES).default("all"),
   ENABLE_RELAYER: z.enum(["true", "false"]).optional(),
   ENABLE_INDEXER: z.enum(["true", "false"]).optional(),
@@ -169,9 +168,10 @@ const envSchema = z.object({
   RELAYER_BREAK_GLASS_SECRET: z.string().min(32).optional(),
   FRIENDBOT_URL: z.string().url().optional(),
   RELAYER_SIGNER_TYPE: z
-    .enum(["local", "aws_kms", "gcp_kms", "pkcs11"])
+    .enum(["local", "aws_kms", "gcp_kms", "pkcs11", "threshold"])
     .default("local"),
   RELAYER_PUBLIC_KEY: z.string().optional(),
+  RELAYER_THRESHOLD_PARTICIPANTS: z.string().optional(),
   KMS_KEY_ID: z.string().optional(),
   KMS_REGION: z.string().optional(),
   KMS_PROVIDER: z.string().optional(),
@@ -604,10 +604,10 @@ const envSchema = z.object({
   QUOTA_OVERAGE_JSON: z.string().optional(),
 });
 
-type EnvConfig = z.infer<typeof envSchema>;
+type LegacyEnvConfig = z.infer<typeof legacyEnvSchema>;
 
-function validateBootEnv(): EnvConfig {
-  const parseResult = envSchema.safeParse(process.env);
+function validateBootEnv(): LegacyEnvConfig {
+  const parseResult = legacyEnvSchema.safeParse(process.env);
 
   if (!parseResult.success) {
     const errors = parseResult.error.issues.map((issue) => {
@@ -730,6 +730,7 @@ export const config = {
   friendbotUrl: validatedEnv.FRIENDBOT_URL,
   relayerSignerType: validatedEnv.RELAYER_SIGNER_TYPE,
   relayerPublicKey: validatedEnv.RELAYER_PUBLIC_KEY,
+  relayerThresholdParticipants: validatedEnv.RELAYER_THRESHOLD_PARTICIPANTS,
   kmsKeyId: validatedEnv.KMS_KEY_ID,
   kmsRegion: validatedEnv.KMS_REGION,
   kmsProvider: validatedEnv.KMS_PROVIDER,

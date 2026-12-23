@@ -29,6 +29,8 @@ import {
   SigningRefusedError,
   type SignAuthorization,
 } from "./relayer-signing-policy.js";
+import { ThresholdRelayerSigner } from "./threshold-relayer-signer.js";
+import { VaultTransitParticipant } from "./vault-transit-participant.js";
 
 const logger = createLogger("relayer-key-manager");
 
@@ -53,7 +55,7 @@ export type KeyStatus =
 /** Statuses that may never become active or sign normal transactions. */
 const REVOKED_STATUSES: ReadonlySet<KeyStatus> = new Set(["revoked", "compromised"]);
 
-export type SignerType = "local" | "aws_kms" | "gcp_kms" | "pkcs11" | "test";
+export type SignerType = "local" | "aws_kms" | "gcp_kms" | "pkcs11" | "threshold" | "test";
 
 export interface StellarSigner {
   getPublicKey(): string;
@@ -191,11 +193,81 @@ export interface RegisterKeyOptions {
   secretKey?: string;
   publicKey?: string;
   signerType?: SignerType;
+  /** Injected custody adapter; required for threshold-managed Stellar accounts. */
+  signer?: StellarSigner;
   kmsKeyId?: string;
   kmsRegion?: string;
   role?: KeyRole;
   makeActive?: boolean;
   metadata?: Record<string, unknown>;
+}
+
+interface VaultThresholdParticipantConfig {
+  id: string;
+  publicKey: string;
+  address: string;
+  keyName: string;
+  tokenFile: string;
+}
+
+function configuredThresholdSigner(accountPublicKey: string): StellarSigner | undefined {
+  const raw = config.relayerThresholdParticipants;
+  if (!raw) return undefined;
+  let entries: VaultThresholdParticipantConfig[];
+  try {
+    entries = JSON.parse(raw) as VaultThresholdParticipantConfig[];
+  } catch {
+    throw new Error("RELAYER_THRESHOLD_PARTICIPANTS must be a JSON array");
+  }
+  if (!Array.isArray(entries) || entries.length !== 3) {
+    throw new Error("RELAYER_THRESHOLD_PARTICIPANTS must define exactly three custodians");
+  }
+  const participants = entries.map((entry) => {
+    if (!entry || typeof entry !== "object") {
+      throw new Error("Each threshold custodian must be an object");
+    }
+    return new VaultTransitParticipant(
+      entry.id,
+      entry.publicKey,
+      entry.address,
+      entry.keyName,
+      entry.tokenFile,
+    );
+  });
+  const horizon = new StellarSdk.Horizon.Server(config.horizonUrl);
+  let cachedAt = 0;
+  let cachedResult = false;
+  let pending: Promise<boolean> | null = null;
+  const verifyOnChain = async (): Promise<boolean> => {
+    if (Date.now() - cachedAt < 5_000) return cachedResult;
+    if (pending) return pending;
+    pending = (async () => {
+      const account = await horizon.loadAccount(accountPublicKey);
+      const thresholds = account.thresholds as {
+        low_threshold: number;
+        med_threshold: number;
+        high_threshold: number;
+      };
+      const activeSigners = account.signers.filter((signer) => signer.weight > 0);
+      const expectedKeys = new Set(participants.map((participant) => participant.publicKey));
+      const matches =
+        thresholds.low_threshold === 2 &&
+        thresholds.med_threshold === 2 &&
+        thresholds.high_threshold === 2 &&
+        activeSigners.length === 3 &&
+        activeSigners.every((signer) => signer.weight === 1 && expectedKeys.delete(signer.key)) &&
+        expectedKeys.size === 0;
+      cachedResult = matches;
+      cachedAt = Date.now();
+      return matches;
+    })();
+    try {
+      return await pending;
+    } finally {
+      pending = null;
+    }
+  };
+  return new ThresholdRelayerSigner(accountPublicKey, participants, verifyOnChain);
 }
 
 export interface RelayerKeySummary {
@@ -308,6 +380,7 @@ export class RelayerKeyManager {
     signerType?: SignerType;
     kmsKeyId?: string;
     kmsRegion?: string;
+    thresholdSigner?: StellarSigner;
     testMode?: boolean;
   }): void {
     const isTestMode = opts?.testMode ?? config.testMode;
@@ -387,6 +460,38 @@ export class RelayerKeyManager {
         status: "active",
         signerType: "aws_kms",
         signer,
+        keypair: { publicKey: () => pubKey },
+        balanceXlm: null,
+        lastBalanceCheckAt: null,
+        txCount: 0,
+        createdAt: new Date().toISOString(),
+        activatedAt: new Date().toISOString(),
+        lastUsedAt: null,
+        lastRotatedAt: null,
+      };
+      this.keys.set(primaryKey.id, primaryKey);
+      this.activeKeyId = primaryKey.id;
+    } else if (signerType === "threshold") {
+      const pubKey = opts?.publicKey || config.relayerPublicKey;
+      if (!pubKey) {
+        throw new Error("Threshold signer mode requires RELAYER_PUBLIC_KEY");
+      }
+      const thresholdSigner = opts?.thresholdSigner ?? configuredThresholdSigner(pubKey);
+      if (!thresholdSigner) {
+        throw new Error(
+          "Threshold signer mode requires three configured custody participants; refusing single-key fallback",
+        );
+      }
+      if (thresholdSigner.getPublicKey() !== pubKey) {
+        throw new Error("Threshold signer account does not match RELAYER_PUBLIC_KEY");
+      }
+      const primaryKey: RelayerManagedKey = {
+        id: "relayer-threshold-primary",
+        publicKey: pubKey,
+        role: "primary",
+        status: "active",
+        signerType: "threshold",
+        signer: thresholdSigner,
         keypair: { publicKey: () => pubKey },
         balanceXlm: null,
         lastBalanceCheckAt: null,
@@ -755,6 +860,16 @@ export class RelayerKeyManager {
       publicKey = kp.publicKey();
       signer = new LocalKeypairSigner(kp);
       keypair = kp;
+    } else if (signerType === "threshold") {
+      if (!options.signer || !options.publicKey) {
+        throw new Error("A threshold signer and its Stellar account publicKey are required");
+      }
+      if (options.signer.getPublicKey() !== options.publicKey) {
+        throw new Error("Threshold signer account does not match the configured publicKey");
+      }
+      publicKey = options.publicKey;
+      signer = options.signer;
+      keypair = { publicKey: () => publicKey };
     } else if (signerType === "aws_kms") {
       if (!options.kmsKeyId || !options.publicKey) {
         throw new Error("kmsKeyId and publicKey are required for aws_kms");
