@@ -54,7 +54,7 @@ groups:
 
       - alert: ZKVoteRelayerHighUnauthenticatedRejections
         expr: |
-          rate(zkvote_relayer_auth_rejections_total[5m]) > 0.5
+          rate(zkvote_unauthenticated_rejection_total[5m]) > 0.5
         for: 2m
         labels:
           severity: warning
@@ -66,7 +66,7 @@ groups:
 
       - alert: ZKVoteRelayerCrossTenantViolation
         expr: |
-          increase(zkvote_relayer_cross_tenant_violations_total[5m]) > 0
+          increase(zkvote_cross_tenant_denial_total[5m]) > 0
         for: 0m
         labels:
           severity: critical
@@ -74,6 +74,18 @@ groups:
         annotations:
           summary: "Cross-tenant data access violation detected on ZK-VOTE relayer"
           description: "A request accessed data belonging to another tenant. Immediate investigation required."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
+
+      - alert: ZKVotePaymentBatchRateLimitBurst
+        expr: |
+          increase(zkvote_rate_limit_blocked_total{limiter="paymentBatch"}[5m]) > 25
+        for: 1m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: "Elevated payment batch rate limiting"
+          description: "More than 25 payment batch requests were rate limited in 5 minutes. Check for automation abuse or an unexpectedly high client retry rate."
           runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
 
       - alert: ZKVoteRelayerReconciliationMismatch

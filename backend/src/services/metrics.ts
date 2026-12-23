@@ -1023,6 +1023,13 @@ export const rate_limit_store_size = new Gauge({
   registers: [register],
 });
 
+export const rateLimitBlockedTotal = new Counter({
+  name: "zkvote_rate_limit_blocked_total",
+  help: "Requests rejected by a configured rate limiter",
+  labelNames: ["limiter"] as const,
+  registers: [register],
+});
+
 export const session_store_size = new Gauge({
   name: "zkvote_session_store_size",
   help: "Current number of active authenticated relay sessions stored in memory or db",
