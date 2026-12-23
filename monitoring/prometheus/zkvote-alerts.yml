@@ -3,8 +3,9 @@ groups:
     rules:
       - alert: ZKVoteRelayerHighErrorRate
         expr: |
-          rate(http_requests_total{job="zkvote-relayer",status=~"5.."}[5m])
-            / rate(http_requests_total{job="zkvote-relayer"}[5m]) > 0.05
+          sum(rate(zkvote_http_requests_total{job="zkvote-relayer",status=~"5.."}[5m]))
+            / sum(rate(zkvote_http_requests_total{job="zkvote-relayer"}[5m])) > 0.05
+            and sum(rate(zkvote_http_requests_total{job="zkvote-relayer"}[5m])) > 0.1
         for: 2m
         labels:
           severity: warning
@@ -17,7 +18,7 @@ groups:
       - alert: ZKVoteRelayerHighLatency
         expr: |
           histogram_quantile(0.95,
-            rate(http_request_duration_seconds_bucket{job="zkvote-relayer"}[5m])
+            rate(zkvote_http_request_duration_seconds_bucket{job="zkvote-relayer"}[5m])
           ) > 2
         for: 5m
         labels:
@@ -28,21 +29,31 @@ groups:
           description: "95th percentile request latency exceeds 2 s over the last 5 minutes."
           runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/rotation-under-congestion.md"
 
+      - alert: ZKVoteRelayerThresholdQuorumUnavailable
+        expr: increase(zkvote_relayer_threshold_signing_total{outcome="quorum_unavailable"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: zkvote-relayer
+        annotations:
+          summary: "Relayer threshold signing quorum unavailable"
+          description: "Fewer than two valid Vault/HSM signatures were available. Payments and swaps are fail-closed; restore two independent custody participants and inspect custody audit logs."
+
       - alert: ZKVoteRelayerIndexerStalled
         expr: |
-          time() - zkvote_relayer_last_indexed_block_timestamp > 120
+          zkvote_indexer_lag_ledgers > 100
         for: 3m
         labels:
           severity: critical
           service: zkvote-relayer
         annotations:
-          summary: "ZK-VOTE relayer indexer has stalled"
-          description: "No new block has been indexed for more than 2 minutes. Chain sync may have dropped."
+          summary: "ZK-VOTE relayer indexer is more than 100 ledgers behind"
+          description: "Indexer ledger lag has remained above 100 ledgers for 3 minutes. Check Soroban RPC health and poll-miss metrics."
           runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/panic-plus-surge.md"
 
       - alert: ZKVoteRelayerDatabaseUnavailable
         expr: |
-          zkvote_relayer_db_up == 0
+          zkvote_db_write_healthy == 0
         for: 1m
         labels:
           severity: critical
@@ -90,7 +101,7 @@ groups:
 
       - alert: ZKVoteRelayerReconciliationMismatch
         expr: |
-          zkvote_relayer_reconciliation_mismatch_count > 0
+          increase(zkvote_reconciliation_mismatch_total[5m]) > 0
         for: 5m
         labels:
           severity: critical
@@ -102,7 +113,7 @@ groups:
 
       - alert: ZKVoteRelayerDaoTallyMismatch
         expr: |
-          abs(zkvote_relayer_dao_tally_local - zkvote_relayer_dao_tally_onchain) > 0
+          increase(zkvote_reconciliation_mismatch_total{component="dao_tally"}[5m]) > 0
         for: 5m
         labels:
           severity: critical
@@ -114,7 +125,7 @@ groups:
 
       - alert: ZKVoteRelayerDaoReconciliationStale
         expr: |
-          time() - zkvote_relayer_dao_last_reconciliation_timestamp > 3600
+          time() - zkvote_dao_reconciliation_last_ok_timestamp_seconds > 3600
         for: 10m
         labels:
           severity: warning
@@ -123,3 +134,25 @@ groups:
           summary: "ZK-VOTE DAO reconciliation has not run in over 1 hour"
           description: "The last successful DAO reconciliation is more than 1 hour old. Stale governance state possible."
           runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/ops/runbooks/rotation-under-congestion.md"
+
+      - alert: ZKVoteAuditChainBroken
+        expr: zkvote_audit_chain_valid == 0
+        labels:
+          severity: critical
+          service: zkvote-relayer
+        annotations:
+          summary: "ZK-VOTE audit log failed verification"
+          description: "The audit hash chain is broken or no longer matches its external anchor. Treat as tampering until proven otherwise."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/AUDIT_LOG_ANCHORING.md"
+
+      - alert: ZKVoteAuditAnchorStale
+        expr: |
+          time() - zkvote_audit_anchor_last_success_timestamp_seconds > 3 * 3600
+        for: 10m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: "ZK-VOTE audit log has not been confirmed against its anchor"
+          description: "No successful anchor cycle for over 3 hours (or anchoring is not configured)."
+          runbook_url: "https://github.com/ZK-VOTE/ZK-VOTE/blob/main/docs/AUDIT_LOG_ANCHORING.md"

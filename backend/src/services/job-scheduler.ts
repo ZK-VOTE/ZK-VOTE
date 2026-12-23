@@ -11,6 +11,10 @@
 import { createLogger } from "./logger.js";
 import { runMaintenanceTasks } from "./authTokens.js";
 import { getDb } from "./db.js";
+import { configuredAnchorStore, runAuditAnchorCycle } from "./audit-anchor.js";
+import { config } from "../config.js";
+import { factoryOrchestrator } from "./factory-orchestrator.js";
+import { reloadQuotaOverridesFromConfig } from "../middleware/rateLimiter.js";
 import { reclaimExpiredLeases, getQueueHealth } from "./durable-jobs.js";
 import {
   session_store_size,
@@ -20,6 +24,7 @@ import {
   daoReconciliationLastOk,
   serviceLastRunTime,
   backupAgeSeconds,
+  jobSchedulerRunsTotal,
 } from "./metrics.js";
 
 const logger = createLogger("job-scheduler");
@@ -33,6 +38,7 @@ export class JobScheduler {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private intervalMs: number;
+  private nextAuditAnchorAt = 0;
 
   constructor(options: JobSchedulerOptions = {}) {
     this.intervalMs = options.intervalMs ?? 60_000;
@@ -82,9 +88,11 @@ export class JobScheduler {
     cleanedSessions: number;
     tokenMaintenance: any;
     rateLimitKeys: number;
+    recoveredSagas: number;
   }> {
     if (this.running) {
       logger.debug("job_scheduler_skip_concurrent_tick");
+      jobSchedulerRunsTotal.inc({ outcome: "skipped" });
       return { cleanedSessions: 0, tokenMaintenance: null, rateLimitKeys: 0 };
     }
 
@@ -96,7 +104,14 @@ export class JobScheduler {
       // 2. Auth token maintenance
       const tokenMaintenance = runMaintenanceTasks();
 
-      // 3. Update gauge metrics
+      // 3. Reconcile live quota overrides and update gauge metrics
+      try {
+        reloadQuotaOverridesFromConfig();
+      } catch (err) {
+        logger.warn("quota_override_reload_failed", {
+          error: (err as Error).message,
+        });
+      }
       const rateLimitKeys = this.updateStoreMetrics();
       this.updateBackupAge();
 
@@ -114,13 +129,32 @@ export class JobScheduler {
         logger.debug("durable_job_queue_unavailable", { error: (err as Error).message });
       }
 
+      jobSchedulerRunsTotal.inc({ outcome: "success" });
+
       return {
         cleanedSessions,
         tokenMaintenance,
         rateLimitKeys,
+        recoveredSagas,
       };
+    } catch (err) {
+      jobSchedulerRunsTotal.inc({ outcome: "failure" });
+      throw err;
     } finally {
       this.running = false;
+    }
+  }
+
+  /** Run the audit anchor cycle once per configured interval. */
+  async runAuditAnchorIfDue(now = Date.now()): Promise<void> {
+    if (now < this.nextAuditAnchorAt) return;
+    this.nextAuditAnchorAt = now + config.auditAnchorIntervalMs;
+    try {
+      await runAuditAnchorCycle(configuredAnchorStore());
+    } catch (err) {
+      logger.error("audit_anchor_cycle_failed", {
+        error: (err as Error).message,
+      });
     }
   }
 
@@ -180,6 +214,26 @@ export class JobScheduler {
       // metrics registry may be unavailable in unit tests
     }
     return count;
+  }
+
+  /**
+   * Resume DAO-creation sagas that are still `in_progress`/`failed` after a
+   * restart. Each saga resumes from its last committed step; stepping is
+   * idempotent so a recovered worker never redeploys an existing component.
+   */
+  async recoverStalledSagas(): Promise<number> {
+    try {
+      const count = await factoryOrchestrator.recoverStalled();
+      if (count > 0) {
+        logger.info("factory_sagas_recovered", { count });
+      }
+      return count;
+    } catch (err) {
+      logger.error("factory_saga_recovery_failed", {
+        error: (err as Error).message,
+      });
+      return 0;
+    }
   }
 
   /**

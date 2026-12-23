@@ -34,21 +34,19 @@ export const userStore = {
   setAuthToken,
 
   setUser: (address: string, token?: string, memberships: string[] = []) => {
-    state = {
-      address,
-      isConnected: true,
-      daoMemberships: memberships,
-    };
+    state = { address, isConnected: true, daoMemberships: memberships };
     if (token) setAuthToken(token);
     // Persist encrypted non-sensitive user state
-    try {
-      if (typeof window !== "undefined") {
-        const encrypted = encryptData({ address, daoMemberships: memberships });
-        localStorage.setItem(STORAGE_KEY, encrypted);
+    void (async () => {
+      try {
+        if (typeof window !== "undefined") {
+          const encrypted = await encryptData({ address, daoMemberships: memberships });
+          if (encrypted) localStorage.setItem(STORAGE_KEY, encrypted);
+        }
+      } catch {
+        // ignore persistence error
       }
-    } catch {
-      // ignore persistence error
-    }
+    })();
     listeners.forEach((l) => l());
   },
 
@@ -69,21 +67,14 @@ export const userStore = {
     listeners.forEach((l) => l());
   },
 
-  loadPersisted: () => {
+  loadPersisted: async () => {
     try {
       if (typeof window !== "undefined") {
         const item = localStorage.getItem(STORAGE_KEY);
         if (item) {
-          const restored = decryptData<{
-            address: string;
-            daoMemberships: string[];
-          }>(item);
+          const restored = await decryptData<{ address: string; daoMemberships: string[] }>(item);
           if (restored?.address) {
-            state = {
-              address: restored.address,
-              isConnected: true,
-              daoMemberships: restored.daoMemberships || [],
-            };
+            state = { address: restored.address, isConnected: true, daoMemberships: restored.daoMemberships || [] };
             listeners.forEach((l) => l());
           }
         }

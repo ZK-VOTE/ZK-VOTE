@@ -38,6 +38,40 @@ Co-signer approvals are HMACs bound to transaction hash and tier, signed with se
      }'
    ```
 
+### Threshold signer deployment (2-of-3)
+
+`RELAYER_SIGNER_TYPE=threshold` enables a Stellar-native 2-of-3 account signer.
+Provision three distinct Ed25519 keys in three independently administered Vault
+Transit mounts (or inject three `ThresholdParticipant` implementations backed
+by HSMs). Each participant's Vault policy must permit signing only its one
+named key; provision a separate token file per participant with mode `0400` or
+`0600`. Do not put Vault tokens or Ed25519 secrets in the JSON configuration.
+Set `RELAYER_PUBLIC_KEY` to the relayer account and
+`RELAYER_THRESHOLD_PARTICIPANTS` to a JSON array of three objects containing
+`id`, `publicKey`, `address`, `keyName`, and `tokenFile`.
+
+**On-ledger setup is mandatory before enabling this mode.** Using an authorized
+bootstrap transaction, set the account master weight to zero, add the three
+participant public keys at weight 1, and set low/medium/high thresholds to 2.
+The backend checks the Horizon account signer set and thresholds (with a short
+5-second positive cache) before requesting any participant signatures; an
+unreachable Horizon or mismatched signer set blocks signing. Still verify the
+resulting account with two signers before deploying the backend.
+Then remove the former single `RELAYER_SECRET_KEY` from the runtime and secret
+store. The backend verifies every returned signature against its participant
+public key and refuses to submit if fewer than two are valid. Without exactly
+three configured participants or quorum, threshold mode fails closed; it never
+falls back to `RELAYER_SECRET_KEY`.
+
+This implementation uses Stellar's native signer weights, not Shamir secret
+shares or a FROST DKG: each custodian holds a separate complete Ed25519 signer
+key. The security property is equivalent for the account authorization path—
+one stolen custodian key has weight 1 of the required 2—but the key material is
+not a Shamir share. Key ceremonies, Vault ACL separation, signer-weight changes,
+and recovery must be independently reviewed before mainnet rollout. Never
+enable threshold mode until on-chain weights have been checked on the correct
+network.
+
 3. **Monitor Overlap Period**
    - Old secret remains valid for 5 minutes
    - In-flight transactions can complete with old approvals

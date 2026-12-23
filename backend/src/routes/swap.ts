@@ -3,6 +3,7 @@ import { Router } from "express";
 import { getQuote, executeSwap } from "../services/swap.js";
 import { canonicalizeStellarAmount, parseStroops, formatStroops } from "../utils/stellarAmount.js";
 import { signSwapQuote, verifySwapQuote } from "../services/swap-quote-integrity.js";
+import { swapFrontRunDetectedTotal } from "../services/metrics.js";
 import {
   queryLimiter,
   bodyLimit,
@@ -97,6 +98,7 @@ router.post(
       }
       const freshQuote = await getQuote(from, to, canonicalAmount);
       if (freshQuote.source !== "horizon" || parseStroops(freshQuote.destAmount) < userMin) {
+        swapFrontRunDetectedTotal.inc({ pair: `${from}/${to}` });
         return res.status(409).json({ error: "Quote drifted beyond tolerance; request a fresh quote" });
       }
       const canonicalDestMin = formatStroops(userMin);

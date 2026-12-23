@@ -1,21 +1,25 @@
-// @ts-nocheck
 /**
- * Composition Root (#358)
+ * Composition Root (#358 / #1071)
  *
  * The single place that explicitly constructs and wires service dependencies
  * at startup. Refactored services receive their dependencies via `init*`
- * functions (or constructor arguments); they never import `stellar.js`'s or
- * `db.js`'s module-level singletons to get what they need.
- *
- * `buildAppServices()` is called once from `index.ts` after environment
- * validation; the returned container is passed to the app wiring.
+ * functions; they never import the `stellar.js` or `db.js` module-level
+ * singletons to get what they need. The entry point consumes the container
+ * returned here — every field it dereferences is part of `AppServices`.
  */
 
-import { config } from "./config.js";
+import {
+  config,
+  resolveStartupProfile,
+  type StartupProfileInput,
+  type StartupProfile,
+} from "./config.js";
 import { log, logger } from "./services/logger.js";
 import {
   server,
   relayerKeypair,
+  relayerRotation,
+  stopCoverTraffic,
   callWithTimeout,
   simulateWithBackoff,
   sequenceManager,
@@ -27,20 +31,19 @@ import {
   proofToScVal,
 } from "./services/stellar.js";
 import type { StellarContext } from "./services/interfaces.js";
+import type { RelayerRotationOrchestrator } from "./services/relayer-rotation.js";
 import { initCircuitRegistry } from "./services/circuit-registry.js";
+import { LedgerService } from "./services/ledger.js";
 import { initHaltStatus } from "./services/haltStatus.js";
 import { initAntiSpam } from "./services/anti-spam.js";
 import { initTtlService } from "./services/ttl.js";
 import { initSbtGuard } from "./services/sbt-guard.js";
 import { initExclusionProof } from "./services/exclusion-proof.js";
-import { initTtlChecker } from "./services/ttl-checker.js";
-import { initSyncService } from "./services/sync.js";
-import { initBridgeRelay } from "./services/bridge.js";
-import { createEvmRpc } from "./services/bridge-evm.js";
-import { initOnboardingFunnel } from "./services/onboardingFunnel.js";
-import * as indexer from "./services/indexer.js";
+import { bootDualWrite } from "./services/dualWriteBoot.js";
 import { kysely } from "./services/kysely.js";
 import * as dbService from "./services/db.js";
+import { initOnboardingFunnel } from "./services/onboardingFunnel.js";
+import { initTtlChecker } from "./services/ttl-checker.js";
 import {
   queryInstanceTTLWithFallback,
   queryPersistentTTLWithFallback,
@@ -48,10 +51,48 @@ import {
   isInGracePeriod,
   formatRemaining,
 } from "./services/ttl-checker.js";
+import { initSyncService } from "./services/sync.js";
+import { initBridgeRelay } from "./services/bridge.js";
+import { createEvmRpc } from "./services/bridge-evm.js";
+import * as indexer from "./services/indexer.js";
+import { startIndexer, stopIndexer } from "./services/indexer.js";
 import { markDegraded, markHealthy } from "./services/service-health.js";
 import { JobScheduler, defaultJobScheduler } from "./services/job-scheduler.js";
+import {
+  WorkerRegistry,
+  type BackgroundWorker,
+} from "./services/worker.js";
+import { startTTLRenewal, stopTTLRenewal } from "./services/ttl.js";
+import {
+  startSbtTransferWatch,
+  stopSbtTransferWatch,
+} from "./services/sbt-guard.js";
+import {
+  startDaoSync,
+  stopDaoSync,
+  startMembershipSync,
+  stopMembershipSync,
+} from "./services/sync.js";
 
-/** The explicitly-wired service container. */
+/** DI services whose `init*` functions the root has called. */
+export const ROOT_INITIALIZED_SERVICES = [
+  "circuit-registry",
+  "halt-status",
+  "anti-spam",
+  "onboarding-funnel",
+  "ttl",
+  "ttl-checker",
+  "sync",
+  "bridge",
+  "sbt-guard",
+  "exclusion-proof",
+  "job-scheduler",
+] as const;
+
+export type InitializedServiceName =
+  (typeof ROOT_INITIALIZED_SERVICES)[number];
+
+/** The explicitly-wired service container consumed by the entry point. */
 export interface AppServices {
   /** Immutable app configuration (validated before construction). */
   config: typeof config;
@@ -59,8 +100,81 @@ export interface AppServices {
   logger: typeof logger;
   /** The Stellar/Soroban surface, injected into consumer services. */
   stellar: StellarContext;
+  /** Relayer key-rotation orchestrator (ticker owned by the entry point). */
+  relayerRotation: RelayerRotationOrchestrator;
+  /** Stop cover-traffic emission (drain path, injected instead of imported). */
+  stopCoverTraffic: typeof stopCoverTraffic;
   /** Background job scheduler for maintenance and session cleanup. */
   scheduler: JobScheduler;
+  /** Double-entry ledger sharing the Kysely dialect. */
+  ledger: LedgerService;
+  /** Resolved startup profile flags (#358 follow-up). */
+  profile: ResolvedStartupProfile["profile"];
+  enableRelayer: boolean;
+  enableIndexer: boolean;
+  enableApi: boolean;
+  /** Every background worker, started/drained through one registry. */
+  workers: WorkerRegistry;
+  /** Names of the services wired through `init*` factories here. */
+  initializedServices: ReadonlyArray<InitializedServiceName>;
+}
+
+/** Contract IDs the event indexer should watch (configured ones only). */
+function indexerContracts(): string[] {
+  return [
+    config.votingContractId,
+    config.treeContractId,
+    config.commentsContractId,
+    config.daoRegistryContractId,
+    config.membershipSbtContractId,
+    config.bridgeContractId,
+  ].filter((id): id is string => Boolean(id));
+}
+
+/**
+ * Declare every background loop as a `BackgroundWorker`. The registry starts
+ * them in registration order and drains them in reverse order with a bounded
+ * timeout, which is also what graceful shutdown and supervisor recovery use.
+ */
+function buildWorkerRegistry(): WorkerRegistry {
+  const registry = new WorkerRegistry({
+    drainTimeoutMs: config.shutdownDrainTimeoutMs,
+  });
+
+  registry.registerAll([
+    {
+      name: "ttl-renewal",
+      start: () => startTTLRenewal(),
+      stop: () => stopTTLRenewal(),
+      enabled: config.ttlCheckEnabled,
+    },
+    {
+      name: "sbt-transfer-watch",
+      start: () => startSbtTransferWatch(),
+      stop: () => stopSbtTransferWatch(),
+    },
+    {
+      name: "indexer",
+      start: () =>
+        startIndexer(server, indexerContracts(), config.indexerPollIntervalMs),
+      stop: () => stopIndexer(),
+      enabled: config.indexerEnabled,
+    },
+    {
+      name: "dao-sync",
+      start: () => startDaoSync(),
+      stop: () => stopDaoSync(),
+      enabled: Boolean(config.daoRegistryContractId),
+    },
+    {
+      name: "membership-sync",
+      start: () => startMembershipSync(),
+      stop: () => stopMembershipSync(),
+      enabled: Boolean(config.membershipSbtContractId),
+    },
+  ]);
+
+  return registry;
 }
 
 /**
@@ -69,7 +183,24 @@ export interface AppServices {
  * foundational services (logger/stellar/db); consumer services get their
  * dependencies from here instead.
  */
-export function buildAppServices(): AppServices {
+export function buildAppServices(
+  input: StartupProfileInput | StartupProfile = {},
+): AppServices {
+  // Attach the shadow writer once, at boot. Off by default; a missing URL or a
+  // failed pool construction leaves the primary store untouched.
+  void bootDualWrite();
+
+  const profile = resolveStartupProfile(
+    typeof input === "string" || (typeof input === "object" && Object.keys(input).length > 0)
+      ? input
+      : {
+          profile: config.startupProfile,
+          enableRelayer: config.enableRelayer,
+          enableIndexer: config.enableIndexer,
+          enableApi: config.enableApi,
+        },
+  );
+
   const stellar: StellarContext = {
     server,
     relayerKeypair,
@@ -112,9 +243,7 @@ export function buildAppServices(): AppServices {
   // Kysely query builder.
   initOnboardingFunnel({ kysely });
 
-  // Wire the TTL renewal service with explicit dependencies (#358): the RPC
-  // surface, config flags, contract IDs, persistence, TTL introspection,
-  // health reporting and the logger.
+  // Wire the TTL renewal service with explicit dependencies (#358).
   initTtlService({
     server,
     relayerKeypair,
@@ -216,8 +345,7 @@ export function buildAppServices(): AppServices {
         : undefined,
   });
 
-  // Wire the SBT transfer-watch service with explicit dependencies (#358):
-  // the RPC surface, config flags, event persistence, health and the logger.
+  // Wire the SBT transfer-watch service with explicit dependencies (#358).
   initSbtGuard({
     server,
     testMode: config.testMode,
@@ -232,19 +360,40 @@ export function buildAppServices(): AppServices {
   // Wire the exclusion-proof service with explicit dependencies (#358).
   initExclusionProof({ getDb: dbService.getDb, log: logger.log.bind(logger) });
 
+  // The ledger is Kysely-native; routing it through the shared handle makes
+  // its writes use the same dialect as every other repository-backed path.
+  const ledger = new LedgerService(
+    kysely as unknown as ConstructorParameters<typeof LedgerService>[0],
+  );
+
+  const services: AppServices = {
+    config,
+    logger,
+    stellar,
+    relayerRotation,
+    stopCoverTraffic,
+    scheduler: defaultJobScheduler,
+    ledger,
+    profile: profile.profile,
+    enableRelayer: profile.enableRelayer,
+    enableIndexer: profile.enableIndexer,
+    enableApi: profile.enableApi,
+    workers: buildWorkerRegistry(),
+    initializedServices: ROOT_INITIALIZED_SERVICES,
+  };
+
   log("info", "composition_root_wired", {
-    services: [
-      "circuit-registry",
-      "anti-spam",
-      "ttl",
-      "ttl-checker",
-      "sbt-guard",
-      "exclusion-proof",
-      "sync",
-      "bridge",
-      "job-scheduler",
-    ],
+    services: ROOT_INITIALIZED_SERVICES,
+    profile: profile.profile,
+    enabled: {
+      relayer: profile.enableRelayer,
+      indexer: profile.enableIndexer,
+      api: profile.enableApi,
+    },
+    workers: services.workers
+      .list()
+      .map((worker: BackgroundWorker) => worker.name),
   });
 
-  return { config, logger, stellar, scheduler: defaultJobScheduler };
+  return services;
 }

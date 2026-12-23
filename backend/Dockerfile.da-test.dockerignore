@@ -1,0 +1,9 @@
+node_modules
+dist
+.env
+.env.*
+*.log
+.git
+.gitignore
+data/*.db
+data/*.json

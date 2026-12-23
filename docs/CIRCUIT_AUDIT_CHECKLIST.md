@@ -27,11 +27,11 @@ Every circuit in `circuits/` must pass the following 6-step soundness checklist 
 ### 2.3 Conditional Control Flow & Branching Soundness
 - [ ] Circom `if (...)` statements only execute during witness generation; they DO NOT produce R1CS constraints!
 - [ ] Any runtime branching logic (e.g. path selection in Merkle trees, proof branch selection) MUST use arithmetic multiplexers (`Mux1`, `Switch2`, or linear interpolation $y = c \cdot a + (1 - c) \cdot b$).
-- [ ] Audit finding: In `exclusion_proof.circom`, branch selection using `if (pathIndices[i] == 0)` must be replaced with `Mux1` to prevent path confusion attacks.
+- [ ] Audit finding: In `exclusion_proof.circom`, branch selection using `if (pathIndices[i] == 0)` must be replaced with `Mux1` to prevent path confusion attacks. Resolved in #1102.
 
 ### 2.4 Cryptographic Hashes & Placeholder Audits
 - [ ] All hash invocations (Poseidon, SHA-256) must connect output signals with `<==` (constrained assignment).
-- [ ] No testing or placeholder components (e.g., `merkle_tree.circom:143` `Sha3Hasher` linear sum) may exist in production circuits.
+- [x] No testing or placeholder components (e.g., `merkle_tree.circom:143` `Sha3Hasher` linear sum) may exist in production circuits. **Resolved in #864**: real Keccak-f[1600] gadget wired into `circuits/sha3_256.circom`.
 - [ ] Domain separation tags (`daoId`, `proposalId`, `scopeTag`) must be directly fed into the nullifier hash inputs.
 
 ### 2.5 Witness Binding & Free Variable Audit

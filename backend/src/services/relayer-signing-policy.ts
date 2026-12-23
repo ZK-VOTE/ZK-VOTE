@@ -371,3 +371,61 @@ export function parseCosigners(spec: string | undefined): Record<string, string>
 }
 
 export const DEFAULT_TIER_LIMITS = "XLM:10000:100000,USDC:1000:10000,EURC:1000:10000,*:100:1000";
+
+export type OperationClass = "vote_relay" | "payments" | "treasury" | "admin";
+export type SignerType = "local_ed25519" | "aws_kms" | "gcp_kms" | "pkcs11";
+
+export interface OperationClassPolicy {
+  requiredSignerTypes: SignerType[];
+  minQuorum: number;
+}
+
+export const OPERATION_CLASS_POLICY: Record<OperationClass, OperationClassPolicy> = {
+  vote_relay: { requiredSignerTypes: ["local_ed25519", "aws_kms", "gcp_kms", "pkcs11"], minQuorum: 0 },
+  payments: { requiredSignerTypes: ["aws_kms", "gcp_kms", "pkcs11", "local_ed25519"], minQuorum: 1 },
+  treasury: { requiredSignerTypes: ["aws_kms", "gcp_kms", "pkcs11"], minQuorum: 2 },
+  admin: { requiredSignerTypes: ["aws_kms", "gcp_kms", "pkcs11"], minQuorum: 2 },
+};
+
+export interface SigningAuditEvent {
+  opClass: OperationClass;
+  signerType: SignerType;
+  cosignerCount: number;
+  allowed: boolean;
+  reason?: string;
+}
+
+export function enforceOperationSigningPolicy(params: {
+  opClass: OperationClass;
+  signerType: SignerType;
+  signerConfigured: boolean;
+  cosignerCount: number;
+  halted?: boolean;
+  emitAudit?: (event: SigningAuditEvent) => void;
+}): void {
+  const { opClass, signerType, signerConfigured, cosignerCount, halted = false, emitAudit } = params;
+  const policy = OPERATION_CLASS_POLICY[opClass];
+
+  const reject = (reason: string, message: string): never => {
+    emitAudit?.({ opClass, signerType, cosignerCount, allowed: false, reason });
+    throw new SigningRefusedError(reason, message);
+  };
+
+  if (halted) {
+    reject("EMERGENCY_HALT", `Signing halted for ${opClass}`);
+  }
+  if (!signerConfigured && signerType !== "local_ed25519") {
+    reject("SIGNER_UNCONFIGURED", `Signer ${signerType} is not configured for ${opClass}`);
+  }
+  if (!policy.requiredSignerTypes.includes(signerType)) {
+    reject("SIGNER_DISALLOWED", `Signer ${signerType} is not permitted for ${opClass}`);
+  }
+  if (cosignerCount < policy.minQuorum) {
+    reject(
+      "QUORUM_NOT_MET",
+      `${opClass} requires at least ${policy.minQuorum} co-signer(s), got ${cosignerCount}`,
+    );
+  }
+
+  emitAudit?.({ opClass, signerType, cosignerCount, allowed: true });
+}

@@ -415,6 +415,33 @@ function describeChange(
   }
 }
 
+export function assertSessionBound(expectedAccount: string | null): void {
+  if (state.status !== "ready" || !state.account) {
+    throw new Error("Wallet session is not active. Connect your wallet to continue.");
+  }
+  if (expectedAccount && state.account !== expectedAccount) {
+    throw new Error(describeChange("account_changed", expectedAccount));
+  }
+}
+
+export function clearSessionAndSecrets(): void {
+  state = {
+    generation: state.generation + 1,
+    account: null,
+    walletPassphrase: null,
+    status: "disconnected",
+  };
+  serverSession = null;
+  pendingServerSession = null;
+  if (typeof window !== "undefined") {
+    try {
+      window.sessionStorage?.clear();
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+}
+
 /** Tests only. */
 export function __resetWalletSession(): void {
   state = {

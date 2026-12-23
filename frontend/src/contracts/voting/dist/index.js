@@ -1,9 +1,9 @@
 import { Buffer } from "buffer";
-import { Client as ContractClient, Spec as ContractSpec, } from '@stellar/stellar-sdk/contract';
-export * from '@stellar/stellar-sdk';
-export * as contract from '@stellar/stellar-sdk/contract';
-export * as rpc from '@stellar/stellar-sdk/rpc';
-if (typeof window !== 'undefined') {
+import { Client as ContractClient, Spec as ContractSpec, } from "@stellar/stellar-sdk/contract";
+export * from "@stellar/stellar-sdk";
+export * as contract from "@stellar/stellar-sdk/contract";
+export * as rpc from "@stellar/stellar-sdk/rpc";
+if (typeof window !== "undefined") {
     //@ts-ignore Buffer exists
     window.Buffer = window.Buffer || Buffer;
 }
@@ -11,7 +11,7 @@ export const networks = {
     testnet: {
         networkPassphrase: "Test SDF Network ; September 2015",
         contractId: "CCYGWEUNWOBHJ6JIHDMTK2XSSDVMQ7ZGBJQE6QR2VYD4FRQGZR5EYKJ2",
-    }
+    },
 };
 export const VotingError = {
     1: { message: "NotAdmin" },
@@ -54,7 +54,8 @@ export const VotingError = {
     /**
      * Nullifier is zero (invalid)
      */
-    26: { message: "InvalidNullifier" }
+    26: { message: "InvalidNullifier" },
+    50: { message: "InvalidDaCommitment" },
 };
 export const Groth16Error = {
     /**
@@ -68,7 +69,7 @@ export const Groth16Error = {
     /**
      * Nullifier is zero (invalid)
      */
-    32: { message: "InvalidNullifier" }
+    32: { message: "InvalidNullifier" },
 };
 export class Client extends ContractClient {
     options;
@@ -80,7 +81,8 @@ export class Client extends ContractClient {
         return ContractClient.deploy({ tree_contract, registry }, options);
     }
     constructor(options) {
-        super(new ContractSpec(["AAAAAAAAAJBTdWJtaXQgYSB2b3RlIHdpdGggWksgcHJvb2YKUHJpdmFjeS1wcmVzZXJ2aW5nOiBjb21taXRtZW50IGlzIE5PVCBhIHB1YmxpYyBwYXJhbWV0ZXIKUmV2b2NhdGlvbiBpcyBlbmZvcmNlZCBieSB6ZXJvaW5nIGxlYXZlcyBpbiB0aGUgTWVya2xlIHRyZWUAAAAEdm90ZQAAAAYAAAAAAAAABmRhb19pZAAAAAAABgAAAAAAAAALcHJvcG9zYWxfaWQAAAAABgAAAAAAAAALdm90ZV9jaG9pY2UAAAAAAQAAAAAAAAAJbnVsbGlmaWVyAAAAAAAADAAAAAAAAAAEcm9vdAAAAAwAAAAAAAAABXByb29mAAAAAAAH0AAAAAVQcm9vZgAAAAAAAAA=",
+        super(new ContractSpec([
+            "AAAAAAAAAJBTdWJtaXQgYSB2b3RlIHdpdGggWksgcHJvb2YKUHJpdmFjeS1wcmVzZXJ2aW5nOiBjb21taXRtZW50IGlzIE5PVCBhIHB1YmxpYyBwYXJhbWV0ZXIKUmV2b2NhdGlvbiBpcyBlbmZvcmNlZCBieSB6ZXJvaW5nIGxlYXZlcyBpbiB0aGUgTWVya2xlIHRyZWUAAAAEdm90ZQAAAAYAAAAAAAAABmRhb19pZAAAAAAABgAAAAAAAAALcHJvcG9zYWxfaWQAAAAABgAAAAAAAAALdm90ZV9jaG9pY2UAAAAAAQAAAAAAAAAJbnVsbGlmaWVyAAAAAAAADAAAAAAAAAAEcm9vdAAAAAwAAAAAAAAABXByb29mAAAAAAAH0AAAAAVQcm9vZgAAAAAAAAA=",
             "AAAAAAAAAERHZXQgdGhlIGN1cnJlbnQgVksgZm9yIGEgREFPICh1c2VkIGJ5IG90aGVyIGNvbnRyYWN0cyBsaWtlIGNvbW1lbnRzKQAAAAZnZXRfdmsAAAAAAAEAAAAAAAAABmRhb19pZAAAAAAABgAAAAEAAAfQAAAAD1ZlcmlmaWNhdGlvbktleQA=",
             "AAAAAAAAACtTZXQgdmVyaWZpY2F0aW9uIGtleSBmb3IgYSBEQU8gKGFkbWluIG9ubHkpAAAAAAZzZXRfdmsAAAAAAAMAAAAAAAAABmRhb19pZAAAAAAABgAAAAAAAAACdmsAAAAAB9AAAAAPVmVyaWZpY2F0aW9uS2V5AAAAAAAAAAAFYWRtaW4AAAAAAAATAAAAAA==",
             "AAAAAgAAAAAAAAAAAAAAB0RhdGFLZXkAAAAABwAAAAEAAAAAAAAACFByb3Bvc2FsAAAAAgAAAAYAAAAGAAAAAQAAAAAAAAANUHJvcG9zYWxDb3VudAAAAAAAAAEAAAAGAAAAAQAAAAAAAAAJTnVsbGlmaWVyAAAAAAAAAwAAAAYAAAAGAAAADAAAAAEAAAAAAAAACVZvdGluZ0tleQAAAAAAAAEAAAAGAAAAAQAAAAAAAAAJVmtWZXJzaW9uAAAAAAAAAQAAAAYAAAABAAAAAAAAAAtWa0J5VmVyc2lvbgAAAAACAAAABgAAAAQAAAAAAAAAQFRlc3Qtb25seTogb3ZlcnJpZGVzIHByb29mIHZlcmlmaWNhdGlvbi4gTm90IHVzZWQgaW4gcHJvZHVjdGlvbi4AAAAOVmVyaWZ5T3ZlcnJpZGUAAA==",
@@ -114,7 +116,11 @@ export class Client extends ContractClient {
             "AAAAAAAAAElDcmVhdGUgcHJvcG9zYWwgd2l0aCBhIHNwZWNpZmljIFZLIHZlcnNpb24gKG11c3QgYmUgPD0gY3VycmVudCBhbmQgZXhpc3QpAAAAAAAAH2NyZWF0ZV9wcm9wb3NhbF93aXRoX3ZrX3ZlcnNpb24AAAAABwAAAAAAAAAGZGFvX2lkAAAAAAAGAAAAAAAAAAV0aXRsZQAAAAAAABAAAAAAAAAAC2NvbnRlbnRfY2lkAAAAABAAAAAAAAAACGVuZF90aW1lAAAABgAAAAAAAAAHY3JlYXRvcgAAAAATAAAAAAAAAAl2b3RlX21vZGUAAAAAAAfQAAAACFZvdGVNb2RlAAAAAAAAAAp2a192ZXJzaW9uAAAAAAAEAAAAAQAAAAY=",
             "AAAAAQAAAA1Hcm90aDE2IFByb29mAAAAAAAAAAAAAAVQcm9vZgAAAAAAAAMAAAAAAAAAAWEAAAAAAAPuAAAAQAAAAAAAAAABYgAAAAAAA+4AAACAAAAAAAAAAAFjAAAAAAAD7gAAAEA=",
             "AAAABAAAAAAAAAAAAAAADEdyb3RoMTZFcnJvcgAAAAMAAAAxSUMgdmVjdG9yIGxlbmd0aCBkb2Vzbid0IG1hdGNoIHB1YmxpYyBzaWduYWxzICsgMQAAAAAAABBJY0xlbmd0aE1pc21hdGNoAAAAHgAAAElQdWJsaWMgc2lnbmFsIHZhbHVlID49IEJOMjU0IHNjYWxhciBmaWVsZCBtb2R1bHVzIChpbnZhbGlkIGZpZWxkIGVsZW1lbnQpAAAAAAAAEFNpZ25hbE5vdEluRmllbGQAAAAfAAAAG051bGxpZmllciBpcyB6ZXJvIChpbnZhbGlkKQAAAAAQSW52YWxpZE51bGxpZmllcgAAACA=",
-            "AAAAAQAAACJHcm90aDE2IFZlcmlmaWNhdGlvbiBLZXkgZm9yIEJOMjU0AAAAAAAAAAAAD1ZlcmlmaWNhdGlvbktleQAAAAAFAAAAAAAAAAVhbHBoYQAAAAAAA+4AAABAAAAAAAAAAARiZXRhAAAD7gAAAIAAAAAAAAAABWRlbHRhAAAAAAAD7gAAAIAAAAAAAAAABWdhbW1hAAAAAAAD7gAAAIAAAAAAAAAAAmljAAAAAAPqAAAD7gAAAEA="]), options);
+            "AAAAAQAAACJHcm90aDE2IFZlcmlmaWNhdGlvbiBLZXkgZm9yIEJOMjU0AAAAAAAAAAAAD1ZlcmlmaWNhdGlvbktleQAAAAAFAAAAAAAAAAVhbHBoYQAAAAAAA+4AAABAAAAAAAAAAARiZXRhAAAD7gAAAIAAAAAAAAAABWRlbHRhAAAAAAAD7gAAAIAAAAAAAAAABWdhbW1hAAAAAAAD7gAAAIAAAAAAAAAAAmljAAAAAAPqAAAD7gAAAEA=",
+            "AAAAAAAAAERSZXR1cm4gdGhlIERBIGNvbW1pdG1lbnQgZm9yIGEgcHJvcG9zYWwsIGlmIGNyZWF0ZWQgd2l0aCB0aGUgREEgQVBJLgAAAA9nZXRfcHJvcG9zYWxfZGEAAAAAAgAAAAAAAAAGZGFvX2lkAAAAAAAGAAAAAAAAAAtwcm9wb3NhbF9pZAAAAAAGAAAAAQAAA+gAAAfQAAAAFFByb3Bvc2FsRGFDb21taXRtZW50",
+            "AAAAAQAAAAAAAAAAAAAAFFByb3Bvc2FsRGFDb21taXRtZW50AAAAAwAAAAAAAAAMY29udGVudF9oYXNoAAAD7gAAACAAAAAAAAAAB2RhX3Jvb3QAAAAD7gAAACAAAAAAAAAACW5hbWVzcGFjZQAAAAAAA+4AAAAd",
+            "AAAAAAAAAIpDcmVhdGUgYSBwcm9wb3NhbCBhbmQgYmluZCBpdHMgY29udGVudCB0byBhIERBIHJvb3QsIG5hbWVzcGFjZSBhbmQgY29udGVudCBoYXNoLiBMZWdhY3kgY3JlYXRpb24gbWV0aG9kcyByZW1haW4gYXZhaWxhYmxlIGZvciBvbGQgY2xpZW50cy4AAAAAABdjcmVhdGVfcHJvcG9zYWxfd2l0aF9kYQAAAAAJAAAAAAAAAAZkYW9faWQAAAAAAAYAAAAAAAAABXRpdGxlAAAAAAAAEAAAAAAAAAALY29udGVudF9jaWQAAAAAEAAAAAAAAAAIZW5kX3RpbWUAAAAGAAAAAAAAAAdjcmVhdG9yAAAAABMAAAAAAAAACXZvdGVfbW9kZQAAAAAAB9AAAAAIVm90ZU1vZGUAAAAAAAAAB2RhX3Jvb3QAAAAD7gAAACAAAAAAAAAADGNvbnRlbnRfaGFzaAAAA+4AAAAgAAAAAAAAAAluYW1lc3BhY2UAAAAAAAPuAAAAHQAAAAEAAAAG",
+        ]), options);
         this.options = options;
     }
     fromJSON = {
@@ -137,6 +143,8 @@ export class Client extends ContractClient {
         get_eligible_root: (this.txFromJSON),
         is_nullifier_used: (this.txFromJSON),
         set_vk_from_registry: (this.txFromJSON),
-        create_proposal_with_vk_version: (this.txFromJSON)
+        create_proposal_with_vk_version: (this.txFromJSON),
+        create_proposal_with_da: (this.txFromJSON),
+        get_proposal_da: (this.txFromJSON),
     };
 }

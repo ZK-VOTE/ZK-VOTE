@@ -142,6 +142,20 @@ export const membershipRegistrationLimited = new Counter({
   registers: [register],
 });
 
+export const rateLimitDecisions = new Counter({
+  name: "zkvote_rate_limit_decisions_total",
+  help: "Shared (cross-instance) rate-limit decisions per limiter",
+  labelNames: ["limiter", "decision"] as const,
+  registers: [register],
+});
+
+export const rateLimitStoreErrors = new Counter({
+  name: "zkvote_rate_limit_store_errors_total",
+  help: "Shared rate-limit store failures per limiter (each one is handled by that limiter's outage policy)",
+  labelNames: ["limiter"] as const,
+  registers: [register],
+});
+
 // ============================================
 // SOROBAN RPC METRICS
 // ============================================
@@ -338,6 +352,20 @@ export const serviceRunning = new Gauge({
   registers: [register],
 });
 
+export const jobSchedulerRunsTotal = new Counter({
+  name: "zkvote_job_scheduler_runs_total",
+  help: "Job scheduler ticks by bounded outcome",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+
+export const rateLimitRejectionsTotal = new Counter({
+  name: "zkvote_rate_limit_rejections_total",
+  help: "Requests rejected by a configured rate limiter",
+  labelNames: ["limiter"] as const,
+  registers: [register],
+});
+
 // ============================================
 // BUSINESS METRICS
 // ============================================
@@ -370,8 +398,14 @@ export const proofValidationErrors = new Counter({
 
 export const proofSubmissionsTotal = new Counter({
   name: "zkvote_proof_submissions_total",
-  help: "Total vote proof submissions, by outcome",
+  help: "Proof-backed vote submission outcomes (confirmed, failed, rejected, or error)",
   labelNames: ["status"] as const,
+  registers: [register],
+});
+
+export const voteNullifierConflictsTotal = new Counter({
+  name: "zkvote_vote_nullifier_conflicts_total",
+  help: "Vote requests rejected because the election-scoped nullifier was already recorded",
   registers: [register],
 });
 
@@ -614,6 +648,15 @@ export const swapContractRejectedTotal = new Counter({
   name: "zkvote_swap_contract_rejected_total",
   help: "Soroswap quote responses rejected because the returned contract id was absent or did not match the pinned router",
   labelNames: ["reason"] as const,
+  registers: [register],
+});
+
+// #517: front-running detection — incremented when a fresh quote at submit time
+// falls below the signed quote's destMin, forcing a quote-refresh rejection.
+export const swapFrontRunDetectedTotal = new Counter({
+  name: "zkvote_swap_front_run_detected_total",
+  help: "Swap submits rejected because the live Horizon quote fell below the signed destMin (potential front-run detected)",
+  labelNames: ["pair"] as const,
   registers: [register],
 });
 
@@ -869,6 +912,13 @@ export const relayerSigningTierTotal = new Counter({
   registers: [register],
 });
 
+export const relayerThresholdSigningTotal = new Counter({
+  name: "zkvote_relayer_threshold_signing_total",
+  help: "Threshold relayer signing attempts by bounded quorum outcome",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+
 export const relayerSigningHalted = new Gauge({
   name: "zkvote_relayer_signing_halted",
   help: "1 while a co-signer halt is stopping all non-sweep relayer signing",
@@ -966,6 +1016,19 @@ export const archivalDuration = new Histogram({
   name: "zkvote_archival_duration_seconds",
   help: "Archival duration in seconds",
   buckets: [0.1, 0.5, 1, 2, 5, 10],
+  registers: [register],
+});
+
+export const archivalLastSuccessTimestamp = new Gauge({
+  name: "zkvote_archival_last_success_timestamp_seconds",
+  help: "Unix time of the last successful archival run; alerts on lag",
+  registers: [register],
+});
+
+export const archiveRestoreDrillTotal = new Counter({
+  name: "zkvote_archive_restore_drill_total",
+  help: "Archive restore drill sample outcomes",
+  labelNames: ["result"] as const,
   registers: [register],
 });
 
@@ -1081,6 +1144,18 @@ export const backupAgeSeconds = new Gauge({
   registers: [register],
 });
 
+export const auditChainValid = new Gauge({
+  name: "zkvote_audit_chain_valid",
+  help: "1 if the last audit-log chain verification passed, 0 if it found a break",
+  registers: [register],
+});
+
+export const auditAnchorLastSuccess = new Gauge({
+  name: "zkvote_audit_anchor_last_success_timestamp_seconds",
+  help: "When the audit chain was last verified and confirmed against its external anchor",
+  registers: [register],
+});
+
 export const backupRestoreDrillTotal = new Counter({
   name: "zkvote_backup_restore_drill_total",
   help: "Total encrypted restore drills run (verify/decrypt round-trip)",
@@ -1096,14 +1171,12 @@ export const backupRestoreDrillTotal = new Counter({
 export const backupTamperDetected = new Counter({
   name: "zkvote_backup_tamper_detected_total",
   help: "Total backup restores that detected tampering (AEAD auth-tag failure or size mismatch)",
-  labelNames: ["keyId"] as const,
   registers: [register],
 });
 
 export const backupRestoreSuccess = new Counter({
   name: "zkvote_backup_restore_success_total",
   help: "Total backup restores that completed successfully",
-  labelNames: ["keyId"] as const,
   registers: [register],
 });
 
@@ -1446,6 +1519,38 @@ export interface CardinalityAuditResult {
     labels?: string[];
   }>;
 }
+
+// ============================================
+// WEBHOOK DELIVERY SUBSYSTEM METRICS (ZV-036)
+// ============================================
+
+export const webhookQueueDepth = new Gauge({
+  name: "zkvote_webhook_queue_depth",
+  help: "Current number of pending events in webhook outbox queue",
+  registers: [register],
+});
+
+export const webhookAttemptsTotal = new Counter({
+  name: "zkvote_webhook_attempts_total",
+  help: "Total webhook delivery attempts",
+  labelNames: ["status", "event_type"] as const,
+  registers: [register],
+});
+
+export const webhookDeadLetterTotal = new Counter({
+  name: "zkvote_webhook_dead_letter_total",
+  help: "Total webhook events moved to dead-letter queue",
+  labelNames: ["event_type"] as const,
+  registers: [register],
+});
+
+export const webhookDeliveryDuration = new Histogram({
+  name: "zkvote_webhook_delivery_duration_seconds",
+  help: "Webhook delivery HTTP request duration in seconds",
+  labelNames: ["status"] as const,
+  buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+  registers: [register],
+});
 
 /**
  * Audits the registry against cardinality governance rules: no prohibited

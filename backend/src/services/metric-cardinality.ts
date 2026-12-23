@@ -147,9 +147,21 @@ export const LABEL_POLICY: Readonly<Record<string, LabelBound>> = Object.freeze(
       note: "normalizeResourceType() in metrics.ts",
     },
     endpoint: capped(32, "configured endpoint hosts or route templates"),
+    limiter: capped(32, "code-defined rate-limit buckets"),
+    decision: { kind: "enum", values: ["allowed", "blocked"] },
+    pair: {
+      kind: "enum",
+      values: ["XLM/USDC", "USDC/XLM", "XLM/EURC", "EURC/XLM", "USDC/EURC", "EURC/USDC"],
+    },
+    action: { kind: "enum", values: ["hold", "block"] },
     role: {
       kind: "enum",
-      values: ["primary", "secondary", "standby", "deprecated"],
+      values: ["primary", "secondary", "standby", "deprecated", "relayer", "destination"],
+    },
+    asset: {
+      kind: "enum",
+      values: ["XLM", "USDC", "EURC"],
+      note: "closed PaymentAsset enum",
     },
     dependency: capped(16, "external dependencies"),
     op_class: capped(8, "endpoint operation classes"),

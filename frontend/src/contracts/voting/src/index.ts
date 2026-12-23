@@ -44,6 +44,9 @@ export type DataKey =
   | { tag: "VotingKey"; values: readonly [u64] }
   | { tag: "VkVersion"; values: readonly [u64] }
   | { tag: "VkByVersion"; values: readonly [u64, u32] }
+  | { tag: "ProposalDaRoot"; values: readonly [u64, u64] }
+  | { tag: "ProposalDaContentHash"; values: readonly [u64, u64] }
+  | { tag: "ProposalDaNamespace"; values: readonly [u64, u64] }
   | { tag: "VerifyOverride"; values: void };
 
 export type VoteMode =
@@ -92,6 +95,7 @@ export const VotingError = {
    * Nullifier is zero (invalid)
    */
   26: { message: "InvalidNullifier" },
+  50: { message: "InvalidDaCommitment" },
 };
 
 export interface ProposalInfo {
@@ -110,6 +114,12 @@ export interface ProposalInfo {
   vk_version: u32;
   vote_mode: VoteMode;
   yes_votes: u64;
+}
+
+export interface ProposalDaCommitment {
+  content_hash: Buffer;
+  da_root: Buffer;
+  namespace: Buffer;
 }
 
 export type ProposalState =
@@ -312,6 +322,28 @@ export interface Client {
     options?: MethodOptions,
   ) => Promise<AssembledTransaction<u64>>;
 
+  /** Create a proposal whose content hash and DA root are stored on-chain. */
+  create_proposal_with_da: (
+    args: {
+      dao_id: u64;
+      title: string;
+      content_cid: string;
+      end_time: u64;
+      creator: string;
+      vote_mode: VoteMode;
+      da_root: Buffer;
+      content_hash: Buffer;
+      namespace: Buffer;
+    },
+    options?: MethodOptions,
+  ) => Promise<AssembledTransaction<u64>>;
+
+  /** Read an on-chain DA commitment, or null for a legacy proposal. */
+  get_proposal_da: (
+    args: { dao_id: u64; proposal_id: u64 },
+    options?: MethodOptions,
+  ) => Promise<AssembledTransaction<ProposalDaCommitment | null>>;
+
   /**
    * Construct and simulate a archive_proposal transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Archive a proposal (idempotent). Prevents further votes and signals off-chain cleanup.
@@ -449,6 +481,9 @@ export class Client extends ContractClient {
         "AAAAAQAAAA1Hcm90aDE2IFByb29mAAAAAAAAAAAAAAVQcm9vZgAAAAAAAAMAAAAAAAAAAWEAAAAAAAPuAAAAQAAAAAAAAAABYgAAAAAAA+4AAACAAAAAAAAAAAFjAAAAAAAD7gAAAEA=",
         "AAAABAAAAAAAAAAAAAAADEdyb3RoMTZFcnJvcgAAAAMAAAAxSUMgdmVjdG9yIGxlbmd0aCBkb2Vzbid0IG1hdGNoIHB1YmxpYyBzaWduYWxzICsgMQAAAAAAABBJY0xlbmd0aE1pc21hdGNoAAAAHgAAAElQdWJsaWMgc2lnbmFsIHZhbHVlID49IEJOMjU0IHNjYWxhciBmaWVsZCBtb2R1bHVzIChpbnZhbGlkIGZpZWxkIGVsZW1lbnQpAAAAAAAAEFNpZ25hbE5vdEluRmllbGQAAAAfAAAAG051bGxpZmllciBpcyB6ZXJvIChpbnZhbGlkKQAAAAAQSW52YWxpZE51bGxpZmllcgAAACA=",
         "AAAAAQAAACJHcm90aDE2IFZlcmlmaWNhdGlvbiBLZXkgZm9yIEJOMjU0AAAAAAAAAAAAD1ZlcmlmaWNhdGlvbktleQAAAAAFAAAAAAAAAAVhbHBoYQAAAAAAA+4AAABAAAAAAAAAAARiZXRhAAAD7gAAAIAAAAAAAAAABWRlbHRhAAAAAAAD7gAAAIAAAAAAAAAABWdhbW1hAAAAAAAD7gAAAIAAAAAAAAAAAmljAAAAAAPqAAAD7gAAAEA=",
+        "AAAAAAAAAERSZXR1cm4gdGhlIERBIGNvbW1pdG1lbnQgZm9yIGEgcHJvcG9zYWwsIGlmIGNyZWF0ZWQgd2l0aCB0aGUgREEgQVBJLgAAAA9nZXRfcHJvcG9zYWxfZGEAAAAAAgAAAAAAAAAGZGFvX2lkAAAAAAAGAAAAAAAAAAtwcm9wb3NhbF9pZAAAAAAGAAAAAQAAA+gAAAfQAAAAFFByb3Bvc2FsRGFDb21taXRtZW50",
+        "AAAAAQAAAAAAAAAAAAAAFFByb3Bvc2FsRGFDb21taXRtZW50AAAAAwAAAAAAAAAMY29udGVudF9oYXNoAAAD7gAAACAAAAAAAAAAB2RhX3Jvb3QAAAAD7gAAACAAAAAAAAAACW5hbWVzcGFjZQAAAAAAA+4AAAAd",
+        "AAAAAAAAAIpDcmVhdGUgYSBwcm9wb3NhbCBhbmQgYmluZCBpdHMgY29udGVudCB0byBhIERBIHJvb3QsIG5hbWVzcGFjZSBhbmQgY29udGVudCBoYXNoLiBMZWdhY3kgY3JlYXRpb24gbWV0aG9kcyByZW1haW4gYXZhaWxhYmxlIGZvciBvbGQgY2xpZW50cy4AAAAAABdjcmVhdGVfcHJvcG9zYWxfd2l0aF9kYQAAAAAJAAAAAAAAAAZkYW9faWQAAAAAAAYAAAAAAAAABXRpdGxlAAAAAAAAEAAAAAAAAAALY29udGVudF9jaWQAAAAAEAAAAAAAAAAIZW5kX3RpbWUAAAAGAAAAAAAAAAdjcmVhdG9yAAAAABMAAAAAAAAACXZvdGVfbW9kZQAAAAAAB9AAAAAIVm90ZU1vZGUAAAAAAAAAB2RhX3Jvb3QAAAAD7gAAACAAAAAAAAAADGNvbnRlbnRfaGFzaAAAA+4AAAAgAAAAAAAAAAluYW1lc3BhY2UAAAAAAAPuAAAAHQAAAAEAAAAG",
       ]),
       options,
     );
@@ -474,5 +509,7 @@ export class Client extends ContractClient {
     is_nullifier_used: this.txFromJSON<boolean>,
     set_vk_from_registry: this.txFromJSON<null>,
     create_proposal_with_vk_version: this.txFromJSON<u64>,
+    create_proposal_with_da: this.txFromJSON<u64>,
+    get_proposal_da: this.txFromJSON<ProposalDaCommitment | null>,
   };
 }

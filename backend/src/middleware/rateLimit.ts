@@ -18,14 +18,31 @@ import type { Request, Response, NextFunction, RequestHandler } from "express";
 import { config } from "../config.js";
 import { log } from "../services/logger.js";
 import { ClusterRateLimitStore } from "../services/cluster.js";
+import { kysely } from "../services/kysely.js";
+import {
+  SharedRateLimitStore,
+  failClosedOnStoreError,
+  startSharedRateLimitSweeper,
+} from "../services/sharedRateLimitStore.js";
 import {
   membershipRegistrationLimited,
   rateLimitBlockedTotal,
   rate_limit_store_size,
+  rateLimitRejectionsTotal,
 } from "../services/metrics.js";
 import { isCriticalRequest } from "../priority/priorityConfig.js";
 
 const isTestMode = process.env.RELAYER_TEST_MODE === "true";
+const METRIC_LIMITER_LABELS = new Set([
+  "vote",
+  "query",
+  "ipfsUpload",
+  "ipfsRead",
+  "payment",
+  "claim",
+  "commitment-registration",
+  "other",
+]);
 
 // Maximum tracked keys per limiter before LRU eviction (#598). Bounded so a
 // per-IP flood cannot grow the default MemoryStore without limit and OOM the
@@ -151,6 +168,16 @@ function getStore(name: string) {
     boundedStores.set(name, store);
   }
   return store;
+}
+
+// Security-sensitive limiters count in the shared database when RATE_LIMIT_STORE=database,
+// so every instance enforces one budget (#1096). Best-effort limiters keep getStore().
+function getSecureStore(name: string, max: number) {
+  if (config.rateLimitStore === "database") {
+    startSharedRateLimitSweeper(kysely);
+    return new SharedRateLimitStore(kysely, name, max);
+  }
+  return getStore(name);
 }
 
 // N11 hardening: RELAYER_TEST_MODE neuters auth + rate limits AND stubs the
@@ -293,6 +320,9 @@ function withMetrics(name: string, limiter: RequestHandler): RequestHandler {
 function makeHandler(name: string, message: string) {
   return (req: Request, res: Response): void => {
     recordBlocked(name);
+    rateLimitRejectionsTotal.inc({
+      limiter: METRIC_LIMITER_LABELS.has(name) ? name : "other",
+    });
     log("warn", "rate_limit_exceeded", { limiter: name, path: req.path });
 
     res.status(429).json({
@@ -359,17 +389,19 @@ export const voteLimiter = isTestMode
   ? noopMiddleware
   : withMetrics(
       "vote",
-      rateLimit({
-        windowMs: 60 * 1000, // 1 minute
-        max: 10,
-        ...headerOptions,
-        store: getStore("vote"),
-        keyGenerator: walletKeyGenerator,
-        handler: makeHandler(
-          "vote",
-          "Too many vote requests, please try again later",
-        ),
-      }),
+      failClosedOnStoreError(
+        rateLimit({
+          windowMs: 60 * 1000, // 1 minute
+          max: 10,
+          ...headerOptions,
+          store: getSecureStore("vote", 10),
+          keyGenerator: walletKeyGenerator,
+          handler: makeHandler(
+            "vote",
+            "Too many vote requests, please try again later",
+          ),
+        }),
+      ),
     );
 
 /**
@@ -550,17 +582,19 @@ export function createPerMemberLimiter(
   const structuredHandler = makeHandler(opts.name, opts.message);
   return withMetrics(
     opts.name,
-    rateLimit({
-      windowMs: opts.windowMs,
-      max: opts.max,
-      ...headerOptions,
-      store: getStore(opts.name),
-      keyGenerator: memberKeyGenerator,
-      handler: (req, res) => {
-        opts.onBlocked?.(req, res);
-        structuredHandler(req, res);
-      },
-    }),
+    failClosedOnStoreError(
+      rateLimit({
+        windowMs: opts.windowMs,
+        max: opts.max,
+        ...headerOptions,
+        store: getSecureStore(opts.name, opts.max),
+        keyGenerator: memberKeyGenerator,
+        handler: (req, res) => {
+          opts.onBlocked?.(req, res);
+          structuredHandler(req, res);
+        },
+      }),
+    ),
   );
 }
 
@@ -591,17 +625,19 @@ export const verifyTallyProofLimiter = isTestMode
   ? noopMiddleware
   : withMetrics(
       "verifyTallyProof",
-      rateLimit({
-        windowMs: 60 * 1000, // 1 minute
-        max: 30,
-        ...headerOptions,
-        store: getStore("verifyTallyProof"),
-        keyGenerator,
-        handler: makeHandler(
-          "verifyTallyProof",
-          "Too many tally proof verification requests, please try again later",
-        ),
-      }),
+      failClosedOnStoreError(
+        rateLimit({
+          windowMs: 60 * 1000, // 1 minute
+          max: 30,
+          ...headerOptions,
+          store: getSecureStore("verifyTallyProof", 30),
+          keyGenerator,
+          handler: makeHandler(
+            "verifyTallyProof",
+            "Too many tally proof verification requests, please try again later",
+          ),
+        }),
+      ),
     );
 
 // ============================================

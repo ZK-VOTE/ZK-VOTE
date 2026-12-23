@@ -14,6 +14,12 @@ import { ALLOWED_IMAGE_MIMES, BN254_MODULUS } from "../config.js";
 import { BN254_FQ_MODULUS } from "../types/index.js";
 import { detectConfusableMixedScript } from "../utils/confusables.js";
 import proposalTemplateRegistry from "./proposal-template-registry.json" with { type: "json" };
+import {
+  MEMO_OVERRIDE_MIN_REASON_LENGTH,
+  sameMemo,
+  validateHashMemo,
+  validateTextMemo,
+} from "./memo-policy.js";
 
 // The payment schemas below call .openapi() at module load. openapi.ts also
 // extends zod, but ESM evaluates this module first whenever something imports
@@ -584,6 +590,10 @@ export const commitSchema = z.object({
   nullifier: bn254Field,
   commitmentHash: commitmentHash,
   timestamp: z.number().int().positive("timestamp must be a positive integer"),
+  // Optional proof allows the relayer to compute/store a canonical proof hash
+  // at commit time for anti-malleability replay protection (#1080). Backward
+  // compatible: older clients may omit it.
+  proof: z.unknown().optional(),
   // walletAddress intentionally omitted — client-supplied wallets were never
   // verified against the proof and created nullifier→wallet linkage (#644).
 });
@@ -1384,6 +1394,23 @@ export const adminAuditLogQuerySchema = z.object({
   verify: z.enum(["true", "false"]).optional(),
 });
 
+
+export const adminDsrCreateSchema = z.object({
+  nonPiiRef: z.string().trim().min(1).max(256),
+  requestId: z.string().trim().min(1).max(128).optional(),
+});
+
+export const adminDsrListQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(500).default(50),
+});
+
+export const adminDsrIdParamSchema = z.object({
+  requestId: z.string().trim().min(1).max(128),
+});
+
+export const adminDsrExecuteSchema = z.object({
+  retryFailedOnly: z.boolean().optional().default(false),
+});
 export const adminSbtTransferAttemptsQuerySchema = z.object({
   daoId: z.coerce
     .number()
@@ -1527,20 +1554,69 @@ export const paymentAmountSchema = z
   .refine((v) => Number(v) > 0, { message: "amount must be > 0" })
   .openapi({ example: "10.0000000", description: "Amount as decimal string, max 7 decimals" });
 
+/**
+ * Memos are public and permanent on the ledger. `memo` is a UTF-8 text memo
+ * (max 28 bytes, denylist applied); `memoHash` is a 32-byte hash reference that
+ * publishes only a commitment. Use at most one. `memoPolicyOverride` waives the
+ * denylist for this op only and is written to the audit log.
+ */
+export const memoPolicyOverrideSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .min(MEMO_OVERRIDE_MIN_REASON_LENGTH, "memoPolicyOverride.reason must be at least 10 characters")
+      .max(200),
+  })
+  .openapi("MemoPolicyOverride");
+
 export const paymentOpSchema = z
   .object({
     destination: stellarDestinationSchema,
     asset: paymentAssetSchema,
     amount: paymentAmountSchema,
-    memo: z.string().max(28).optional().openapi({ example: "invoice-42" }),
+    memo: z.string().optional().openapi({ example: "invoice-42", description: "Public text memo, max 28 bytes" }),
+    memoHash: z.string().optional().openapi({ description: "Hash memo: 64 hex chars (32 bytes)" }),
+    memoPolicyOverride: memoPolicyOverrideSchema.optional(),
+  })
+  .superRefine((op, ctx) => {
+    if (op.memo !== undefined && op.memoHash !== undefined) {
+      ctx.addIssue({ code: "custom", path: ["memoHash"], message: "Use either memo or memoHash, not both" });
+      return;
+    }
+    const check =
+      op.memo !== undefined
+        ? validateTextMemo(op.memo, op.memoPolicyOverride !== undefined)
+        : op.memoHash !== undefined
+          ? validateHashMemo(op.memoHash)
+          : null;
+    if (check && !check.ok) {
+      ctx.addIssue({ code: "custom", path: [op.memo !== undefined ? "memo" : "memoHash"], message: check.message });
+    }
   })
   .openapi("PaymentOp");
 
 export const payRequestSchema = paymentOpSchema.openapi("PayRequest");
 
+/** Stellar allows one memo per transaction, so every op in a batch must share it. */
 export const payBatchRequestSchema = z
   .object({
-    ops: z.array(paymentOpSchema).min(1).max(100).openapi({ description: "Batch operations (max 100/tx)" }),
+    ops: z
+      .array(paymentOpSchema)
+      .min(1)
+      .max(100)
+      .superRefine((ops, ctx) => {
+        ops.forEach((op, i) => {
+          if (i > 0 && !sameMemo(op, ops[0]!)) {
+            ctx.addIssue({
+              code: "custom",
+              path: [i],
+              message: "All ops in a batch must carry the same memo (one memo per Stellar transaction)",
+            });
+          }
+        });
+      })
+      .openapi({ description: "Batch operations (max 100/tx)" }),
   })
   .openapi("PayBatchRequest");
 
@@ -1654,7 +1730,7 @@ export const safeAssetCodeSchema = z
 /** Stellar text memo: UTF-8, max 28 bytes. */
 export const safeMemoTextSchema = z
   .string()
-  .max(28, "Memo text must be 28 bytes or fewer")
+  .refine((m) => validateTextMemo(m, true).ok, "Memo text must be 28 bytes or fewer")
   .openapi({ example: "invoice-42", description: "Stellar text memo (max 28 bytes)" });
 
 /** Stellar hash memo: 64 hex characters. */
