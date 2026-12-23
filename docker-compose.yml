@@ -10,6 +10,7 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    networks: [observability]
 
   backend:
     build:
@@ -30,7 +31,24 @@ services:
     volumes:
       - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./monitoring/prometheus/zkvote-alerts.yml:/etc/prometheus/zkvote-alerts.yml:ro
+    secrets:
+      - relayer_metrics_token
     depends_on: [backend]
+    networks: [observability]
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in the environment}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/zkvote-relayer.json:/var/lib/grafana/dashboards/zkvote-relayer.json:ro
+      - grafana-data:/var/lib/grafana
+    depends_on: [prometheus]
     networks: [observability]
 
 networks:
@@ -39,3 +57,8 @@ networks:
 
 volumes:
   backend-data:
+  grafana-data:
+
+secrets:
+  relayer_metrics_token:
+    file: ${RELAYER_METRICS_TOKEN_FILE:?Set RELAYER_METRICS_TOKEN_FILE to a file containing the backend RELAYER_AUTH_TOKEN}

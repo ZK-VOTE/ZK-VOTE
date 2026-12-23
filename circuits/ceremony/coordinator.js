@@ -16,6 +16,7 @@ const path = require("path");
 const crypto = require("crypto");
 const snarkjs = require("snarkjs");
 const chalk = require("chalk");
+const { fetchBitcoinBlockHash } = require("./random-beacon");
 
 const config = require("./config.json");
 
@@ -180,7 +181,7 @@ app.post("/ceremony/contribute", async (req, res) => {
       verification = await snarkjs.powersOfTau.verify(contributionFile);
     } else {
       verification = await snarkjs.zKey.verifyFromR1cs(
-        config.circuitPath.replace(".circom", ".r1cs"),
+        path.resolve(__dirname, config.r1csPath || config.circuitPath.replace(".circom", ".r1cs")),
         previousFile,
         contributionFile,
       );
@@ -262,20 +263,32 @@ async function transitionToPhase2() {
   try {
     console.log(chalk.yellow("⏳ Preparing Phase 2..."));
 
-    // Apply beacon to Phase 1
+    // Apply a pinned public beacon to Phase 1; never substitute local entropy.
     const phase1Final = path.join(
       transcriptDir,
       `phase1_${state.contributionCount}.ptau`,
     );
     const phase1Beacon = path.join(transcriptDir, "phase1_beacon.ptau");
+    if (Number(config.powersOfTauBeaconBlock) === Number(config.bitcoinBeaconBlock)) {
+      throw new Error("Powers of Tau and zkey beacon heights must be distinct");
+    }
+    const powersOfTauBeaconHash = await fetchBitcoinBlockHash(
+      config.powersOfTauBeaconBlock,
+    );
 
     await snarkjs.powersOfTau.beacon(
       phase1Final,
       phase1Beacon,
       "ZK-VOTE",
       10,
-      crypto.randomBytes(32).toString("hex"),
+      powersOfTauBeaconHash,
     );
+    state.powersOfTauBeaconHash = powersOfTauBeaconHash;
+    state.powersOfTauFinalHash = crypto
+      .createHash("sha256")
+      .update(fs.readFileSync(phase1Beacon))
+      .digest("hex");
+    state.powersOfTauBeaconBlock = Number(config.powersOfTauBeaconBlock);
 
     // Prepare Phase 2
     const phase2Initial = path.join(transcriptDir, "phase2_0.zkey");

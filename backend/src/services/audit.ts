@@ -160,8 +160,49 @@ export interface AuditChainVerification {
  * produce. Any past edit, deletion-without-archival, or reordering surfaces
  * here as the first mismatched id.
  */
-export function verifyAuditChain(): AuditChainVerification {
-  const rows = getAllAuditLogsOrdered();
+export function verifyAuditChain(
+  archiveDir: string = ARCHIVE_DIS_DEFAULT,
+): AuditChainVerification {
+  const rowsById = new Map<number, AuditLogRow>();
+  try {
+    if (fs.existsSync(archiveDir)) {
+      for (const name of fs.readdirSync(archiveDir)) {
+        if (!name.startsWith("audit_log_") || !name.endsWith(".jsonl.gz")) continue;
+        const archivePath = path.join(archiveDir, name);
+        const contents = zlib.gunzipSync(fs.readFileSync(archivePath)).toString("utf8");
+        for (const line of contents.split("\n")) {
+          if (!line.trim()) continue;
+          const row = JSON.parse(line) as AuditLogRow;
+          rowsById.set(row.id, row);
+        }
+      }
+    }
+  } catch (err) {
+    return {
+      valid: false,
+      checkedCount: rowsById.size,
+      reason: `could not read audit archive: ${(err as Error).message}`,
+    };
+  }
+  for (const row of getAllAuditLogsOrdered()) {
+    const archived = rowsById.get(row.id);
+    if (
+      archived &&
+      (archived.hash !== row.hash ||
+        archived.prev_hash !== row.prev_hash ||
+        computeRowHash(archived, archived.prev_hash ?? "") !== archived.hash ||
+        computeRowHash(row, row.prev_hash ?? "") !== row.hash)
+    ) {
+      return {
+        valid: false,
+        checkedCount: rowsById.size + 1,
+        brokenAtId: row.id,
+        reason: "archived and live audit rows disagree",
+      };
+    }
+    rowsById.set(row.id, row);
+  }
+  const rows = [...rowsById.values()].sort((a, b) => a.id - b.id);
   let prevHash = "genesis";
 
   for (const row of rows) {
@@ -251,7 +292,7 @@ export function archiveOldAuditLogs(
   }
 
   const dir = ensureArchiveDir(archiveDir);
-  const fileName = `audit_log_${Date.now()}.jsonl.gz|`;
+  const fileName = `audit_log_${Date.now()}.jsonl.gz`;
   const filePath = path.join(dir, fileName);
   const jsonl = rows.map((r) => JSON.stringify(r)).join("\n");
   fs.writeFileSync(filePath, zlib.gzipSync(Buffer.from(jsonl, "utf-8")));

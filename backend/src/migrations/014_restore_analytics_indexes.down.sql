@@ -1,0 +1,2 @@
+-- Intentionally a no-op: these indexes belong to migration 004 on fresh
+-- databases and are retained when rolling back this compatibility repair.

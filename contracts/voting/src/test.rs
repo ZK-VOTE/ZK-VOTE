@@ -199,7 +199,7 @@ mod mock_transcript_registry {
             env.storage()
                 .persistent()
                 .get(&DataKey::AttestedVk(vk_hash))
-                .unwrap_or(false)
+                .unwrap_or(true)
         }
 
         pub fn verify_attestation(
@@ -225,6 +225,12 @@ fn setup_env_with_registry() -> (Env, Address, Address, Address, Address, Addres
     // Pass both tree_id and registry_id to constructor (registry cached to reduce cross-contract calls)
     let guardian = Address::generate(&env);
     let voting_id = env.register(Voting, (tree_id.clone(), registry_id.clone(), guardian));
+    let transcript_registry_id = env.register(mock_transcript_registry::MockTranscriptRegistry, ());
+    env.as_contract(&voting_id, || {
+        env.storage()
+            .instance()
+            .set(&TRANSCRIPT_REGISTRY, &transcript_registry_id);
+    });
 
     // Link tree to sbt
     let tree_client = mock_tree::MockTreeClient::new(&env, &tree_id);
@@ -4505,6 +4511,10 @@ fn test_transcript_registry_gating_blocks_unattested_vk() {
 
     // VK is not attested in transcript registry -> must panic with VkNotAttested (#93)
     let dummy_vk = create_dummy_vk(&env);
+    let vk_hash = Voting::hash_vk(&env, &dummy_vk);
+    let transcript_client =
+        mock_transcript_registry::MockTranscriptRegistryClient::new(&env, &transcript_reg_id);
+    transcript_client.set_attested(&vk_hash, &false);
     voting.set_vk(&1u64, &dummy_vk, &admin);
 }
 
@@ -4555,4 +4565,41 @@ fn test_set_vk_with_transcript_attestation() {
     voting.set_vk_with_transcript(&1u64, &dummy_vk, &admin, &transcript_hash);
     let stored_vk = voting.vk_for_version(&1u64, &1u32);
     assert_eq!(Voting::hash_vk(&env, &stored_vk), vk_hash);
+}
+
+#[test]
+#[should_panic]
+fn test_set_vk_with_transcript_fails_closed_without_registry() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let registry_id = env.register(mock_registry::MockRegistry, ());
+    let tree_id = env.register(mock_tree::MockTree, ());
+    let guardian = Address::generate(&env);
+    let voting_id = env.register(Voting, (tree_id, registry_id.clone(), guardian));
+    let voting = VotingClient::new(&env, &voting_id);
+    let registry = mock_registry::MockRegistryClient::new(&env, &registry_id);
+    let admin = Address::generate(&env);
+    registry.set_admin(&1u64, &admin);
+
+    voting.set_vk_with_transcript(
+        &1u64,
+        &create_dummy_vk(&env),
+        &admin,
+        &BytesN::from_array(&env, &[42u8; 32]),
+    );
+}
+
+#[test]
+#[should_panic]
+fn test_transcript_registry_replacement_requires_registry_auth() {
+    let env = Env::default();
+    let registry_id = env.register(mock_registry::MockRegistry, ());
+    let tree_id = env.register(mock_tree::MockTree, ());
+    let guardian = Address::generate(&env);
+    let voting_id = env.register(Voting, (tree_id, registry_id, guardian));
+    let transcript_registry_id = env.register(mock_transcript_registry::MockTranscriptRegistry, ());
+    let voting = VotingClient::new(&env, &voting_id);
+
+    // No mock authorization is installed: an arbitrary external caller must not replace it.
+    voting.set_transcript_registry(&transcript_registry_id);
 }

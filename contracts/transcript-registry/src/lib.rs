@@ -13,7 +13,7 @@ const INSTANCE_TTL_EXTEND: u32 = 535_680;
 const PERSISTENT_TTL_THRESHOLD: u32 = 120_960;
 const PERSISTENT_TTL_EXTEND: u32 = 535_680;
 
-pub const MIN_MPC_CONTRIBUTORS: u32 = 3;
+pub const MIN_MPC_CONTRIBUTORS: u32 = 20;
 
 #[contracterror]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -26,6 +26,8 @@ pub enum TranscriptError {
     AttestationMismatch = 6,
     InvalidTranscriptChain = 7,
     VkAlreadyRegistered = 8,
+    InvalidContributionStep = 9,
+    DuplicateContributor = 10,
 }
 
 #[contracttype]
@@ -34,6 +36,8 @@ pub struct TranscriptInfo {
     pub circuit_id: String,
     pub transcript_hash: BytesN<32>,
     pub vk_hash: BytesN<32>,
+    pub powers_of_tau_hash: BytesN<32>,
+    pub final_zkey_hash: BytesN<32>,
     pub contributors_count: u32,
     pub beacon_hash: BytesN<32>,
     pub registered_at: u64,
@@ -45,6 +49,7 @@ pub struct TranscriptInfo {
 pub struct ContributionStep {
     pub step: u32,
     pub prev_hash: BytesN<32>,
+    pub contribution_hash: BytesN<32>,
     pub new_hash: BytesN<32>,
     pub contributor_tag: BytesN<32>,
     pub timestamp: u64,
@@ -56,6 +61,8 @@ pub enum DataKey {
     VkToTranscript(BytesN<32>),
     CircuitTranscript(String),
     ContributionStep(BytesN<32>, u32),
+    ContributionHead(String),
+    ContributorTag(String, BytesN<32>),
 }
 
 #[soroban_sdk::contractevent]
@@ -83,6 +90,16 @@ pub struct TranscriptRegistry;
 
 #[contractimpl]
 impl TranscriptRegistry {
+    fn hash_pair(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
+        let mut input = Bytes::from_array(env, &left.to_array());
+        input.append(&Bytes::from_array(env, &right.to_array()));
+        env.crypto().sha256(&input).into()
+    }
+
+    fn is_zero_hash(hash: &BytesN<32>) -> bool {
+        hash.to_array().iter().all(|byte| *byte == 0)
+    }
+
     fn bump_instance(env: &Env) {
         env.storage()
             .instance()
@@ -109,12 +126,14 @@ impl TranscriptRegistry {
     }
 
     /// Register a verified MPC ceremony transcript and its corresponding VK hash.
-    /// Requires governance authorization and at least MIN_MPC_CONTRIBUTORS (>= 3).
+    /// Requires governance authorization and at least MIN_MPC_CONTRIBUTORS contributors.
     pub fn register_transcript(
         env: Env,
         circuit_id: String,
         transcript_hash: BytesN<32>,
         vk_hash: BytesN<32>,
+        powers_of_tau_hash: BytesN<32>,
+        final_zkey_hash: BytesN<32>,
         contributors_count: u32,
         beacon_hash: BytesN<32>,
     ) {
@@ -123,6 +142,24 @@ impl TranscriptRegistry {
 
         if contributors_count < MIN_MPC_CONTRIBUTORS {
             panic_with_error!(&env, TranscriptError::InsufficientContributors);
+        }
+
+        if Self::is_zero_hash(&beacon_hash) {
+            panic_with_error!(&env, TranscriptError::InvalidBeaconHash);
+        }
+
+        let head_key = DataKey::ContributionHead(circuit_id.clone());
+        let (last_step, chain_tip): (u32, BytesN<32>) = env
+            .storage()
+            .persistent()
+            .get(&head_key)
+            .unwrap_or_else(|| panic_with_error!(&env, TranscriptError::InvalidTranscriptChain));
+        let beacon_bound_tip = Self::hash_pair(&env, &chain_tip, &beacon_hash);
+        let parameter_hashes = Self::hash_pair(&env, &powers_of_tau_hash, &final_zkey_hash);
+        let artifacts_hash = Self::hash_pair(&env, &parameter_hashes, &vk_hash);
+        let expected_transcript_hash = Self::hash_pair(&env, &beacon_bound_tip, &artifacts_hash);
+        if last_step != contributors_count || expected_transcript_hash != transcript_hash {
+            panic_with_error!(&env, TranscriptError::InvalidTranscriptChain);
         }
 
         let key = DataKey::Transcript(transcript_hash.clone());
@@ -139,6 +176,8 @@ impl TranscriptRegistry {
             circuit_id: circuit_id.clone(),
             transcript_hash: transcript_hash.clone(),
             vk_hash: vk_hash.clone(),
+            powers_of_tau_hash,
+            final_zkey_hash,
             contributors_count,
             beacon_hash,
             registered_at: env.ledger().timestamp(),
@@ -173,6 +212,7 @@ impl TranscriptRegistry {
         env: Env,
         circuit_id: String,
         prev_hash: BytesN<32>,
+        contribution_hash: BytesN<32>,
         new_hash: BytesN<32>,
         contributor_tag: BytesN<32>,
         step: u32,
@@ -180,10 +220,38 @@ impl TranscriptRegistry {
         Self::bump_instance(&env);
         Self::assert_governance(&env);
 
+        let head_key = DataKey::ContributionHead(circuit_id.clone());
+        let head: Option<(u32, BytesN<32>)> = env.storage().persistent().get(&head_key);
+        let valid_link = match head {
+            Some((last_step, last_hash)) => {
+                last_step
+                    .checked_add(1)
+                    .is_some_and(|expected_step| step == expected_step)
+                    && prev_hash == last_hash
+            }
+            None => step == 1 && Self::is_zero_hash(&prev_hash),
+        };
+        if !valid_link
+            || new_hash != Self::hash_pair(&env, &prev_hash, &contribution_hash)
+            || Self::is_zero_hash(&new_hash)
+            || Self::is_zero_hash(&contributor_tag)
+        {
+            panic_with_error!(&env, TranscriptError::InvalidContributionStep);
+        }
+
+        let contributor_key = DataKey::ContributorTag(circuit_id.clone(), contributor_tag.clone());
+        if env.storage().persistent().has(&contributor_key) {
+            panic_with_error!(&env, TranscriptError::DuplicateContributor);
+        }
+
         let step_key = DataKey::ContributionStep(new_hash.clone(), step);
+        if env.storage().persistent().has(&step_key) {
+            panic_with_error!(&env, TranscriptError::InvalidContributionStep);
+        }
         let step_info = ContributionStep {
             step,
             prev_hash,
+            contribution_hash,
             new_hash: new_hash.clone(),
             contributor_tag: contributor_tag.clone(),
             timestamp: env.ledger().timestamp(),
@@ -191,6 +259,12 @@ impl TranscriptRegistry {
 
         env.storage().persistent().set(&step_key, &step_info);
         Self::bump_persistent(&env, &step_key);
+        env.storage().persistent().set(&contributor_key, &step);
+        Self::bump_persistent(&env, &contributor_key);
+        env.storage()
+            .persistent()
+            .set(&head_key, &(step, new_hash.clone()));
+        Self::bump_persistent(&env, &head_key);
 
         ContributionRecordedEvent {
             new_hash,

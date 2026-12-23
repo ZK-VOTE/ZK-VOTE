@@ -1,9 +1,11 @@
 {
   "circuit": "vote",
   "circuitPath": "../vote.circom",
+  "r1csPath": "../build/vote.r1cs",
   "minContributors": 20,
   "contributionTimeout": 43200,
   "phase1PtauPower": 16,
+  "powersOfTauBeaconBlock": null,
   "bitcoinBeaconBlock": null,
   "coordinatorPort": 3000,
   "transcriptDir": "./transcript",

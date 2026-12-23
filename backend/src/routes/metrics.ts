@@ -41,8 +41,8 @@ router.get("/metrics", async (req: Request, res: Response) => {
   if (!token || !expected) {
     return res.status(401).json({ error: "Unauthorized" });
   }
-  const bufA = Buffer.from(token);
-  const bufB = Buffer.from(expected);
+  const bufA = Uint8Array.from(token, (character) => character.charCodeAt(0));
+  const bufB = Uint8Array.from(expected, (character) => character.charCodeAt(0));
   if (bufA.length !== bufB.length || !timingSafeEqual(bufA, bufB)) {
     return res.status(401).json({ error: "Unauthorized" });
   }

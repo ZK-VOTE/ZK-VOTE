@@ -18,7 +18,7 @@ Allows participants to download parameters, generate their contribution, and upl
 
 ### Verification Tool (`verify-ceremony.js`)
 
-Verifies the complete ceremony transcript and extracts final parameters.
+Checks contribution ordering and file hashes, then by default runs `snarkjs.powersOfTau.verify` and `snarkjs.zKey.verifyFromR1cs` against the finalized Powers of Tau file, the configured R1CS, and final zkey. It exports the VK and binds its hash, both final parameter-artifact hashes, the contribution-chain tip, and the two beacon hashes into one transcript commitment. The synthetic CI fixture explicitly disables mathematical verification and is not production evidence. The verifier still cannot prove that a Bitcoin block hash is canonical or that a contributor's entropy was honestly generated; those require independent source verification and ceremony review.
 
 ### Random Beacon (`random-beacon.js`)
 
@@ -82,10 +82,10 @@ npm run verify:extract
      - Coordinator verifies and advances queue
 
 3. **Random Beacon Phase**
-   - Announce target Bitcoin block height
-   - Wait for block confirmation
-   - Apply block hash as final entropy
-   - Publish final parameters
+   - Configure two distinct, finalized Bitcoin block heights before setup (`powersOfTauBeaconBlock` and `bitcoinBeaconBlock`)
+   - Never use a moving `latest` endpoint or a local-entropy fallback
+   - Apply the first pinned block to the Powers of Tau and the second to the final zkey
+   - Publish both block hashes and artifact hashes; the on-chain transcript commits to the contribution-chain tip, the combined beacon hash, finalized Powers of Tau hash, final zkey hash, and VK hash
 
 4. **Verification Phase**
    - Independent verifiers check transcript
@@ -121,9 +121,19 @@ Edit `config.json` to customize:
   "minContributors": 20,
   "contributionTimeout": 43200,
   "phase1PtauPower": 16,
+   "powersOfTauBeaconBlock": null,
   "bitcoinBeaconBlock": null
 }
 ```
+
+The `null` beacon heights intentionally prevent ceremony finalization. Operators
+must choose distinct block heights, wait for their agreed confirmation depth,
+and record the selected heights before starting. The coordinator fails closed
+if either height is missing or the beacon provider cannot return the pinned
+block. `npm run verify:ceremony` requires the compiled R1CS and performs the
+snarkjs mathematical checks. The on-chain record commits to artifact hashes; it
+does not itself execute the Groth16 verification or independently authenticate
+the external Bitcoin beacon source.
 
 ## Security Notes
 
@@ -147,7 +157,7 @@ Edit `config.json` to customize:
 
 ```json
 {
-  "snarkjs": "^0.7.0",
+   "snarkjs": "0.7.5",
   "express": "^4.18.0",
   "bitcoin-core": "^4.0.0",
   "chalk": "^5.0.0"
@@ -171,8 +181,8 @@ Assuming 20 contributors with 12-hour slots:
 Run ceremony with test parameters (fast, not secure):
 
 ```bash
-# Test with 3 contributors
-npm run test:ceremony -- --contributors 3
+# Test transcript integrity with synthetic (non-zkey) artifacts
+npm run test:ceremony
 ```
 
 ## Troubleshooting

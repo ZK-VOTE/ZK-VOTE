@@ -1,13 +1,72 @@
 #![no_std]
 extern crate std;
 
-use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, String, Symbol, Vec, U256};
+use soroban_sdk::{testutils::Address as _, Address, Bytes, BytesN, Env, String, Symbol, Vec, U256};
 
 use circuit_registry::CircuitRegistryClient;
 use dao_registry::DaoRegistryClient;
 use membership_sbt::MembershipSbtClient;
 use membership_tree::MembershipTreeClient;
+use transcript_registry::TranscriptRegistryClient;
 use voting::{Proof, VerificationKey, VoteMode, VotingClient};
+
+fn register_test_attestation(env: &Env, registry_id: &Address, vk: &VerificationKey) {
+    let registry = TranscriptRegistryClient::new(env, registry_id);
+    let circuit_id = String::from_str(env, "circuit_upgrade_test_vk_v1");
+    let mut chain_tip = BytesN::from_array(env, &[0; 32]);
+    for step in 1..=20u32 {
+        let contribution_hash = BytesN::from_array(env, &[(step as u8) + 10; 32]);
+        let mut bytes = Bytes::from_array(env, &chain_tip.to_array());
+        bytes.append(&Bytes::from_array(env, &contribution_hash.to_array()));
+        let new_hash: BytesN<32> = env.crypto().sha256(&bytes).into();
+        let contributor_tag = BytesN::from_array(env, &[(step as u8) + 20; 32]);
+        registry.record_contribution(
+            &circuit_id,
+            &chain_tip,
+            &contribution_hash,
+            &new_hash,
+            &contributor_tag,
+            &step,
+        );
+        chain_tip = new_hash;
+    }
+
+    let beacon_hash = BytesN::from_array(env, &[3; 32]);
+    let powers_of_tau_hash = BytesN::from_array(env, &[4; 32]);
+    let final_zkey_hash = BytesN::from_array(env, &[5; 32]);
+    let mut vk_bytes = Bytes::new(env);
+    vk_bytes.append(&Bytes::from_array(env, &vk.alpha.to_array()));
+    vk_bytes.append(&Bytes::from_array(env, &vk.beta.to_array()));
+    vk_bytes.append(&Bytes::from_array(env, &vk.gamma.to_array()));
+    vk_bytes.append(&Bytes::from_array(env, &vk.delta.to_array()));
+    for index in 0..vk.ic.len() {
+        if let Some(point) = vk.ic.get(index) {
+            vk_bytes.append(&Bytes::from_array(env, &point.to_array()));
+        }
+    }
+    let vk_hash: BytesN<32> = env.crypto().sha256(&vk_bytes).into();
+    let mut bytes = Bytes::from_array(env, &chain_tip.to_array());
+    bytes.append(&Bytes::from_array(env, &beacon_hash.to_array()));
+    let beacon_bound_tip: BytesN<32> = env.crypto().sha256(&bytes).into();
+    let mut bytes = Bytes::from_array(env, &powers_of_tau_hash.to_array());
+    bytes.append(&Bytes::from_array(env, &final_zkey_hash.to_array()));
+    let parameter_hashes: BytesN<32> = env.crypto().sha256(&bytes).into();
+    let mut bytes = Bytes::from_array(env, &parameter_hashes.to_array());
+    bytes.append(&Bytes::from_array(env, &vk_hash.to_array()));
+    let artifacts_hash: BytesN<32> = env.crypto().sha256(&bytes).into();
+    let mut bytes = Bytes::from_array(env, &beacon_bound_tip.to_array());
+    bytes.append(&Bytes::from_array(env, &artifacts_hash.to_array()));
+    let transcript_hash: BytesN<32> = env.crypto().sha256(&bytes).into();
+    registry.register_transcript(
+        &circuit_id,
+        &transcript_hash,
+        &vk_hash,
+        &powers_of_tau_hash,
+        &final_zkey_hash,
+        &20,
+        &beacon_hash,
+    );
+}
 
 fn create_test_vk(env: &Env) -> VerificationKey {
     let g1_gen = {
@@ -128,12 +187,15 @@ fn test_migrate_dao_and_vote_in_overlap() {
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    let transcript_registry_id =
+        env.register(transcript_registry::TranscriptRegistry, (registry_id.clone(),));
     let circuit_reg_id = env.register(circuit_registry::CircuitRegistry, (governance,));
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
     let sbt_client = MembershipSbtClient::new(&env, &sbt_id);
     let tree_client = MembershipTreeClient::new(&env, &tree_id);
     let voting_client = VotingClient::new(&env, &voting_id);
+    voting_client.set_transcript_registry(&transcript_registry_id);
     let circuit_client = CircuitRegistryClient::new(&env, &circuit_reg_id);
 
     let admin = Address::generate(&env);
@@ -177,6 +239,7 @@ fn test_migrate_dao_and_vote_in_overlap() {
     tree_client.register_with_caller(&dao_id, &commitment, &member);
 
     let root = tree_client.current_root(&dao_id);
+    register_test_attestation(&env, &transcript_registry_id, &vk);
     voting_client.set_vk(&dao_id, &vk, &admin);
 
     let now = env.ledger().timestamp();
@@ -231,12 +294,15 @@ fn test_wrong_circuit_id_rejected() {
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    let transcript_registry_id =
+        env.register(transcript_registry::TranscriptRegistry, (registry_id.clone(),));
     let circuit_reg_id = env.register(circuit_registry::CircuitRegistry, (governance,));
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
     let sbt_client = MembershipSbtClient::new(&env, &sbt_id);
     let tree_client = MembershipTreeClient::new(&env, &tree_id);
     let voting_client = VotingClient::new(&env, &voting_id);
+    voting_client.set_transcript_registry(&transcript_registry_id);
     let circuit_client = CircuitRegistryClient::new(&env, &circuit_reg_id);
 
     let admin = Address::generate(&env);
@@ -270,6 +336,7 @@ fn test_wrong_circuit_id_rejected() {
     tree_client.register_with_caller(&dao_id, &commitment, &member);
 
     let root = tree_client.current_root(&dao_id);
+    register_test_attestation(&env, &transcript_registry_id, &vk);
     voting_client.set_vk(&dao_id, &vk, &admin);
 
     let now = env.ledger().timestamp();
@@ -359,12 +426,15 @@ fn test_vote_with_circuit_id() {
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    let transcript_registry_id =
+        env.register(transcript_registry::TranscriptRegistry, (registry_id.clone(),));
     let circuit_reg_id = env.register(circuit_registry::CircuitRegistry, (governance,));
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
     let sbt_client = MembershipSbtClient::new(&env, &sbt_id);
     let tree_client = MembershipTreeClient::new(&env, &tree_id);
     let voting_client = VotingClient::new(&env, &voting_id);
+    voting_client.set_transcript_registry(&transcript_registry_id);
     let circuit_client = CircuitRegistryClient::new(&env, &circuit_reg_id);
 
     let admin = Address::generate(&env);
@@ -398,6 +468,7 @@ fn test_vote_with_circuit_id() {
     tree_client.register_with_caller(&dao_id, &commitment, &member);
 
     let root = tree_client.current_root(&dao_id);
+    register_test_attestation(&env, &transcript_registry_id, &vk);
     voting_client.set_vk(&dao_id, &vk, &admin);
     voting_client.set_circuit_registry(&circuit_reg_id);
 

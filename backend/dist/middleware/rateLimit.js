@@ -11,7 +11,7 @@ import cluster from "node:cluster";
 import { config } from "../config.js";
 import { log } from "../services/logger.js";
 import { ClusterRateLimitStore } from "../services/cluster.js";
-import { membershipRegistrationLimited } from "../services/metrics.js";
+import { membershipRegistrationLimited, rate_limit_store_size, } from "../services/metrics.js";
 const isTestMode = process.env.RELAYER_TEST_MODE === "true";
 function getStore(name) {
     if (config.clusterEnabled && cluster.isWorker) {
@@ -87,6 +87,10 @@ const keyGenerator = (req) =>
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 hashIp(req.ip || "");
 const rateLimitMetrics = {};
+const observedRateLimitKeys = new Map();
+const RATE_LIMIT_OBSERVATION_TTL_MS = 60_000;
+const MAX_OBSERVED_RATE_LIMIT_KEYS = 50_000;
+let lastRateLimitKeySweep = 0;
 function recordRequest(name) {
     const entry = (rateLimitMetrics[name] ??= { total: 0, blocked: 0 });
     entry.total++;
@@ -94,6 +98,25 @@ function recordRequest(name) {
 function recordBlocked(name) {
     const entry = (rateLimitMetrics[name] ??= { total: 0, blocked: 0 });
     entry.blocked++;
+}
+function recordObservedRateLimitKey(name, req) {
+    const now = Date.now();
+    if (now - lastRateLimitKeySweep >= 10_000) {
+        for (const [key, expiresAt] of observedRateLimitKeys) {
+            if (expiresAt <= now)
+                observedRateLimitKeys.delete(key);
+        }
+        lastRateLimitKeySweep = now;
+    }
+    const wallet = req.body?.walletAddress || req.headers["x-wallet-address"];
+    const principal = wallet
+        ? `wallet:${String(wallet)}`
+        : `ip:${String(req.ip || "")}`;
+    const key = `${name}:${crypto.createHash("sha256").update(principal).digest("hex")}`;
+    if (observedRateLimitKeys.has(key) || observedRateLimitKeys.size < MAX_OBSERVED_RATE_LIMIT_KEYS) {
+        observedRateLimitKeys.set(key, now + RATE_LIMIT_OBSERVATION_TTL_MS);
+    }
+    rate_limit_store_size.set(observedRateLimitKeys.size);
 }
 /**
  * Get per-limiter request/block counts (in-process, resets on restart).
@@ -115,6 +138,7 @@ export function getRateLimitMetrics() {
 function withMetrics(name, limiter) {
     return (req, res, next) => {
         recordRequest(name);
+        recordObservedRateLimitKey(name, req);
         limiter(req, res, next);
     };
 }
@@ -185,7 +209,7 @@ const walletKeyGenerator = (req) => {
  */
 export const walletRateLimiter = isTestMode
     ? noopMiddleware
-    : rateLimit({
+    : withMetrics("wallet", rateLimit({
         windowMs: 60 * 1000,
         max: 5,
         message: {
@@ -194,7 +218,7 @@ export const walletRateLimiter = isTestMode
         standardHeaders: true,
         legacyHeaders: true,
         keyGenerator: walletKeyGenerator,
-    });
+    }));
 /**
  * Rate limiter for vote submissions
  * 10 votes per minute per wallet
@@ -379,4 +403,95 @@ export const verifyTallyProofLimiter = isTestMode
         keyGenerator,
         handler: makeHandler("verifyTallyProof", "Too many tally proof verification requests, please try again later"),
     }));
+// ============================================
+// COST-BASED RATE LIMITING (#525)
+// ============================================
+/**
+ * Cost-based rate limiter for batch operations that amplify a single HTTP
+ * request into multiple operations. Prevents bypass of per-IP limits via
+ * batch endpoints (e.g., POST /pay/batch with 100 ops counts as 100 cost).
+ *
+ * Usage:
+ *   router.post('/pay/batch', costBasedLimiter({ maxCost: 100 }), handler)
+ *
+ * The handler must call req.rateLimit.cost(n) to set the cost for the request.
+ */
+export function costBasedLimiter(opts) {
+    const costTracking = new Map();
+    return (req, res, next) => {
+        const key = keyGenerator(req);
+        const now = Date.now();
+        const windowEnd = now + opts.windowMs;
+        // Clean up expired entries
+        for (const [k, v] of costTracking.entries()) {
+            if (v.resetTime < now) {
+                costTracking.delete(k);
+            }
+        }
+        // Get or create tracking entry
+        let entry = costTracking.get(key);
+        if (!entry || entry.resetTime < now) {
+            entry = { cost: 0, resetTime: windowEnd };
+            costTracking.set(key, entry);
+        }
+        // Attach cost function to request
+        req.rateLimit = {
+            ...req.rateLimit,
+            cost: (n) => {
+                if (!entry)
+                    return;
+                entry.cost += n;
+                recordRequest(opts.name);
+                // Check if over limit
+                if (entry.cost > opts.maxCost) {
+                    recordBlocked(opts.name);
+                    const retryAfter = Math.ceil((entry.resetTime - Date.now()) / 1000);
+                    log("warn", "cost_rate_limit_exceeded", {
+                        limiter: opts.name,
+                        path: req.path,
+                        cost: entry.cost,
+                        maxCost: opts.maxCost,
+                    });
+                    res.status(429).json({
+                        error: opts.message,
+                        limiter: opts.name,
+                        cost: entry.cost,
+                        maxCost: opts.maxCost,
+                        retryAfter,
+                        resetTime: new Date(entry.resetTime).toISOString(),
+                    });
+                    return true; // Blocked
+                }
+                return false; // Not blocked
+            },
+        };
+        next();
+    };
+}
+/**
+ * Cost-based limiter for payment batch operations.
+ * Max 100 operations per minute per IP (each op counts as 1 cost).
+ */
+export const paymentBatchCostLimiter = isTestMode
+    ? noopMiddleware
+    : costBasedLimiter({
+        name: "paymentBatch",
+        maxCost: 100,
+        windowMs: 60 * 1000,
+        message: "Too many payment operations, please try again later. Batch operations count toward your rate limit.",
+    });
+/**
+ * WebSocket rate limiter for WS connections.
+ * Limits connections per IP to prevent WebSocket flooding.
+ */
+export const wsConnectionLimiter = isTestMode
+    ? noopMiddleware
+    : rateLimit({
+        windowMs: 60 * 1000, // 1 minute
+        max: 10, // 10 new connections per minute per IP
+        ...headerOptions,
+        store: getStore("wsConnection"),
+        keyGenerator,
+        handler: makeHandler("wsConnection", "Too many WebSocket connection attempts, please try again later"),
+    });
 //# sourceMappingURL=rateLimit.js.map

@@ -632,9 +632,21 @@ export const reconciliation_mismatch_total = new Counter({
   registers: [register],
 });
 
+export const audit_chain_valid = new Gauge({
+  name: "zkvote_audit_chain_valid",
+  help: "1 when the most recent full audit-log hash-chain verification passed, otherwise 0",
+  registers: [register],
+});
+
+export const audit_chain_last_verified_timestamp_seconds = new Gauge({
+  name: "zkvote_audit_chain_last_verified_timestamp_seconds",
+  help: "Unix timestamp of the most recent full audit-log hash-chain verification",
+  registers: [register],
+});
+
 export const rate_limit_store_size = new Gauge({
   name: "zkvote_rate_limit_store_size",
-  help: "Current number of tracked rate-limiting client keys in memory",
+  help: "Bounded count of unique hashed client keys observed by vote/query rate limiters during the rolling rate-limit window",
   registers: [register],
 });
 

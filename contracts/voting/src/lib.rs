@@ -1503,20 +1503,19 @@ impl Voting {
         Self::assert_admin(&env, dao_id, &admin);
         Self::validate_vk(&env, &vk);
 
-        if let Some(transcript_registry) = env
+        let transcript_registry = env
             .storage()
             .instance()
             .get::<_, Address>(&TRANSCRIPT_REGISTRY)
-        {
-            let vk_hash = Self::hash_vk(&env, &vk);
-            let is_attested: bool = env.invoke_contract(
-                &transcript_registry,
-                &Symbol::new(&env, "verify_attestation"),
-                soroban_sdk::vec![&env, transcript_hash.into_val(&env), vk_hash.into_val(&env),],
-            );
-            if !is_attested {
-                panic_with_error!(&env, VotingError::VkNotAttested);
-            }
+            .expect("Transcript registry not configured - cannot verify VK attestation");
+        let vk_hash = Self::hash_vk(&env, &vk);
+        let is_attested: bool = env.invoke_contract(
+            &transcript_registry,
+            &Symbol::new(&env, "verify_attestation"),
+            soroban_sdk::vec![&env, transcript_hash.into_val(&env), vk_hash.into_val(&env),],
+        );
+        if !is_attested {
+            panic_with_error!(&env, VotingError::VkNotAttested);
         }
 
         let new_version = Self::bump_vk_version(&env, dao_id);
@@ -3508,6 +3507,8 @@ impl Voting {
 
     pub fn set_transcript_registry(env: Env, transcript_registry: Address) {
         Self::require_not_paused(&env);
+        let registry: Address = env.storage().instance().get(&REGISTRY).unwrap();
+        registry.require_auth();
         env.storage()
             .instance()
             .set(&TRANSCRIPT_REGISTRY, &transcript_registry);

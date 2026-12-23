@@ -1,7 +1,3 @@
-/**
- * Payments Service — XLM / USDC / EURC (real assets, no mocks)
- * High-volume: MuxedAccount + 100 ops/tx + fee-bump + idempotency
- */
 import * as StellarSdk from "@stellar/stellar-sdk";
 export type PaymentAsset = "XLM" | "USDC" | "EURC";
 export declare function getAsset(code: PaymentAsset): StellarSdk.Asset;

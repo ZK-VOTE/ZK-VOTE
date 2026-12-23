@@ -66,7 +66,7 @@ export interface AuditChainVerification {
  * produce. Any past edit, deletion-without-archival, or reordering surfaces
  * here as the first mismatched id.
  */
-export declare function verifyAuditChain(): AuditChainVerification;
+export declare function verifyAuditChain(archiveDir?: string): AuditChainVerification;
 /**
  * Format audit log rows as CEF (Common Event Format) lines, for ingestion
  * into standard SIEM tooling.

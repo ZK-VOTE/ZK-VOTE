@@ -71,7 +71,7 @@ app.use(helmet({
             objectSrc: ["'none'"],
             baseUri: ["'none'"],
             formAction: ["'none'"],
-            frameAncestors: ["'none'"],
+            frameAncestors: allowedCorsOrigins.includes("*") ? ["'none'"] : allowedCorsOrigins,
             blockAllMixedContent: [],
             upgradeInsecureRequests: [],
         },
@@ -94,6 +94,15 @@ app.use(helmet({
 // directly. This is a JSON API with no UI, so every feature is denied.
 app.use((_req, res, next) => {
     res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
+    next();
+});
+// CRITICAL (#661): Cross-origin isolation headers for timing-masking to be effective.
+// Timing masking in proof generation only works when the page is crossOriginIsolated,
+// which requires COOP + COEP headers from the server (dev/preview server has these
+// in vite.config.ts, but production must send them too).
+app.use((_req, res, next) => {
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
     next();
 });
 // Prevent caching of sensitive, non-static API responses. Kept scoped to the

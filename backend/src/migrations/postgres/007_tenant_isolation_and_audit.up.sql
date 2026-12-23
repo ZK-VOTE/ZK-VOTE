@@ -2,6 +2,34 @@
 -- Migration 007: Multi-tenant resource isolation & audit trail backfill (Postgres)
 -- ============================================
 
+-- The runtime SQLite bootstrap creates these tables outside the migration
+-- chain. PostgreSQL must create their equivalents before adding tenant keys.
+CREATE TABLE IF NOT EXISTS audit_log (
+  id BIGSERIAL PRIMARY KEY,
+  timestamp TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+  action TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  auth_token_id TEXT,
+  ip_hash TEXT,
+  request_id TEXT,
+  params TEXT,
+  status_code INTEGER,
+  prev_hash TEXT,
+  hash TEXT NOT NULL,
+  archived_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON audit_log(timestamp);
+CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action);
+CREATE INDEX IF NOT EXISTS idx_audit_log_archived ON audit_log(archived_at);
+
+CREATE TABLE IF NOT EXISTS transaction_log (
+  nullifier_hash TEXT PRIMARY KEY,
+  tx_hash TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at TEXT DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+  updated_at TEXT DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+);
+
 -- 1. Add tenant_id to audit_log and backfill NULL audit entries
 ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS tenant_id TEXT DEFAULT 'default';
 UPDATE audit_log SET tenant_id = 'default' WHERE tenant_id IS NULL;

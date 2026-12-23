@@ -11,13 +11,16 @@
 import { createLogger } from "./logger.js";
 import { runMaintenanceTasks } from "./authTokens.js";
 import { getDb } from "./db.js";
+import { verifyAuditChain } from "./audit.js";
+import { updateRateLimitStoreMetric } from "../middleware/rateLimit.js";
 import {
   session_store_size,
-  rate_limit_store_size,
   reconciliation_mismatch_total,
   daoReconciliationRunsTotal,
   daoReconciliationLastOk,
   serviceLastRunTime,
+  audit_chain_valid,
+  audit_chain_last_verified_timestamp_seconds,
 } from "./metrics.js";
 
 const logger = createLogger("job-scheduler");
@@ -31,6 +34,7 @@ export class JobScheduler {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private intervalMs: number;
+  private lastAuditChainCheckMs = 0;
 
   constructor(options: JobSchedulerOptions = {}) {
     this.intervalMs = options.intervalMs ?? 60_000;
@@ -145,10 +149,8 @@ export class JobScheduler {
    * Inspect and update rate limit metrics
    */
   updateStoreMetrics(): number {
-    // Basic approximate count of active rate limit buckets
-    const count = 0;
-    rate_limit_store_size.set(count);
-    return count;
+    // Refresh from the middleware's bounded, expiring observation map.
+    return updateRateLimitStoreMetric();
   }
 
   /**
@@ -166,6 +168,31 @@ export class JobScheduler {
   checkStateReconciliation(): void {
     const db = getDb();
     let mismatches = 0;
+    const now = Date.now();
+    if (now - this.lastAuditChainCheckMs >= 5 * 60 * 1000) {
+      this.lastAuditChainCheckMs = now;
+      try {
+        const verification = verifyAuditChain();
+        audit_chain_valid.set(verification.valid ? 1 : 0);
+        audit_chain_last_verified_timestamp_seconds.set(now / 1000);
+        if (!verification.valid) {
+          reconciliation_mismatch_total.inc({
+            component: "audit_log",
+            mismatch_type: "hash_chain_invalid",
+          });
+          logger.error("audit_chain_verification_failed", {
+            checkedCount: verification.checkedCount,
+            brokenAtId: verification.brokenAtId,
+            reason: verification.reason,
+          });
+        }
+      } catch (err) {
+        audit_chain_valid.set(0);
+        logger.error("audit_chain_verification_error", {
+          error: (err as Error).message,
+        });
+      }
+    }
     try {
       // Check for orphan events or broken hashes in audit_log
       const unhashedAudit = db

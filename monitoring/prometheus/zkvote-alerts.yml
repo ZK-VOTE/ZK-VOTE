@@ -83,14 +83,32 @@ groups:
           summary: DAO reconciliation has not completed cleanly
           description: No fully-consistent DAO reconciliation run in the last 15 minutes.
       - alert: ZKVoteRelayerRateLimitStoreExhaustion
-        expr: zkvote_rate_limit_store_size > 50000
+        expr: zkvote_rate_limit_store_size >= 50000
         for: 5m
         labels:
           severity: warning
           service: zkvote-relayer
         annotations:
           summary: Rate limit store capacity elevated
-          description: In-memory rate limit store tracking over 50,000 active keys.
+          description: The bounded hashed-key observation set has reached its 50,000-key capacity.
+      - alert: ZKVoteAuditChainInvalid
+        expr: zkvote_audit_chain_valid == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: zkvote-relayer
+        annotations:
+          summary: Audit log hash-chain verification failed
+          description: The scheduler detected a broken live/archive audit hash chain; preserve the database and archive files for investigation.
+      - alert: ZKVoteAuditChainCheckStale
+        expr: time() - zkvote_audit_chain_last_verified_timestamp_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+          service: zkvote-relayer
+        annotations:
+          summary: Audit chain verification is stale
+          description: No successful audit-chain verification has completed in the last ten minutes.
       - alert: ZKVoteRelayerBatchPartialFailureSpike
         expr: sum(rate(zkvote_batch_partial_failure_total[5m])) > 1
         for: 5m

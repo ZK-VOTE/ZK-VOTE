@@ -9,9 +9,42 @@ import { relayerKeypair } from "./stellar.js";
 import { relayerKeyManager } from "./relayerKeyManager.js";
 import { log } from "./logger.js";
 import { getDb } from "./db.js";
+import { withSequenceLock } from "./stellar.js";
 
 const horizonServer = new (StellarSdk.Horizon as any).Server((config as any).horizonUrl || "https://horizon-testnet.stellar.org");
 log("info", "payments_loaded", {});
+
+async function submitHorizonTransaction(
+  buildTransaction: (account: any) => StellarSdk.Transaction,
+): Promise<any> {
+  return withSequenceLock(async () => {
+    let lastError: unknown;
+    // Horizon may briefly return an old account sequence after a successful
+    // submit. Retry only explicit sequence errors; timeouts are ambiguous and
+    // must not be replayed as a newly sequenced payment.
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const account = await (horizonServer as any).loadAccount(
+        relayerKeypair.publicKey(),
+      );
+      const transaction = buildTransaction(account);
+      await relayerKeyManager.signTransaction(transaction);
+      try {
+        return await (horizonServer as any).submitTransaction(transaction);
+      } catch (error) {
+        lastError = error;
+        const detail = JSON.stringify(
+          (error as any)?.response?.data || (error as any)?.response?.body ||
+            (error as Error).message,
+        );
+        if (!/tx_bad_seq|bad sequence|tx_insufficient_fee/i.test(detail) || attempt === 5) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
+      }
+    }
+    throw lastError;
+  });
+}
 
 export type PaymentAsset = "XLM" | "USDC" | "EURC";
 
@@ -53,15 +86,19 @@ export async function sendPayment(op: PaymentOp): Promise<{ hash: string }> {
   const asset = getAsset(op.asset);
   const dest = op.destination;
   const amount = op.amount;
-  const account = await (horizonServer as any).loadAccount(relayerKeypair.publicKey());
-  const tx = new StellarSdk.TransactionBuilder(account, { fee: "10000", networkPassphrase: config.networkPassphrase })
-    .addOperation(StellarSdk.Operation.payment({ destination: dest, asset, amount }))
-    .setTimeout(30)
-    .build();
-  if (op.memo) (tx as any).addMemo?.(StellarSdk.Memo.text(op.memo));
-  await relayerKeyManager.signTransaction(tx);
   try {
-    const res: any = await (horizonServer as any).submitTransaction(tx);
+    const res: any = await submitHorizonTransaction((account) => {
+      const builder = new StellarSdk.TransactionBuilder(account, {
+        fee: "10000",
+        networkPassphrase: config.networkPassphrase,
+      }).addOperation(StellarSdk.Operation.payment({
+        destination: dest,
+        asset,
+        amount,
+      }));
+      if (op.memo) builder.addMemo(StellarSdk.Memo.text(op.memo));
+      return builder.setTimeout(30).build();
+    });
     log("info", "payment_sent", { asset: op.asset, amount, dest: dest.slice(0, 8) + "...", hash: res.hash });
     return { hash: res.hash };
   } catch (e: any) {
@@ -81,15 +118,21 @@ export async function sendBatch(ops: PaymentOp[]): Promise<BatchResult> {
   try {
     db.prepare("INSERT OR IGNORE INTO payment_jobs (id, ops, created_at) VALUES (?,?,?)").run(idempotencyKey, JSON.stringify(ops), new Date().toISOString());
   } catch {}
-  const account = await (horizonServer as any).loadAccount(relayerKeypair.publicKey());
-  const builder = new StellarSdk.TransactionBuilder(account, { fee: (10000 * ops.length).toString(), networkPassphrase: config.networkPassphrase });
-  for (const op of ops) {
-    const asset = getAsset(op.asset);
-    builder.addOperation(StellarSdk.Operation.payment({ destination: op.destination, asset, amount: op.amount }));
-  }
-  const tx = builder.setTimeout(30).build();
-  await relayerKeyManager.signTransaction(tx);
-  const res: any = await (horizonServer as any).submitTransaction(tx);
+  const res: any = await submitHorizonTransaction((account) => {
+    const builder = new StellarSdk.TransactionBuilder(account, {
+      fee: (10000 * ops.length).toString(),
+      networkPassphrase: config.networkPassphrase,
+    });
+    for (const op of ops) {
+      const asset = getAsset(op.asset);
+      builder.addOperation(StellarSdk.Operation.payment({
+        destination: op.destination,
+        asset,
+        amount: op.amount,
+      }));
+    }
+    return builder.setTimeout(30).build();
+  });
   log("info", "batch_sent", { ops: ops.length, hash: res.hash });
   return { hash: res.hash, ops: ops.length };
 }
@@ -98,15 +141,22 @@ export async function sendBatch(ops: PaymentOp[]): Promise<BatchResult> {
 export async function swapStrictSend(sendAsset: PaymentAsset, destAsset: PaymentAsset, sendAmount: string, destMin: string, destination: string): Promise<{ hash: string }> {
   const sendA = getAsset(sendAsset);
   const destA = getAsset(destAsset);
-  const account = await (horizonServer as any).loadAccount(relayerKeypair.publicKey());
-  const tx = new StellarSdk.TransactionBuilder(account, { fee: "10000", networkPassphrase: config.networkPassphrase })
-    .addOperation(StellarSdk.Operation.pathPaymentStrictSend({
-      sendAsset: sendA, sendAmount, destination, destAsset: destA, destMin, path: []
-    } as any))
-    .setTimeout(30)
-    .build();
-  await relayerKeyManager.signTransaction(tx);
-  const res: any = await (horizonServer as any).submitTransaction(tx);
+  const res: any = await submitHorizonTransaction((account) =>
+    new StellarSdk.TransactionBuilder(account, {
+      fee: "10000",
+      networkPassphrase: config.networkPassphrase,
+    })
+      .addOperation(StellarSdk.Operation.pathPaymentStrictSend({
+        sendAsset: sendA,
+        sendAmount,
+        destination,
+        destAsset: destA,
+        destMin,
+        path: [],
+      } as any))
+      .setTimeout(30)
+      .build(),
+  );
   return { hash: res.hash };
 }
 

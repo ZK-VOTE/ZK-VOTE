@@ -4,15 +4,16 @@
 // 1. Root history eviction under heavy load (>30 registrations)
 // 2. Tree at maximum practical depth
 
-use soroban_sdk::{testutils::Address as _, Address, Env, String, Symbol, U256};
+use soroban_sdk::{testutils::Address as _, Address, Bytes, BytesN, Env, String, Symbol, U256};
 
 // Import actual contract clients from crates (not WASM)
 use dao_registry::DaoRegistryClient;
 use membership_sbt::MembershipSbtClient;
 use membership_tree::MembershipTreeClient;
+use transcript_registry::TranscriptRegistryClient;
 use voting::{VerificationKey, VoteMode, VotingClient};
 
-fn setup_contracts(env: &Env) -> (Address, Address, Address, Address, Address) {
+fn setup_contracts(env: &Env) -> (Address, Address, Address, Address, Address, Address) {
     let registry_id = env.register(dao_registry::DaoRegistry, ());
     let sbt_id = env.register(membership_sbt::MembershipSbt, (registry_id.clone(),));
     let tree_id = env.register(
@@ -24,10 +25,20 @@ fn setup_contracts(env: &Env) -> (Address, Address, Address, Address, Address) {
         voting::Voting,
         (tree_id.clone(), registry_id.clone(), guardian),
     );
+    let transcript_registry_id =
+        env.register(transcript_registry::TranscriptRegistry, (registry_id.clone(),));
+    VotingClient::new(env, &voting_id).set_transcript_registry(&transcript_registry_id);
 
     let admin = Address::generate(env);
 
-    (registry_id, sbt_id, tree_id, voting_id, admin)
+    (
+        registry_id,
+        sbt_id,
+        tree_id,
+        voting_id,
+        transcript_registry_id,
+        admin,
+    )
 }
 
 // BN254 G1 generator for mock VK
@@ -74,6 +85,64 @@ fn create_mock_vk(env: &Env) -> VerificationKey {
     }
 }
 
+fn attest_mock_vk(env: &Env, transcript_registry_id: &Address, vk: &VerificationKey) {
+    let registry = TranscriptRegistryClient::new(env, transcript_registry_id);
+    let circuit_id = String::from_str(env, "boundary_test_vk_v1");
+    let mut chain_tip = BytesN::from_array(env, &[0; 32]);
+    for step in 1..=20u32 {
+        let contribution_hash = BytesN::from_array(env, &[(step as u8) + 10; 32]);
+        let mut input = Bytes::from_array(env, &chain_tip.to_array());
+        input.append(&Bytes::from_array(env, &contribution_hash.to_array()));
+        let new_hash: BytesN<32> = env.crypto().sha256(&input).into();
+        let contributor_tag = BytesN::from_array(env, &[(step as u8) + 20; 32]);
+        registry.record_contribution(
+            &circuit_id,
+            &chain_tip,
+            &contribution_hash,
+            &new_hash,
+            &contributor_tag,
+            &step,
+        );
+        chain_tip = new_hash;
+    }
+
+    let beacon_hash = BytesN::from_array(env, &[3; 32]);
+    let powers_of_tau_hash = BytesN::from_array(env, &[4; 32]);
+    let final_zkey_hash = BytesN::from_array(env, &[5; 32]);
+    let mut vk_bytes = Bytes::new(env);
+    vk_bytes.append(&Bytes::from_array(env, &vk.alpha.to_array()));
+    vk_bytes.append(&Bytes::from_array(env, &vk.beta.to_array()));
+    vk_bytes.append(&Bytes::from_array(env, &vk.gamma.to_array()));
+    vk_bytes.append(&Bytes::from_array(env, &vk.delta.to_array()));
+    for index in 0..vk.ic.len() {
+        if let Some(point) = vk.ic.get(index) {
+            vk_bytes.append(&Bytes::from_array(env, &point.to_array()));
+        }
+    }
+    let vk_hash: BytesN<32> = env.crypto().sha256(&vk_bytes).into();
+    let mut input = Bytes::from_array(env, &chain_tip.to_array());
+    input.append(&Bytes::from_array(env, &beacon_hash.to_array()));
+    let beacon_bound_tip: BytesN<32> = env.crypto().sha256(&input).into();
+    let mut input = Bytes::from_array(env, &powers_of_tau_hash.to_array());
+    input.append(&Bytes::from_array(env, &final_zkey_hash.to_array()));
+    let parameter_hashes: BytesN<32> = env.crypto().sha256(&input).into();
+    let mut input = Bytes::from_array(env, &parameter_hashes.to_array());
+    input.append(&Bytes::from_array(env, &vk_hash.to_array()));
+    let artifacts_hash: BytesN<32> = env.crypto().sha256(&input).into();
+    let mut input = Bytes::from_array(env, &beacon_bound_tip.to_array());
+    input.append(&Bytes::from_array(env, &artifacts_hash.to_array()));
+    let transcript_hash: BytesN<32> = env.crypto().sha256(&input).into();
+    registry.register_transcript(
+        &circuit_id,
+        &transcript_hash,
+        &vk_hash,
+        &powers_of_tau_hash,
+        &final_zkey_hash,
+        &20,
+        &beacon_hash,
+    );
+}
+
 // Test: Root history eviction after 30 updates (ROOT_HISTORY_SIZE = 30)
 // After 30 registrations, the oldest root should be evicted from history
 // Proposals created with evicted roots can no longer accept votes with those roots
@@ -83,7 +152,8 @@ fn test_root_history_eviction_behavior() {
     env.mock_all_auths();
     env.cost_estimate().budget().reset_unlimited();
 
-    let (registry_id, sbt_id, tree_id, voting_id, admin) = setup_contracts(&env);
+    let (registry_id, sbt_id, tree_id, voting_id, transcript_registry_id, admin) =
+        setup_contracts(&env);
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
     let sbt_client = MembershipSbtClient::new(&env, &sbt_id);
@@ -103,7 +173,9 @@ fn test_root_history_eviction_behavior() {
     tree_client.init_tree(&dao_id, &6, &Symbol::new(&env, "BN254"), &admin);
 
     // Set VK
-    voting_client.set_vk(&dao_id, &create_mock_vk(&env), &admin);
+    let vk = create_mock_vk(&env);
+    attest_mock_vk(&env, &transcript_registry_id, &vk);
+    voting_client.set_vk(&dao_id, &vk, &admin);
 
     // Track roots as we add members
     let mut roots: std::vec::Vec<U256> = std::vec::Vec::new();
@@ -184,7 +256,8 @@ fn test_multiple_daos_separate_root_histories() {
     env.mock_all_auths();
     env.cost_estimate().budget().reset_unlimited();
 
-    let (registry_id, sbt_id, tree_id, voting_id, admin) = setup_contracts(&env);
+    let (registry_id, sbt_id, tree_id, voting_id, transcript_registry_id, admin) =
+        setup_contracts(&env);
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
     let sbt_client = MembershipSbtClient::new(&env, &sbt_id);
@@ -212,8 +285,10 @@ fn test_multiple_daos_separate_root_histories() {
     tree_client.init_tree(&dao_id_2, &5, &Symbol::new(&env, "BN254"), &admin);
 
     // Set VKs
-    voting_client.set_vk(&dao_id_1, &create_mock_vk(&env), &admin);
-    voting_client.set_vk(&dao_id_2, &create_mock_vk(&env), &admin);
+    let vk = create_mock_vk(&env);
+    attest_mock_vk(&env, &transcript_registry_id, &vk);
+    voting_client.set_vk(&dao_id_1, &vk, &admin);
+    voting_client.set_vk(&dao_id_2, &vk, &admin);
 
     // Add 10 members to DAO 1
     for i in 0..10 {
@@ -268,7 +343,8 @@ fn test_tree_capacity_at_depth_5() {
     env.mock_all_auths();
     env.cost_estimate().budget().reset_unlimited();
 
-    let (registry_id, sbt_id, tree_id, _voting_id, admin) = setup_contracts(&env);
+    let (registry_id, sbt_id, tree_id, _voting_id, _transcript_registry_id, admin) =
+        setup_contracts(&env);
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
     let sbt_client = MembershipSbtClient::new(&env, &sbt_id);
@@ -311,7 +387,8 @@ fn test_tree_full_at_capacity() {
     env.mock_all_auths();
     env.cost_estimate().budget().reset_unlimited();
 
-    let (registry_id, sbt_id, tree_id, _voting_id, admin) = setup_contracts(&env);
+    let (registry_id, sbt_id, tree_id, _voting_id, _transcript_registry_id, admin) =
+        setup_contracts(&env);
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
     let sbt_client = MembershipSbtClient::new(&env, &sbt_id);
@@ -350,7 +427,8 @@ fn test_duplicate_commitment_rejected() {
     env.mock_all_auths();
     env.cost_estimate().budget().reset_unlimited();
 
-    let (registry_id, sbt_id, tree_id, _voting_id, admin) = setup_contracts(&env);
+    let (registry_id, sbt_id, tree_id, _voting_id, _transcript_registry_id, admin) =
+        setup_contracts(&env);
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
     let sbt_client = MembershipSbtClient::new(&env, &sbt_id);
@@ -387,7 +465,8 @@ fn test_tree_depth_exceeds_max() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (registry_id, _sbt_id, tree_id, _voting_id, admin) = setup_contracts(&env);
+    let (registry_id, _sbt_id, tree_id, _voting_id, _transcript_registry_id, admin) =
+        setup_contracts(&env);
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
     let tree_client = MembershipTreeClient::new(&env, &tree_id);
@@ -412,7 +491,8 @@ fn test_tree_depth_zero_rejected() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (registry_id, _sbt_id, tree_id, _voting_id, admin) = setup_contracts(&env);
+    let (registry_id, _sbt_id, tree_id, _voting_id, _transcript_registry_id, admin) =
+        setup_contracts(&env);
 
     let registry_client = DaoRegistryClient::new(&env, &registry_id);
     let tree_client = MembershipTreeClient::new(&env, &tree_id);
