@@ -32,6 +32,9 @@ services:
       - "127.0.0.1:3002:8080"
     env_file:
       - ./backend/.env.production
+    environment:
+      DA_REQUIRED: "true"
+      ZK_VOTE_DB_PATH: /app/data/zkvote.db
     volumes:
       - backend-data:/app/data
     tmpfs:

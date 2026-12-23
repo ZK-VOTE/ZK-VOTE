@@ -1038,6 +1038,9 @@ export const config = {
   voteSubmissionPendingTtlMs: validatedEnv.VOTE_SUBMISSION_PENDING_TTL_MS,
   voteQueueMaxDepth: validatedEnv.VOTE_QUEUE_MAX_DEPTH,
 
+  // Fail closed on vote submission unless the proposal has a valid contract-bound DA root.
+  daRequired: process.env.DA_REQUIRED !== "false",
+
   // Test mode
   testMode: validatedEnv.RELAYER_TEST_MODE,
 

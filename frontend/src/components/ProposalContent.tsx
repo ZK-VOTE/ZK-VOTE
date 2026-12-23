@@ -17,6 +17,7 @@ export interface ProposalMetadata {
 
 interface ProposalContentProps {
   contentCid: string;
+  daRoot?: string | null;
 }
 
 /** Check if contentCid looks like a valid IPFS CID */
@@ -26,7 +27,10 @@ function isValidCid(cid: string): boolean {
   );
 }
 
-export default function ProposalContent({ contentCid }: ProposalContentProps) {
+export default function ProposalContent({
+  contentCid,
+  daRoot,
+}: ProposalContentProps) {
   const [metadata, setMetadata] = useState<ProposalMetadata | null>(null);
   const [loadingMetadata, setLoadingMetadata] = useState(false);
   const [metadataFailed, setMetadataFailed] = useState(false);
@@ -43,7 +47,21 @@ export default function ProposalContent({ contentCid }: ProposalContentProps) {
   const loadMetadata = async () => {
     setLoadingMetadata(true);
     try {
-      const res = await relayerFetch(`/ipfs/${contentCid}`);
+      let res: Response;
+      if (daRoot) {
+        const availability = await relayerFetch(`/da/${daRoot}/availability`);
+        if (!availability.ok)
+          throw new Error("DA availability verification failed");
+        const verification = await availability.json();
+        if (verification.verified !== true || verification.root !== daRoot) {
+          throw new Error(
+            "DA commitment did not verify against the on-chain root",
+          );
+        }
+        res = await relayerFetch(`/da/${daRoot}/content`);
+      } else {
+        res = await relayerFetch(`/ipfs/${contentCid}`);
+      }
       if (!res.ok) throw new Error("Failed to fetch metadata");
       const data = await res.json();
       setMetadata(data);
@@ -68,7 +86,9 @@ export default function ProposalContent({ contentCid }: ProposalContentProps) {
       {/* Metadata failed state */}
       {metadataFailed && hasRichContent && (
         <p className="text-sm text-muted-foreground italic">
-          Content unavailable from IPFS
+          {daRoot
+            ? "Content unavailable from verified DA"
+            : "Content unavailable from IPFS"}
         </p>
       )}
 

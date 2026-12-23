@@ -19,6 +19,8 @@ combined state machine across 5 Soroban contracts:
 |------|---------|
 | `ZKVote.tla` | TLA+ specification of combined state machine |
 | `ZKVote.cfg` | TLC model checker configuration |
+| `DAAvailability.tla` | Bounded DA commitment, share loss, sampling, and vote-gate model |
+| `DAAvailability.cfg` | TLC configuration for the DA model |
 | `CI-RECOMMENDATION.md` | CI integration guide |
 
 ## Invariants Modeled
@@ -44,6 +46,7 @@ combined state machine across 5 Soroban contracts:
 ```bash
 cd formal-model
 java -cp /path/to/tla2tools.jar tlc2.TLC ZKVote.tla -config ZKVote.cfg -depth 40
+java -cp /path/to/tla2tools.jar tlc2.TLC DAAvailability.tla -config DAAvailability.cfg -depth 20
 ```
 
 ### Run Apalache (symbolic)
@@ -53,6 +56,12 @@ apalache mc --invariant=Invariants --length=20 ZKVote.tla
 ```
 
 ## Known Limitations of This Model
+
+The separate DA model verifies only the abstract rule that a vote cannot be
+accepted without a successful sample threshold. It does not model Celestia
+headers, NMT inclusion/fraud proofs, consensus light-client trust, network
+sampling probabilities, or multi-node durability. The implementation limitation
+is described in [FIX_REPORT.md](../FIX_REPORT.md).
 
 1. **Abstract Merkle tree**: The model uses symbolic root values rather than
    computing actual Poseidon hashes. A bug in `hash_pair` would not be caught.
